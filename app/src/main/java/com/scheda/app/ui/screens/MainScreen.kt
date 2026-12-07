@@ -3,6 +3,7 @@ package com.scheda.app.ui.screens
 import android.content.Intent
 import android.net.Uri
 import android.os.Environment
+import android.os.SystemClock
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
@@ -10,17 +11,23 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -36,6 +43,8 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.ExposureNeg1
+import androidx.compose.material.icons.filled.ExposurePlus1
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.ArrowDropUp
@@ -52,6 +61,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import com.scheda.app.ui.components.glassHighlight
 import com.scheda.app.ui.components.GlassOverlayEffect
 import com.scheda.app.ui.components.glassSurface
+import com.scheda.app.ui.components.panelTouchGuard
 import com.scheda.app.ui.components.glassAdapt
 import com.scheda.app.ui.components.glassToolbarInset
 import com.scheda.app.ui.components.glassBackdropBlur
@@ -68,6 +78,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
@@ -110,6 +121,7 @@ import com.scheda.app.ui.canvas.PaddedFrameOverlay
 import com.scheda.app.ui.canvas.ArrayOverlay
 import com.scheda.app.ui.canvas.NumArrayOverlay
 import com.scheda.app.ui.canvas.NudgePad
+import com.scheda.app.ui.canvas.ShareFrameOverlay
 import com.scheda.app.ui.components.OrthoIcon
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import com.kyant.backdrop.drawBackdrop
@@ -128,6 +140,7 @@ import com.scheda.app.ui.components.ArrayDialog
 import androidx.compose.ui.graphics.Brush
 import com.scheda.app.diagnostics.CrashRecorder
 import com.scheda.app.ui.components.GlassMenuLayer
+import com.scheda.app.ui.components.GlassMenuSlot
 import com.scheda.app.ui.components.SchedaDropdownMenu
 import com.scheda.app.ui.home.HomeScreen
 import com.scheda.app.viewmodel.DrawingViewModel
@@ -465,6 +478,80 @@ private fun SetupScreen(onSel: () -> Unit) {
     }
 }
 
+// ─── 画布文字搜索条（非模态，贴顶栏下方，不遮挡居中命中的文字） ───
+
+@Composable
+private fun BoxScope.TextSearchBar(
+    vm: DrawingViewModel,
+    viewportW: Float,
+    viewportH: Float,
+    onClose: () -> Unit,
+    onPanelTouch: (Boolean) -> Unit
+) {
+    val focusReq = remember { FocusRequester() }
+    LaunchedEffect(Unit) { delay(80); focusReq.requestFocus() }
+    var query by remember { mutableStateOf("") }
+    val hits = remember(query, vm.primitives.size, vm.blockDefs) {
+        CanvasTextSearch.find(vm.primitives, vm.blockDefs, query)
+    }
+    var current by remember { mutableIntStateOf(0) }
+    LaunchedEffect(query) { current = 0 }
+    // 输入变化后自动定位首个命中；点上一个/下一个只改 current，不重复触发
+    LaunchedEffect(query, hits.size) {
+        if (hits.isNotEmpty()) {
+            delay(120)
+            vm.focusTextHit(hits[0], viewportW, viewportH)
+        }
+    }
+    fun go(delta: Int) {
+        if (hits.isEmpty()) return
+        val next = ((current + delta) % hits.size + hits.size) % hits.size
+        current = next
+        vm.focusTextHit(hits[next], viewportW, viewportH)
+    }
+    Surface(
+        modifier = Modifier.align(Alignment.TopCenter).padding(top = 58.dp)
+            .fillMaxWidth(0.92f).widthIn(max = 460.dp)
+            .panelTouchGuard(onPanelTouch),
+        shape = RoundedCornerShape(14.dp),
+        color = Color(0xF2FFFFFF),
+        shadowElevation = 6.dp
+    ) {
+        Row(Modifier.padding(horizontal = 6.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = onClose, modifier = Modifier.size(28.dp)) {
+                Icon(Icons.Outlined.Close, "关闭搜索", Modifier.size(18.dp), tint = Color(0xFF777777))
+            }
+            OutlinedTextField(
+                value = query,
+                onValueChange = { query = it },
+                modifier = Modifier.weight(1f).height(48.dp).focusRequester(focusReq),
+                singleLine = true,
+                placeholder = { Text("搜索画布文字 / 数字", fontSize = 12.sp, color = Color(0xFF999999)) },
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(onSearch = { go(1) }),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = Color(0xFF64B5F6), unfocusedBorderColor = Color(0xFFBBBBBB),
+                    cursorColor = Color(0xFF2A2A2A), focusedTextColor = Color(0xFF2A2A2A),
+                    unfocusedTextColor = Color(0xFF2A2A2A), focusedLabelColor = Color(0xFF64B5F6),
+                    unfocusedLabelColor = Color(0xFFAAAAAA))
+            )
+            Text(
+                if (hits.isEmpty()) "0/0" else "${current + 1}/${hits.size}",
+                fontSize = 11.sp, color = Color(0xFF666666),
+                modifier = Modifier.padding(horizontal = 2.dp)
+            )
+            IconButton(onClick = { go(-1) }, enabled = hits.isNotEmpty(), modifier = Modifier.size(28.dp)) {
+                Icon(Icons.Outlined.KeyboardArrowUp, "上一个", Modifier.size(18.dp),
+                    tint = if (hits.isNotEmpty()) Color(0xFF2A2A2A) else Color(0xFFBBBBBB))
+            }
+            IconButton(onClick = { go(1) }, enabled = hits.isNotEmpty(), modifier = Modifier.size(28.dp)) {
+                Icon(Icons.Outlined.KeyboardArrowDown, "下一个", Modifier.size(18.dp),
+                    tint = if (hits.isNotEmpty()) Color(0xFF2A2A2A) else Color(0xFFBBBBBB))
+            }
+        }
+    }
+}
+
 // ─── Drawing Screen ────────────────────────────────────
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
@@ -477,7 +564,15 @@ private fun BoxScope.GlassTopBar(
     onOpenLayers: () -> Unit,
     onOpenBlocks: () -> Unit,
     onShare: () -> Unit,
+    onShareImage: () -> Unit,
+    onSearch: () -> Unit = {},
     backdrop: com.kyant.backdrop.backdrops.LayerBackdrop?,
+    /** 面板按住状态（画布据此跳过单指操作，避免点顶栏空白穿透画图） */
+    onPanelTouch: (Boolean) -> Unit = {},
+    /** 块编辑器复用同一顶栏：撤销/重做走独立栈，右侧菜单换成保存/放弃，避免硬编码读主画布状态。 */
+    blockEditor: Boolean = false,
+    onSave: () -> Unit = {},
+    onDiscard: () -> Unit = {},
 ) {
     val glass = backdrop != null
     val fg: (Color) -> Color = { c -> glassAdapt(c, glass) }
@@ -491,6 +586,7 @@ private fun BoxScope.GlassTopBar(
                 tint = Color(0x3D8CBEFA),
                 fallback = Color(0xFF2A2A2A)
             )
+            .panelTouchGuard(onPanelTouch)
             .statusBarsPadding()
             .height(50.dp)
             .padding(horizontal = 4.dp),
@@ -499,15 +595,20 @@ private fun BoxScope.GlassTopBar(
         IconButton(onClick = onBack, modifier = Modifier.size(36.dp)) {
             Icon(Icons.Outlined.ArrowBack, "返回", Modifier.size(20.dp), tint = fg(Color.White))
         }
-        Text(title, fontSize = 16.sp, fontWeight = FontWeight(500), color = fg(Color.White), maxLines = 1)
-        Spacer(Modifier.weight(1f))
-        IconButton(onClick = { vm.undo() }, enabled = vm.canUndo, modifier = Modifier.size(32.dp)) {
+        // 标题可收缩：长文件名曾把末尾的搜索/更多图标挤出屏幕，导致搜索入口点不到
+        Text(title, fontSize = 16.sp, fontWeight = FontWeight(500), color = fg(Color.White),
+            maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+        val canUndo = if (blockEditor) vm.canBlockEditorUndo else vm.canUndo
+        val canRedo = if (blockEditor) vm.canBlockEditorRedo else vm.canRedo
+        IconButton(onClick = { if (blockEditor) vm.blockEditorUndo() else vm.undo() },
+            enabled = canUndo, modifier = Modifier.size(32.dp)) {
             Icon(Icons.Outlined.Undo, "撤销", Modifier.size(20.dp),
-                tint = fg(if (vm.canUndo) Color.White else Color(0xFF9E9E9E)))
+                tint = fg(if (canUndo) Color.White else Color(0xFF9E9E9E)))
         }
-        IconButton(onClick = { vm.redo() }, enabled = vm.canRedo, modifier = Modifier.size(32.dp)) {
+        IconButton(onClick = { if (blockEditor) vm.blockEditorRedo() else vm.redo() },
+            enabled = canRedo, modifier = Modifier.size(32.dp)) {
             Icon(Icons.Outlined.Redo, "重做", Modifier.size(20.dp),
-                tint = fg(if (vm.canRedo) Color.White else Color(0xFF9E9E9E)))
+                tint = fg(if (canRedo) Color.White else Color(0xFF9E9E9E)))
         }
         IconButton(onClick = { vm.toggleOrthoMode() }, modifier = Modifier.size(32.dp)) {
             Icon(OrthoIcon, "正交", Modifier.size(20.dp),
@@ -517,31 +618,135 @@ private fun BoxScope.GlassTopBar(
             Icon(Icons.Outlined.ScreenRotation, "横竖屏切换", Modifier.size(16.dp),
                 tint = fg(if (vm.isLandscape) Color(0xFF4B9CD3) else Color.White))
         }
+        if (blockEditor) {
+            // 块编辑器：保存与放弃直接给图标按钮，不复用主画布的"更多"菜单
+            IconButton(onClick = onSave, modifier = Modifier.size(32.dp)) {
+                Icon(Icons.Outlined.Save, "保存", Modifier.size(20.dp), tint = fg(Color.White))
+            }
+            TextButton(onClick = onDiscard,
+                colors = ButtonDefaults.textButtonColors(contentColor = Color(0xFFFF8A80))) {
+                Text("放弃", fontSize = 13.sp)
+            }
+        } else {
+        IconButton(onClick = onSearch, modifier = Modifier.size(32.dp)) {
+            Icon(Icons.Outlined.Search, "搜索文字", Modifier.size(20.dp), tint = fg(Color.White))
+        }
         Box {
             var moreExpanded by remember { mutableStateOf(false) }
-            IconButton(onClick = { moreExpanded = true }, modifier = Modifier.size(32.dp)) {
+            // 主菜单与分享子菜单分属两个槽：子菜单从左侧滑出并压住主菜单一截
+            var shareSubmenu by remember { mutableStateOf(false) }
+            IconButton(onClick = { moreExpanded = true; shareSubmenu = false }, modifier = Modifier.size(32.dp)) {
                 Icon(Icons.Outlined.MoreVert, "更多", Modifier.size(20.dp), tint = fg(Color.White))
             }
             SchedaDropdownMenu(
                 expanded = moreExpanded,
-                onDismissRequest = { moreExpanded = false },
-                minWidth = 140.dp,
+                onDismissRequest = { moreExpanded = false; shareSubmenu = false },
                 containerColor = Color(0xF7FFFFFF),
+                alignEnd = true,
             ) {
-                listOf(
-                    "导入 DXF" to onImportDxf,
-                    "图层" to onOpenLayers,
-                    "图块" to onOpenBlocks,
-                    "图片" to { vm.enterImageManage() },
-                    "分享" to onShare,
-                ).forEach { (label, action) ->
-                    Text(
-                        label, fontSize = 14.sp, color = Color(0xFF2A2A2A),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { moreExpanded = false; action() }
-                            .padding(horizontal = 16.dp, vertical = 12.dp)
+                DropdownMenuRow("导入 DXF", Icons.Outlined.InsertDriveFile) {
+                    moreExpanded = false; shareSubmenu = false; onImportDxf()
+                }
+                DropdownMenuRow("图层", Icons.Outlined.Layers) {
+                    moreExpanded = false; shareSubmenu = false; onOpenLayers()
+                }
+                DropdownMenuRow("图块", Icons.Outlined.Category) {
+                    moreExpanded = false; shareSubmenu = false; onOpenBlocks()
+                }
+                DropdownMenuRow("图片", Icons.Outlined.Image) {
+                    moreExpanded = false; shareSubmenu = false; vm.enterImageManage()
+                }
+                // 「分享」只切到子菜单，主菜单保持展开（两个槽同屏）
+                DropdownMenuRow("分享", Icons.Outlined.Share, trailing = Icons.Outlined.ChevronRight) {
+                    shareSubmenu = true
+                }
+            }
+            // 分享子菜单：DXF 文件（原有行为） / 图片（框选导出 PNG）
+            SchedaDropdownMenu(
+                expanded = moreExpanded && shareSubmenu,
+                onDismissRequest = { moreExpanded = false; shareSubmenu = false },
+                containerColor = Color(0xF7FFFFFF),
+                alignEnd = true,
+                slot = GlassMenuSlot.SECONDARY,
+            ) {
+                DropdownMenuRow("DXF 文件", Icons.Outlined.InsertDriveFile) {
+                    moreExpanded = false; shareSubmenu = false; onShare()
+                }
+                DropdownMenuRow("图片", Icons.Outlined.Image) {
+                    moreExpanded = false; shareSubmenu = false; onShareImage()
+                }
+            }
+        }
+        }
+    }
+}
+
+@Composable
+private fun DropdownMenuRow(
+    label: String,
+    icon: ImageVector,
+    tint: Color = Color(0xFF2A2A2A),
+    trailing: ImageVector? = null,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 11.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(icon, contentDescription = null, modifier = Modifier.size(18.dp), tint = Color(0xFF4B9CD3))
+        Spacer(Modifier.width(10.dp))
+        Text(label, fontSize = 14.sp, color = tint)
+        Spacer(Modifier.weight(1f))
+        if (trailing != null) {
+            Icon(trailing, contentDescription = null, modifier = Modifier.size(16.dp), tint = Color(0xFF78909C))
+        }
+    }
+}
+
+@Composable
+private fun ShareProgressOverlay(
+    visible: Boolean,
+    text: String,
+    backdrop: com.kyant.backdrop.Backdrop?,
+) {
+    AnimatedVisibility(
+        visible = visible,
+        enter = fadeIn(tween(120)) + scaleIn(tween(180), initialScale = 0.92f),
+        exit = fadeOut(tween(120)) + scaleOut(tween(120), targetScale = 0.96f),
+    ) {
+        GlassOverlayEffect()
+        Box(
+            Modifier
+                .fillMaxSize()
+                .background(Color(0x55000000))
+                .pointerInput(Unit) { detectTapGestures { } },
+            contentAlignment = Alignment.Center,
+        ) {
+            Box(
+                Modifier
+                    .width(220.dp)
+                    .clip(RoundedCornerShape(20.dp))
+                    .glassSurface(
+                        backdrop = backdrop,
+                        shape = RoundedCornerShape(20.dp),
+                        tint = Color(0xCCFFFFFF),
+                        fallback = Color(0xF2FFFFFF),
                     )
+                    .padding(horizontal = 24.dp, vertical = 22.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(34.dp),
+                        color = Color(0xFF4B9CD3),
+                        strokeWidth = 3.dp,
+                    )
+                    Spacer(Modifier.height(14.dp))
+                    Text(text, fontSize = 14.sp, color = Color(0xFF2A2A2A))
                 }
             }
         }
@@ -562,11 +767,15 @@ private fun DrawingScreen(
     val glassEnabled = true
     val canvasBackdrop = if (glassEnabled) rememberLayerBackdrop() else null
     val ctx = LocalContext.current
+    val density = androidx.compose.ui.platform.LocalDensity.current
     var canvasSz by remember { mutableStateOf(IntSize.Zero) }
     var numDlg by remember { mutableStateOf(false) }
     var textDlg by remember { mutableStateOf(false) }
+    var textSearchDlg by remember { mutableStateOf(false) }
     // 选中文字的编辑弹窗（与新建文字的 textDlg 分开：一个预填现有内容，一个用于放置新文字）
     var editTextDlg by remember { mutableStateOf(false) }
+    // 选中数字的编辑弹窗（预填当前数值，确认后整段写回）
+    var editNumberDlg by remember { mutableStateOf(false) }
     // 图片管理页（按图层分组的网格）
     var showImageManager by remember { mutableStateOf(false) }
     var rangeDlg by remember { mutableStateOf(false) }
@@ -575,20 +784,37 @@ private fun DrawingScreen(
     var insertBlockDlg by remember { mutableStateOf(false) }
     var showClearConfirm by remember { mutableStateOf(false) }
     var dxfPickerTarget by remember { mutableStateOf<DxfImportMode?>(null) }
+    // 分享图片：框选模式（null = 未激活；否则为当前选区，屏幕像素）
+    var shareFrame by remember { mutableStateOf<com.scheda.app.model.ShareFrameGeometry.Rect?>(null) }
+    val shareImageUtil = remember { com.scheda.app.file.ShareImageUtil(ctx) }
+    val shareScope = rememberCoroutineScope()
+    var shareInProgress by remember { mutableStateOf(false) }
+    var shareProgressText by remember { mutableStateOf("正在准备分享…") }
     // 阵列手柄按下时置位，DrawingCanvas 同步跳过单指"移动原始元素"逻辑
     var arrayHandleActive by remember { mutableStateOf(false) }
     // 数字阵列间距手柄按下时置位（互锁同阵列手柄）
     var numArrayHandleActive by remember { mutableStateOf(false) }
     // 图片 PFO 手柄按下时置位（互锁同阵列手柄）
     var imgHandleActive by remember { mutableStateOf(false) }
+    // 玻璃面板（顶栏/底栏/浮动条/图片条/方向键）按住计数：画布单指处理据此跳过，
+    // 避免点面板空白或按键时同时落笔画图（面板只打标、不消费事件，内部按钮/滑杆照常工作）
+    var panelTouchCount by remember { mutableIntStateOf(0) }
+    val onPanelTouch: (Boolean) -> Unit = { active ->
+        panelTouchCount = (panelTouchCount + if (active) 1 else -1).coerceAtLeast(0)
+    }
 
     val saveLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/dxf")
     ) { uri -> uri?.let {
         val ok = vm.exportDxf(ctx, it)
-        val msg = if (!ok) "DXF 导出失败"
-            else if (vm.images.isNotEmpty()) "含参考图片，已打包 ZIP（解压后 DXF 与图片放同一目录）"
-            else "已导出 DXF"
+        val warn = vm.lastExportWarnings
+        val msg = when {
+            !ok -> "DXF 导出失败"
+            warn > 0 && vm.images.isNotEmpty() -> "已导出 ZIP，有 $warn 处数据不完整已跳过"
+            warn > 0 -> "已导出 DXF，有 $warn 处数据不完整已跳过"
+            vm.images.isNotEmpty() -> "含参考图片，已打包 ZIP（解压后 DXF 与图片放同一目录）"
+            else -> "已导出 DXF"
+        }
         Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
     } }
 
@@ -597,7 +823,19 @@ private fun DrawingScreen(
         ActivityResultContracts.PickVisualMedia()
     ) { uri -> uri?.let { vm.importReferenceImage(it) } }
 
+    // 填充工具的一次性提示（此处没有闭合图形 / 没有可填充区域）
+    LaunchedEffect(vm.fillMessage) {
+        vm.fillMessage?.let {
+            Toast.makeText(ctx, it, Toast.LENGTH_SHORT).show()
+            vm.consumeFillMessage()
+        }
+    }
+
     BackHandler {
+        // 分享文件生成中先吞掉返回键，避免后台任务还没结束就退出图纸。
+        if (shareInProgress) return@BackHandler
+        // 分享图片框选模式：返回键先退出框选，不退出图纸
+        if (shareFrame != null) { shareFrame = null; return@BackHandler }
         // 图片管理模式中：返回键先退出管理模式（保存调整），不退出图纸
         if (vm.imageManageActive) { vm.exitImageManage(); return@BackHandler }
         if (vm.pendingEdit.active) vm.confirmPendingEdit()
@@ -653,7 +891,8 @@ private fun DrawingScreen(
                 orthoStep = vm.orthoMode,
                 onStepRotatePending = { d -> vm.stepRotatePending(d) },
                 onStepRotateSelected = { d -> vm.stepRotateSelected(d); vm.finalizeSelectionTransform() },
-                arrayHandleActive = { arrayHandleActive || numArrayHandleActive || imgHandleActive },
+                arrayHandleActive = { arrayHandleActive || numArrayHandleActive || imgHandleActive || shareFrame != null },
+                overlayTouchActive = { panelTouchCount > 0 },
                 canvasBackdrop = canvasBackdrop,
                 modifier = Modifier.fillMaxSize()
             )
@@ -662,8 +901,11 @@ private fun DrawingScreen(
                 !vm.arrayActive && !vm.imageManageActive) {
                 NudgePad(
                     onNudge = { dx, dy -> vm.nudgeSelection(dx, dy) },
+                    // 步长按画布缩放折算：任何缩放下单击 = 屏幕 1px（scale=1 时就是 1 世界单位）
+                    stepUnit = screenLenToWorld(1f, vm.canvasScale),
                     modifier = Modifier.align(Alignment.BottomEnd).padding(end = 16.dp, bottom = glassToolbarInset() + 52.dp),
-                    backdrop = canvasBackdrop
+                    backdrop = canvasBackdrop,
+                    onPanelTouch = onPanelTouch
                 )
             }
             // Array preview overlay
@@ -685,6 +927,7 @@ private fun DrawingScreen(
                     onHandleActiveChanged = { arrayHandleActive = it },
                     globalLineScale = vm.globalLineScale,
                     primitives = vm.selection.selectedIndices.mapNotNull { vm.primitives.getOrNull(it) },
+                    blockDefs = vm.blockDefs,
                     modifier = Modifier.fillMaxSize()
                 )
             }
@@ -767,7 +1010,82 @@ private fun DrawingScreen(
                     onManage = { showImageManager = true },
                     viewportW = canvasSz.width.toFloat(),
                     viewportH = canvasSz.height.toFloat(),
-                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = glassToolbarInset() + 8.dp)
+                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = glassToolbarInset() + 8.dp),
+                    onPanelTouch = onPanelTouch
+                )
+            }
+
+            // 分享图片：框选覆盖层（4 角 + 4 中点手柄、框外压暗、底部取消/分享）
+            val shareRect = shareFrame
+            if (shareRect != null) {
+                ShareFrameOverlay(
+                    rect = shareRect,
+                    viewport = com.scheda.app.model.ShareFrameGeometry.Rect(
+                        0f, 0f, canvasSz.width.toFloat(), canvasSz.height.toFloat()
+                    ),
+                    onRectChange = { shareFrame = it },
+                    onCancel = { shareFrame = null },
+                    onShare = {
+                        if (!shareInProgress) {
+                            val world = com.scheda.app.model.ShareFrameGeometry.toWorld(
+                                shareRect, vm.canvasScale, vm.canvasOffsetX, vm.canvasOffsetY
+                            )
+                            // 分辨率按选区世界尺寸算：当前画布缩放/视角不再影响出图清晰度
+                            val sizePx = com.scheda.app.model.ShareFrameGeometry.bitmapSizeForWorld(
+                                world, pxPerWorldUnit = 4f, maxSide = 8192, minSide = 2400
+                            )
+                            if (sizePx == null) {
+                                Toast.makeText(ctx, "选区太小，无法导出", Toast.LENGTH_SHORT).show()
+                            } else {
+                                // 先把画布快照取到主线程，后台渲染期间不再读取可变的 Compose 状态。
+                                val primitives = vm.primitives.toList()
+                                val layers = vm.layers.toList()
+                                val blockDefs = vm.blockDefs.toList()
+                                val images = vm.images.toList()
+                                val imageBitmaps = vm.imageBitmaps.toMap()
+                                val lineScale = vm.globalLineScale
+                                val docName = vm.getDocumentFile()?.name ?: "分享"
+                                shareInProgress = true
+                                shareProgressText = "正在生成分享图片…"
+                                shareScope.launch {
+                                    val startedAt = SystemClock.elapsedRealtime()
+                                    try {
+                                        val bmp = withContext(Dispatchers.Default) {
+                                            com.scheda.app.export.ShareImageRenderer.render(
+                                                primitives = primitives,
+                                                layers = layers,
+                                                blockDefs = blockDefs,
+                                                images = images,
+                                                imageBitmaps = imageBitmaps,
+                                                globalLineScale = lineScale,
+                                                world = world,
+                                                outW = sizePx.first,
+                                                outH = sizePx.second,
+                                            )
+                                        }
+                                        if (bmp == null) {
+                                            Toast.makeText(ctx, "导出图片失败", Toast.LENGTH_SHORT).show()
+                                        } else if (!shareImageUtil.shareBitmap(bmp, docName)) {
+                                            Toast.makeText(ctx, "导出图片失败", Toast.LENGTH_SHORT).show()
+                                        } else {
+                                            shareFrame = null
+                                        }
+                                    } catch (e: Throwable) {
+                                        android.util.Log.e("DrawingScreen", "share image failed", e)
+                                        Toast.makeText(ctx, "分享失败，请重试", Toast.LENGTH_SHORT).show()
+                                    } finally {
+                                        // 至少展示一小段过渡，避免快设备上一闪而过看不出反馈。
+                                        val remain = 450L - (SystemClock.elapsedRealtime() - startedAt)
+                                        if (remain > 0) delay(remain)
+                                        shareInProgress = false
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    backdrop = canvasBackdrop,
+                    bottomInsetPx = with(density) { glassToolbarInset().toPx() },
+                    modifier = Modifier.fillMaxSize(),
                 )
             }
 
@@ -779,7 +1097,9 @@ private fun DrawingScreen(
                     onShowRangeDialog = { rangeDlg = true },
                     onShowNumArrayDialog = { numArrayDlg = true },
                     onEditSelectedText = { editTextDlg = true },
-                    canvasBackdrop = canvasBackdrop
+                    onEditSelectedNumber = { editNumberDlg = true },
+                    canvasBackdrop = canvasBackdrop,
+                    onPanelTouch = onPanelTouch
                 )
             }
 
@@ -813,13 +1133,55 @@ private fun DrawingScreen(
             onOpenLayers = { layerDlg = true },
             onOpenBlocks = { insertBlockDlg = true },
             onShare = {
-                vm.manualSave(ctx)
-                val f = vm.getDocumentFile()
-                if (f != null) sh.shareFile(f)
-                else Toast.makeText(ctx, "分享失败：文件未保存", Toast.LENGTH_SHORT).show()
+                if (!shareInProgress) {
+                    shareInProgress = true
+                    shareProgressText = "正在准备 DXF 文件…"
+                    shareScope.launch {
+                        val startedAt = SystemClock.elapsedRealtime()
+                        try {
+                            vm.manualSave(ctx)
+                            // saveNow 现在是异步落盘；分享前必须等最近一次写完，否则可能分享旧版本。
+                            PendingWrites.await()
+                            val f = vm.getDocumentFile()
+                            if (f == null) {
+                                Toast.makeText(ctx, "分享失败：文件未保存", Toast.LENGTH_SHORT).show()
+                            } else {
+                                withContext(Dispatchers.IO) { sh.shareFile(f) }
+                            }
+                        } catch (e: Throwable) {
+                            android.util.Log.e("DrawingScreen", "share dxf failed", e)
+                            Toast.makeText(ctx, "分享失败，请重试", Toast.LENGTH_SHORT).show()
+                        } finally {
+                            val remain = 450L - (SystemClock.elapsedRealtime() - startedAt)
+                            if (remain > 0) delay(remain)
+                            shareInProgress = false
+                        }
+                    }
+                }
             },
-            backdrop = canvasBackdrop
+            onShareImage = {
+                // 进入框选模式：空框起步，由用户自己拖出要分享的范围
+                if (canvasSz.width > 0 && canvasSz.height > 0) {
+                    shareFrame = com.scheda.app.model.ShareFrameGeometry.Rect(0f, 0f, 0f, 0f)
+                    // 框选期间不能有选中/待确认，避免两套手柄抢手势
+                    vm.clearSelection()
+                } else {
+                    Toast.makeText(ctx, "画布还没准备好，稍后再试", Toast.LENGTH_SHORT).show()
+                }
+            },
+            backdrop = canvasBackdrop,
+            onPanelTouch = onPanelTouch,
+            onSearch = { textSearchDlg = true }
         )
+        if (textSearchDlg) {
+            TextSearchBar(
+                vm = vm,
+                viewportW = canvasSz.width.toFloat(),
+                viewportH = canvasSz.height.toFloat(),
+                onClose = { textSearchDlg = false; vm.clearSelection() },
+                onPanelTouch = onPanelTouch
+            )
+        }
         BottomToolbar(
             viewModel = vm,
             onShowNumberDialog = { numDlg = true },
@@ -827,10 +1189,16 @@ private fun DrawingScreen(
             onShowRangeDialog = { rangeDlg = true },
             onShowNumArrayDialog = { numArrayDlg = true },
             backdrop = canvasBackdrop,
-            modifier = Modifier.align(Alignment.BottomCenter)
+            modifier = Modifier.align(Alignment.BottomCenter),
+            onPanelTouch = onPanelTouch
         )
         // 下拉菜单浮层（同窗真玻璃）：必须在根 Box 末尾、捕获层之外
         GlassMenuLayer(backdrop = canvasBackdrop)
+        ShareProgressOverlay(
+            visible = shareInProgress,
+            text = shareProgressText,
+            backdrop = canvasBackdrop,
+        )
     }
 
     // ── 对话框 ──────────────────────────────────────
@@ -1044,6 +1412,16 @@ private fun DrawingScreen(
         )
     }
 
+    if (editNumberDlg) {
+        val initNum = vm.selection.selectedIndices.singleOrNull()
+            ?.let { vm.primitives.getOrNull(it) as? DrawingPrimitive.NumberLabelPrimitive }?.value
+        EditSelectedNumberDialog(
+            initial = initNum,
+            onConfirm = { v -> vm.updateSelectedNumberValue(v); editNumberDlg = false },
+            onDismiss = { editNumberDlg = false }
+        )
+    }
+
     if (showImageManager) {
         ImageManagerDialog(
             vm = vm,
@@ -1131,6 +1509,8 @@ private fun ImageManagePanel(
     viewportH: Float = 0f,
     modifier: Modifier = Modifier,
     backdrop: com.kyant.backdrop.Backdrop? = null,
+    /** 面板按住状态（画布据此跳过单指操作，避免点图片条空白穿透画图） */
+    onPanelTouch: (Boolean) -> Unit = {},
 ) {
     val glass = backdrop != null
     val fg: (Color) -> Color = { c -> glassAdapt(c, glass) }
@@ -1142,7 +1522,7 @@ private fun ImageManagePanel(
             backdrop = backdrop,
             shape = RoundedCornerShape(18.dp),
             fallback = Color(0xE6222222)
-        )
+        ).panelTouchGuard(onPanelTouch)
     ) {
         Row(
             Modifier.height(44.dp).padding(horizontal = 8.dp),
@@ -1537,6 +1917,27 @@ private fun ImageManagerCell(
     }
 }
 
+// ═══════════════════════════════════════════════════════
+//  字号滑块锚点
+// ═══════════════════════════════════════════════════════
+
+/**
+ * 记住字号滑块的中心锚点（基准字号），在 [key] 变化时重新采样一次。
+ *
+ * 为什么不能直接用「当前字号」当中心：滑块的范围如果由它正在修改的那个值算出，
+ * 范围永远以自己为中心 → thumb 恒在中间、档位恒显示 50，拖动退化成「点一下 ×10/÷10」的倍率按钮。
+ * 锚点必须在「选中对象/工具变化」时锁存，拖动过程中只读不写。
+ */
+@Composable
+private fun rememberFontAnchor(key: Any?, current: Float): Float {
+    val anchor = remember(key) { mutableFloatStateOf(current) }
+    // 没有选中对象时（按工具默认字号调），锚点跟随工具默认值变化；有选中对象时由 key 决定重置。
+    if (key == null && current != anchor.floatValue && current > 0f) {
+        anchor.floatValue = current
+    }
+    return anchor.floatValue
+}
+
 // ─── Floating Status Bar ──────────────────────────────
 
 @Composable
@@ -1547,9 +1948,18 @@ private fun BoxScope.FloatingStatusBar(
     onShowRangeDialog: () -> Unit,
     onShowNumArrayDialog: () -> Unit = {},
     onEditSelectedText: () -> Unit = {},
-    canvasBackdrop: com.kyant.backdrop.backdrops.LayerBackdrop? = null
+    onEditSelectedNumber: () -> Unit = {},
+    canvasBackdrop: com.kyant.backdrop.backdrops.LayerBackdrop? = null,
+    /** 面板按住状态（画布据此跳过单指操作，避免点浮动条空白穿透画图） */
+    onPanelTouch: (Boolean) -> Unit = {},
+    /** 块编辑器复用同一状态栏：屏蔽读主画布 selection/primitives/pendingEdit 的分支，
+     *  只显示纯工具状态控件（线宽/标准/正方形/正圆），避免串数据或误删主画布图元。 */
+    blockEditor: Boolean = false
 ) {
     val tool = viewModel.currentTool
+    // 块编辑器里 SELECT / ANNOTATE / RANGE / NUM_ARRAY / TEXT 分支硬编码读主画布状态，直接显示会串数据
+    if (blockEditor && tool !in setOf(ToolType.FREEHAND, ToolType.LINE,
+            ToolType.RECTANGLE, ToolType.CIRCLE, ToolType.ERASER)) return
     // 工具栏只在有内容时出现：SELECT 无选中/无阵列时整条隐藏（原「选择」标题已删，避免空胶囊）
     if (tool == ToolType.SELECT && !viewModel.arrayActive &&
         viewModel.selection.selectedIndices.isEmpty()) return
@@ -1587,6 +1997,7 @@ private fun BoxScope.FloatingStatusBar(
                 ) else Modifier
                     .background(Color(0xFF2A2A2A), RoundedCornerShape(16.dp))
             )
+            .panelTouchGuard(onPanelTouch)
     ) {
         Row(
             modifier = Modifier.height(36.dp).padding(horizontal = 10.dp),
@@ -1666,6 +2077,29 @@ private fun BoxScope.FloatingStatusBar(
                                 Icon(Icons.Outlined.Edit, "编辑文字", Modifier.size(14.dp), tint = adapt(Color.White))
                             }
                         }
+                        // 单选数字：直接编辑数值（同上，图标与文字编辑一致）
+                        val singleNumSel = viewModel.selection.selectedIndices.singleOrNull()
+                            ?.let { viewModel.primitives.getOrNull(it) as? DrawingPrimitive.NumberLabelPrimitive }
+                        if (singleNumSel != null) {
+                            IconButton(onClick = onEditSelectedNumber, modifier = btnMod) {
+                                Icon(Icons.Outlined.Edit, "编辑数字", Modifier.size(14.dp), tint = adapt(Color.White))
+                            }
+                        }
+                        // 全部为数字类（普通数字 / 区间 / 数阵拆出的数字）：整组 +1 / −1
+                        val allNumbers = viewModel.selection.selectedIndices.isNotEmpty() &&
+                            viewModel.selection.selectedIndices.all { i ->
+                                viewModel.primitives.getOrNull(i)?.let { NumberOps.isNumberLike(it) } == true
+                            }
+                        if (allNumbers) {
+                            IconButton(onClick = { viewModel.stepSelectedNumbers(-1) }, modifier = btnMod) {
+                                Icon(Icons.Default.ExposureNeg1, "全部减一", Modifier.size(15.dp),
+                                    tint = adapt(Color(0xFF64B5F6)))
+                            }
+                            IconButton(onClick = { viewModel.stepSelectedNumbers(1) }, modifier = btnMod) {
+                                Icon(Icons.Default.ExposurePlus1, "全部加一", Modifier.size(15.dp),
+                                    tint = adapt(Color(0xFF64B5F6)))
+                            }
+                        }
                         IconButton(onClick = { viewModel.executeSelectionAction(SelectionAction.PROPERTIES) }, modifier = btnMod) {
                             Icon(Icons.Outlined.Settings, "Props", Modifier.size(14.dp), tint = adapt(Color.White))
                         }
@@ -1693,13 +2127,19 @@ private fun BoxScope.FloatingStatusBar(
                                 }
                             }
                             val fontValue = selFonts.maxOrNull() ?: 40f
+                            // 锚点在「选中集合」变化时锁存一次，拖动过程中只读不写。
+                            // 若用 fontValue 自身当圆心，范围永远以自己为中心 → thumb 恒居中、档位恒 50，
+                            // 拖动就退化成「点一下 ×10/÷10」的倍率按钮。
+                            val fontAnchor = rememberFontAnchor(viewModel.selection.selectedIndices, fontValue)
+                            val fontRange = fontRangeAround(fontAnchor)
                             Spacer(Modifier.width(6.dp))
                             Text("字号", fontSize = 10.sp, color = adapt(Color(0xFFFFFFFF)))
                             Spacer(Modifier.width(4.dp))
                             CompactSlider(
                                 value = fontValue,
                                 onValueChange = { v -> viewModel.updateSelectedFontSize(v) },
-                                valueRange = 30f..600f,
+                                valueRange = fontRange,
+                                logarithmic = true,
                                 modifier = Modifier.width(76.dp).height(32.dp),
                                 thumbSize = 12.dp, trackHeight = 6.dp
                             )
@@ -1715,8 +2155,18 @@ private fun BoxScope.FloatingStatusBar(
                             var checkedTypes by remember(typeCounts) { mutableStateOf(typeCounts.keys.toSet()) }
                             AlertDialog(onDismissRequest = { showFilter = false },
                                 title = {
-                                    Text("筛选类型", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Color(0xFF222222),
-                                        modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center)
+                                    Box(Modifier.fillMaxWidth()) {
+                                        Text("筛选类型", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Color(0xFF222222),
+                                            modifier = Modifier.align(Alignment.Center))
+                                        // 取消全选（icon-only）：清空全部勾选，可再逐个挑回
+                                        IconButton(
+                                            onClick = { checkedTypes = emptySet() },
+                                            modifier = Modifier.align(Alignment.CenterEnd).size(28.dp)
+                                        ) {
+                                            Icon(Icons.Outlined.Deselect, "取消全选", Modifier.size(18.dp),
+                                                tint = if (checkedTypes.isEmpty()) Color(0xFF1565C0) else Color(0xFF777777))
+                                        }
+                                    }
                                 },
                                 containerColor = Color(0xFFF7F7F7),
                                 shape = RoundedCornerShape(16.dp),
@@ -1821,6 +2271,8 @@ private fun BoxScope.FloatingStatusBar(
                     Spacer(Modifier.width(6.dp))
                     // Font size slider
                     val currentFs = if (peActive) viewModel.getPendingEffectiveFontSize() else viewModel.numberLabel.fontSize
+                    val fontAnchor = rememberFontAnchor(viewModel.currentTool to peActive, currentFs)
+                    val fontRange = fontRangeAround(fontAnchor)
                     Text("字号", fontSize = 10.sp, color = adapt(Color(0xFFFFFFFF)))
                     Spacer(Modifier.width(6.dp))
                     CompactSlider(
@@ -1831,13 +2283,14 @@ private fun BoxScope.FloatingStatusBar(
                             else
                                 viewModel.setNumberFontSize(newSize)
                                                         },
-                                                        valueRange = 30f..600f,
+                                                        valueRange = fontRange,
+                                                        logarithmic = true,
                         modifier = Modifier.width(80.dp).height(32.dp),
                         thumbSize = 12.dp,
                         trackHeight = 6.dp
                     )
                     Spacer(Modifier.width(6.dp))
-                    Text("${(((currentFs - 30f) / 570f).coerceIn(0f, 1f) * 99 + 0.5f).toInt() + 1}",
+                    Text("${fontLevelInRange(currentFs, fontRange)}",
                         fontSize = 12.sp, color = adapt(Color(0xFFFFFFFF)), modifier = Modifier.width(20.dp))
                     Spacer(Modifier.width(4.dp))
                     // Orientation toggle
@@ -1874,18 +2327,21 @@ private fun BoxScope.FloatingStatusBar(
                     Spacer(Modifier.width(4.dp))
                     // Font size slider
                     val currentFs = if (peActive && peRange != null) viewModel.getPendingEffectiveFontSize() else viewModel.rangeLabel.fontSize
+                    val fontAnchor = rememberFontAnchor(viewModel.currentTool to peActive, currentFs)
+                    val fontRange = fontRangeAround(fontAnchor)
                     Text("字号", fontSize = 12.sp, color = adapt(Color(0xFFFFFFFF)))
                     Spacer(Modifier.width(6.dp))
                     CompactSlider(
                         value = currentFs,
                         onValueChange = { if (peActive && peRange != null) viewModel.updatePendingRangeFontSize(it) else viewModel.setRangeFontSize(it) },
-                        valueRange = 20f..600f,
+                        valueRange = fontRange,
+                        logarithmic = true,
                         modifier = Modifier.width(80.dp).height(32.dp),
                         thumbSize = 12.dp,
                         trackHeight = 6.dp
                     )
                     Spacer(Modifier.width(6.dp))
-                    Text("${(((currentFs - 20f) / 580f).coerceIn(0f, 1f) * 99 + 0.5f).toInt() + 1}",
+                    Text("${fontLevelInRange(currentFs, fontRange)}",
                         fontSize = 12.sp, color = adapt(Color(0xFFFFFFFF)), modifier = Modifier.width(28.dp))
                     Spacer(Modifier.width(6.dp))
                     SmallToggleChip(
@@ -1914,19 +2370,22 @@ private fun BoxScope.FloatingStatusBar(
                         modifier = Modifier.clickable { onShowNumArrayDialog() }
                     )
                     Spacer(Modifier.width(4.dp))
-                    // Font size slider
+                    // Font size slider（锚点按「是否在阵列编辑中」锁存）
+                    val fontAnchor = rememberFontAnchor(viewModel.numArrayActive, na.fontSize)
+                    val fontRange = fontRangeAround(fontAnchor)
                     Text("字号", fontSize = 12.sp, color = adapt(Color(0xFFFFFFFF)))
                     Spacer(Modifier.width(6.dp))
                     CompactSlider(
                         value = na.fontSize,
                         onValueChange = { viewModel.setNumArrayFontSize(it) },
-                        valueRange = 20f..600f,
+                        valueRange = fontRange,
+                        logarithmic = true,
                         modifier = Modifier.width(80.dp).height(32.dp),
                         thumbSize = 12.dp,
                         trackHeight = 6.dp
                     )
                     Spacer(Modifier.width(6.dp))
-                    Text("${(((na.fontSize - 20f) / 580f).coerceIn(0f, 1f) * 99 + 0.5f).toInt() + 1}",
+                    Text("${fontLevelInRange(na.fontSize, fontRange)}",
                         fontSize = 12.sp, color = adapt(Color(0xFFFFFFFF)), modifier = Modifier.width(28.dp))
                     Spacer(Modifier.width(6.dp))
                     // 外圈开关（方向改由画布上的方向手柄拖动调整）
@@ -1959,27 +2418,90 @@ private fun BoxScope.FloatingStatusBar(
                     val ct = viewModel.currentLineStyle
                     val ltLabel = when (ct.type) { LineType.DASHED -> "虚线"; LineType.LIGHTNING -> "闪电"; else -> "实线" }
                     Text("线宽:${viewModel.strokeWidth.toInt()} $ltLabel", fontSize = 11.sp, color = adapt(Color(0xFFD6D6D6)))
-                    Spacer(Modifier.width(6.dp))
-                    SmallToggleChip(
-                        light = glass,
-                        label = "正方形",
-                        selected = viewModel.rectangleSquareMode,
-                        onClick = { viewModel.toggleRectangleSquareMode() },
-                        enabled = !viewModel.pendingEdit.isActive()
-                    )
+                    if (!blockEditor) {
+                        Spacer(Modifier.width(6.dp))
+                        SmallToggleChip(
+                            light = glass,
+                            label = "正方形",
+                            selected = viewModel.rectangleSquareMode,
+                            onClick = { viewModel.toggleRectangleSquareMode() },
+                            enabled = !viewModel.pendingEdit.isActive()
+                        )
+                    }
                 }
                 ToolType.CIRCLE -> {
                     val ct = viewModel.currentLineStyle
                     val ltLabel = when (ct.type) { LineType.DASHED -> "虚线"; LineType.LIGHTNING -> "闪电"; else -> "实线" }
                     Text("线宽:${viewModel.strokeWidth.toInt()} $ltLabel", fontSize = 11.sp, color = adapt(Color(0xFFD6D6D6)))
-                    Spacer(Modifier.width(6.dp))
-                    SmallToggleChip(
-                        light = glass,
-                        label = "正圆",
-                        selected = viewModel.circleCircleMode,
-                        onClick = { viewModel.toggleCircleCircleMode() },
-                        enabled = !viewModel.pendingEdit.isActive()
-                    )
+                    if (!blockEditor) {
+                        Spacer(Modifier.width(6.dp))
+                        SmallToggleChip(
+                            light = glass,
+                            label = "正圆",
+                            selected = viewModel.circleCircleMode,
+                            onClick = { viewModel.toggleCircleCircleMode() },
+                            enabled = !viewModel.pendingEdit.isActive()
+                        )
+                    }
+                }
+                ToolType.FILL -> {
+                    // 填充色色条：12 个常用色无缝均分整条。按下即选当前色块，按住横向拖动实时切换；
+                    // 当前填充色所在色块加描边（颜色不在色条里则不描边）。
+                    val fillPalette = remember {
+                        listOf(
+                            Color(0xFF000000), Color(0xFF555555), Color(0xFFAAAAAA), Color(0xFFFFFFFF),
+                            Color(0xFFE53935), Color(0xFFFB8C00), Color(0xFFFDD835), Color(0xFF43A047),
+                            Color(0xFF00ACC1), Color(0xFF1E88E5), Color(0xFF8E24AA), Color(0xFFD81B60)
+                        )
+                    }
+                    // 当前色只在绘制阶段读（走 State，值变化只重绘不重组）；手势闭包只写不读，不存在捕获旧值
+                    val curFill = rememberUpdatedState(viewModel.fillColor)
+                    Box(
+                        modifier = Modifier
+                            .width(220.dp)
+                            .height(22.dp)
+                            .clip(RoundedCornerShape(11.dp))
+                            .panelTouchGuard(onPanelTouch)
+                            .pointerInput(fillPalette) {
+                                awaitEachGesture {
+                                    val down = awaitFirstDown(requireUnconsumed = false)
+                                    val blockW = size.width / fillPalette.size.toFloat()
+                                    fun pickColor(x: Float) =
+                                        fillPalette[(x / blockW).toInt().coerceIn(0, fillPalette.size - 1)]
+                                    viewModel.setFillColor(pickColor(down.position.x))
+                                    down.consume()
+                                    // 按住不放：滑过哪个色块就切到哪个色块，抬起或指针消失为止
+                                    while (true) {
+                                        val ev = awaitPointerEvent()
+                                        val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
+                                        if (!ch.pressed) break
+                                        viewModel.setFillColor(pickColor(ch.position.x))
+                                        ch.consume()
+                                    }
+                                }
+                            }
+                    ) {
+                        Canvas(Modifier.fillMaxSize()) {
+                            val n = fillPalette.size
+                            val blockW = size.width / n
+                            fillPalette.forEachIndexed { i, c ->
+                                drawRect(c, Offset(blockW * i, 0f), Size(blockW, size.height))
+                            }
+                            // 选中标识：外 2dp 深色描边 + 内 1dp 白圈（白块上深色边也看得清）
+                            val selIdx = fillPalette.indexOfFirst { it.toArgb() == curFill.value.toArgb() }
+                            if (selIdx >= 0) {
+                                val outer = 2.dp.toPx()
+                                val inner = 1.dp.toPx()
+                                val x0 = blockW * selIdx
+                                drawRect(Color(0xFF1C1C1C), Offset(x0 + outer / 2f, outer / 2f),
+                                    Size(blockW - outer, size.height - outer), style = Stroke(outer))
+                                drawRect(Color.White, Offset(x0 + outer + inner / 2f, outer + inner / 2f),
+                                    Size((blockW - outer * 2f - inner).coerceAtLeast(0f),
+                                        (size.height - outer * 2f - inner).coerceAtLeast(0f)),
+                                    style = Stroke(inner))
+                            }
+                        }
+                    }
                 }
                 ToolType.TEXT -> {
                     val pe = viewModel.pendingEdit
@@ -1988,6 +2510,8 @@ private fun BoxScope.FloatingStatusBar(
                     // 不显示输入的文字内容，只保留字号 + 方向切换
                     // Font size slider（范围与缩放钳制一致 30..600，右侧显示 1-100 等级）
                     val currentFs = if (peActive) viewModel.getPendingEffectiveFontSize() else viewModel.getLastTextFontSize()
+                    val fontAnchor = rememberFontAnchor(viewModel.currentTool to peActive, currentFs)
+                    val fontRange = fontRangeAround(fontAnchor)
                     Text("字号", fontSize = 10.sp, color = adapt(Color(0xFFFFFFFF)))
                     Spacer(Modifier.width(6.dp))
                     CompactSlider(
@@ -1996,13 +2520,14 @@ private fun BoxScope.FloatingStatusBar(
                             if (peActive) viewModel.updatePendingFontSize(it)
                             else viewModel.setLastTextFontSize(it)
                         },
-                        valueRange = 30f..600f,
+                        valueRange = fontRange,
+                        logarithmic = true,
                         modifier = Modifier.width(80.dp).height(32.dp),
                         thumbSize = 12.dp,
                         trackHeight = 6.dp
                     )
                     Spacer(Modifier.width(6.dp))
-                    Text("${(((currentFs - 30f) / 570f).coerceIn(0f, 1f) * 99 + 0.5f).toInt() + 1}",
+                    Text("${fontLevelInRange(currentFs, fontRange)}",
                         fontSize = 12.sp, color = adapt(Color(0xFFFFFFFF)), modifier = Modifier.width(20.dp))
                     Spacer(Modifier.width(4.dp))
                     // Orientation toggle — read from pendingEdit when active, else from persisted state
@@ -2528,7 +3053,8 @@ private enum class PropCat(val label: String, val icon: String) {
 
 private fun categorizePrimitive(p: DrawingPrimitive): PropCat = when (p) {
     is DrawingPrimitive.FreehandPath, is DrawingPrimitive.RectanglePrimitive,
-    is DrawingPrimitive.CirclePrimitive, is DrawingPrimitive.LinePrimitive -> PropCat.GRAPHICS
+    is DrawingPrimitive.CirclePrimitive, is DrawingPrimitive.LinePrimitive,
+    is DrawingPrimitive.FillRegionPrimitive -> PropCat.GRAPHICS
     is DrawingPrimitive.NumberLabelPrimitive, is DrawingPrimitive.RangeLabelPrimitive -> PropCat.NUMBER
     is DrawingPrimitive.TextPrimitive -> PropCat.TEXT
     is DrawingPrimitive.BlockRefPrimitive -> PropCat.BLOCK
@@ -2569,10 +3095,53 @@ private fun EditSelectedTextDialog(
     }
 }
 
+/** 编辑选中数字的弹窗：预填当前数值，确认后整段写回（不改变字号/颜色/方向/外圈）。 */
+@Composable
+private fun EditSelectedNumberDialog(
+    initial: Int?,
+    onConfirm: (Int) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val focusReq = remember { FocusRequester() }
+    LaunchedEffect(Unit) { delay(120); focusReq.requestFocus() }
+    val initText = initial?.toString() ?: ""
+    var tv by remember { mutableStateOf(TextFieldValue(initText, TextRange(initText.length))) }
+    Dialog(onDismissRequest = onDismiss) {
+        GlassOverlayEffect()
+        Surface(shape = RoundedCornerShape(16.dp), color = Color(0xE0FFFFFF), modifier = Modifier.width(300.dp)) {
+            Column(Modifier.padding(20.dp)) {
+                Text("编辑数字", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Color(0xFF2A2A2A))
+                Spacer(Modifier.height(12.dp))
+                OutlinedTextField(tv, { input ->
+                    // 只留前导负号与数字，最多 9 位（与 NumberOps 的纯数字口径一致）
+                    val neg = input.text.trimStart().startsWith("-")
+                    val digits = input.text.filter { it.isDigit() }.take(9)
+                    val s = if (neg && digits.isNotEmpty()) "-$digits" else digits
+                    tv = TextFieldValue(s, TextRange(s.length))
+                }, label = { Text("数值") }, singleLine = true,
+                    modifier = Modifier.fillMaxWidth().focusRequester(focusReq)
+                        .onFocusChanged { if (it.isFocused) tv = tv.copy(selection = TextRange(0, tv.text.length)) },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = Color(0xFF64B5F6), unfocusedBorderColor = Color(0xFF666666),
+                        cursorColor = Color(0xFF2A2A2A), focusedTextColor = Color(0xFF2A2A2A), unfocusedTextColor = Color(0xFF2A2A2A),
+                        focusedLabelColor = Color(0xFF64B5F6), unfocusedLabelColor = Color(0xFFAAAAAA)))
+                Spacer(Modifier.height(12.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    TextButton(onClick = onDismiss,
+                        colors = ButtonDefaults.textButtonColors(contentColor = Color(0xFF666666))) { Text("取消") }
+                    Spacer(Modifier.width(8.dp))
+                    TextButton(onClick = { tv.text.toIntOrNull()?.let(onConfirm) },
+                        colors = ButtonDefaults.textButtonColors(contentColor = Color(0xFF64B5F6))) { Text("确定") }
+                }
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun PropertiesDialog(vm: DrawingViewModel) {
-            GlassOverlayEffect()
+private fun PropertiesDialog(vm: DrawingViewModel) {            GlassOverlayEffect()
     val indices = vm.selection.selectedIndices.toList()
     val primitives = indices.mapNotNull { i -> vm.primitives.getOrNull(i) }
     val typeCounts = primitives.groupBy { categorizePrimitive(it) }.mapValues { it.value.size }
@@ -2737,11 +3306,15 @@ private fun ColumnScope.TextNumPropsPanel(vm: DrawingViewModel, p: DrawingPrimit
 
     // 字号
     PropSectionTitle("字号")
+    // 锚点按选中图元 p 锁存：拖动滑块只改字号、不动锚点
+    val fontAnchor = rememberFontAnchor(p, fontSize)
+    val fontRange = fontRangeAround(fontAnchor)
     Row(verticalAlignment = Alignment.CenterVertically) {
         CompactSlider(
             value = fontSize,
             onValueChange = { fontSize = it; vm.updateSelectedFontSize(it) },
-            valueRange = 30f..600f,
+            valueRange = fontRange,
+            logarithmic = true,
             modifier = Modifier.weight(1f).height(28.dp),
             thumbSize = 12.dp, trackHeight = 6.dp,
             trackColor = Color(0xFFDCDCDC), activeColor = Color(0xFF1565C0)
@@ -2825,22 +3398,18 @@ private fun ColumnScope.BlockPropsPanel(vm: DrawingViewModel, p: DrawingPrimitiv
     }
     Spacer(Modifier.height(14.dp))
 
-    // 缩放
-    // 块 scale 可以很大（无业务上限），0.1×~500× 跨 5000 倍：线性滑块会把 1× 挤在最左边
-    // 二十几个像素里，这里用对数映射，1× 落在滑块中部
-    val scaleMin = 0.1f
-    val scaleMax = 500f
-    val lnMin = kotlin.math.ln(scaleMin)
-    val lnRange = kotlin.math.ln(scaleMax) - lnMin
+    // 缩放：以当前 scale 为锚点、上下各一个数量级的对数区间（与字号滑块同口径）。
+    // 旧定值 0.1×~500× 在放大画布后不够用：视口自适应插入可达几十万倍，
+    // 一旦超出就 coerceIn(500) 卡死，轻点轨道直接跳回 500×。
+    val scaleAnchor = rememberFontAnchor(vm.selection.selectedIndices, bp.scale)
+    val scaleRange = blockScaleRangeAround(scaleAnchor)
     PropSectionTitle("缩放")
     Row(verticalAlignment = Alignment.CenterVertically) {
         CompactSlider(
-            value = ((kotlin.math.ln(scale.coerceIn(scaleMin, scaleMax)) - lnMin) / lnRange),
-            onValueChange = { t ->
-                val s = kotlin.math.exp(lnMin + t * lnRange)
-                scale = s; vm.updateSelectedBlockScale(s)
-            },
-            valueRange = 0f..1f,
+            value = scale.coerceIn(scaleRange),
+            onValueChange = { s -> scale = s; vm.updateSelectedBlockScale(s) },
+            valueRange = scaleRange,
+            logarithmic = true,
             modifier = Modifier.weight(1f).height(28.dp),
             thumbSize = 12.dp, trackHeight = 6.dp,
             trackColor = Color(0xFFDCDCDC), activeColor = Color(0xFF1565C0)
@@ -2900,6 +3469,11 @@ private fun BlockEditorScreen(
 
     var hasChanges = vm.blockEditorPrimitives.isNotEmpty()
     val blockBackdrop = rememberLayerBackdrop()
+    // 玻璃面板按住计数（块编辑器的画布也要防面板点击穿透）
+    var panelTouchCount by remember { mutableIntStateOf(0) }
+    val onPanelTouch: (Boolean) -> Unit = { active ->
+        panelTouchCount = (panelTouchCount + if (active) 1 else -1).coerceAtLeast(0)
+    }
 
     BackHandler {
         if (hasChanges) exitConfirmDlg = true
@@ -2926,6 +3500,8 @@ private fun BlockEditorScreen(
                 currentTool = vm.currentTool,
                 currentLineStyle = vm.currentLineStyle,
                 selectedIndices = if (vm.blockEditorSelectedIndex >= 0) setOf(vm.blockEditorSelectedIndex) else emptySet(),
+                // 变换中让 DrawingCanvas 跳过原图元绘制，由 PCO 画变换预览（与主画布同口径）
+                isTransforming = vm.blockEditorSelection.isTransforming,
                 globalLineScale = vm.globalLineScale,
                 blockDefs = vm.blockDefs,
                 eraserRadius = vm.eraserRadius,
@@ -2943,70 +3519,91 @@ private fun BlockEditorScreen(
                 onUpdateRotation = { r -> vm.blockEditorUpdatePendingRotation(r) },
                 onUpdateScale = { sx, sy -> vm.blockEditorUpdatePendingScale(sx, sy) },
                 onUpdatePrimitive = { p -> vm.blockEditorUpdatePendingPrimitive(p) },
-                onUpdateArrowSpan = { vm.updatePendingArrowSpan(it) },
-                onToggleRangeReversed = { vm.toggleRangeReversed() },
+                onUpdateArrowSpan = { vm.blockEditorUpdatePendingArrowSpan(it) },
+                onToggleRangeReversed = { vm.blockEditorToggleRangeReversed() },
+                selection = vm.blockEditorSelectionForOverlay(),
+                onMoveSelected = { dx, dy -> vm.blockEditorMoveSelected(dx, dy) },
+                onRotateSelected = { r -> vm.blockEditorRotateSelected(r) },
+                onScaleSelected = { sx, sy -> vm.blockEditorScaleSelected(sx, sy) },
+                onRectMidpointDrag = { idx, a -> vm.blockEditorMidpointDragSelected(idx, a) },
+                rectDragHandleWorld = vm.blockEditorRectDragHandleWorld?.let { Offset(it.x, it.y) },
+                onTransformEnd = { vm.blockEditorFinalizeTransform() },
+                onMoveSelectedLineEndpoint = { isStart, x, y -> vm.blockEditorMoveSelectedLineEndpoint(isStart, x, y) },
+                onSelectionDragEnd = { vm.blockEditorFinishSelectionDrag() },
+                orthoStep = vm.orthoMode,
+                onStepRotatePending = { d -> vm.blockEditorStepRotatePending(d) },
+                onStepRotateSelected = { d -> vm.blockEditorStepRotateSelected(d); vm.blockEditorFinalizeTransform() },
                 canvasBackdrop = blockBackdrop,
+                overlayTouchActive = { panelTouchCount > 0 },
                 modifier = Modifier.fillMaxSize()
             )
-        }
-        Row(
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .fillMaxWidth()
-                .glassSurface(
+            // 选中元素的精准微调（与主画布同款十字方向键）：单击一步、长按加速；连续微调合并一条撤销
+            if (vm.blockEditorSelection.selectedIndices.isNotEmpty() && !vm.blockEditorPendingEdit.isActive()) {
+                NudgePad(
+                    onNudge = { dx, dy -> vm.blockEditorNudgeSelection(dx, dy) },
+                    // 块编辑器用自己的视图缩放折算，步长同为屏幕 1px
+                    stepUnit = screenLenToWorld(1f, vm.blockEditorViewScale),
+                    modifier = Modifier.align(Alignment.BottomEnd).padding(end = 16.dp, bottom = glassToolbarInset() + 52.dp),
                     backdrop = blockBackdrop,
-                    shape = RoundedCornerShape(bottomStart = 20.dp, bottomEnd = 20.dp),
-                    fallback = Color(0xFFF7FFFFFF)
+                    onPanelTouch = onPanelTouch
                 )
-                .statusBarsPadding()
-                .height(50.dp)
-                .padding(horizontal = 4.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            IconButton(onClick = {
+            }
+            // 实时工具栏：与主画布复用同一组件，屏蔽读主画布数据的分支
+            FloatingStatusBar(
+                viewModel = vm,
+                onShowNumberDialog = {},
+                onShowRangeDialog = {},
+                onShowNumArrayDialog = {},
+                canvasBackdrop = blockBackdrop,
+                onPanelTouch = onPanelTouch,
+                blockEditor = true
+            )
+        }
+        // 顶栏复用主画布 GlassTopBar：正交 / 横竖屏按钮随组件自动回来，撤销重做走块编辑器独立栈
+        GlassTopBar(
+            title = "编辑图块",
+            vm = vm,
+            onBack = {
                 if (hasChanges) exitConfirmDlg = true
                 else { vm.blockEditorCancelPrimitive(); vm.cancelBlockDraft(); onBack() }
-            }, modifier = Modifier.size(36.dp)) {
-                Icon(Icons.Outlined.ArrowBack, "返回", Modifier.size(20.dp), tint = Color(0xFF2A2A2A))
-            }
-            Text("编辑图块", fontSize = 16.sp, fontWeight = FontWeight(500), color = Color(0xFF2A2A2A))
-            Spacer(Modifier.weight(1f))
-            IconButton(onClick = { vm.blockEditorUndo() }, enabled = vm.canBlockEditorUndo, modifier = Modifier.size(32.dp)) {
-                Icon(Icons.Outlined.Undo, "撤销", Modifier.size(20.dp),
-                    tint = if (vm.canBlockEditorUndo) Color(0xFF2A2A2A) else Color(0xFF9E9E9E))
-            }
-            IconButton(onClick = { vm.blockEditorRedo() }, enabled = vm.canBlockEditorRedo, modifier = Modifier.size(32.dp)) {
-                Icon(Icons.Outlined.Redo, "重做", Modifier.size(20.dp),
-                    tint = if (vm.canBlockEditorRedo) Color(0xFF2A2A2A) else Color(0xFF9E9E9E))
-            }
-            IconButton(onClick = {
-                val editId = vm.editingBlockId
-                if (editId != null) {
-                    val bd = vm.blockDefs.find { it.id == editId }
-                    val name = bd?.name ?: "图块"
-                    vm.saveBlockEditorBlock(name)
-                    onSave(name)
+            },
+            onImportDxf = {},
+            onOpenLayers = {},
+            onOpenBlocks = {},
+            onShare = {},
+            onShareImage = {},
+            backdrop = blockBackdrop,
+            onPanelTouch = onPanelTouch,
+            blockEditor = true,
+            onSave = {
+                if (vm.blockEditorHasUnconfirmed()) {
+                    // 待确认框/未抬手的图形不在已落定列表里，先让用户确认或取消，别静默丢弃
+                    Toast.makeText(ctx, "有未确认的图形，先确认或取消再保存", Toast.LENGTH_SHORT).show()
                 } else {
-                    saveDlg = true
+                    val editId = vm.editingBlockId
+                    if (editId != null) {
+                        val bd = vm.blockDefs.find { it.id == editId }
+                        val name = bd?.name ?: "图块"
+                        vm.saveBlockEditorBlock(name)
+                        onSave(name)
+                    } else {
+                        saveDlg = true
+                    }
                 }
-            }, modifier = Modifier.size(32.dp)) {
-                Icon(Icons.Outlined.Save, "保存", Modifier.size(20.dp), tint = Color(0xFF2A2A2A))
+            },
+            onDiscard = {
+                if (hasChanges) exitConfirmDlg = true
+                else { vm.blockEditorCancelPrimitive(); vm.cancelBlockDraft(); onBack() }
             }
-            TextButton(
-                onClick = {
-                    if (hasChanges) exitConfirmDlg = true
-                    else { vm.blockEditorCancelPrimitive(); vm.cancelBlockDraft(); onBack() }
-                },
-                colors = ButtonDefaults.textButtonColors(contentColor = Color(0xFFC62828))
-            ) { Text("放弃", fontSize = 13.sp) }
-        }
+        )
         BottomToolbar(
             viewModel = vm,
             onShowNumberDialog = {},
             onShowTextDialog = {},
             onShowRangeDialog = {},
             backdrop = blockBackdrop,
-            modifier = Modifier.align(Alignment.BottomCenter)
+            modifier = Modifier.align(Alignment.BottomCenter),
+            onPanelTouch = onPanelTouch
         )
         // 下拉菜单浮层（同窗真玻璃）：块编辑器独立部署，采样 blockBackdrop
         GlassMenuLayer(backdrop = blockBackdrop)
@@ -3021,11 +3618,16 @@ private fun BlockEditorScreen(
                 modifier = Modifier.focusRequester(focusReq).onFocusChanged { if (it.isFocused) blkNameTv = blkNameTv.copy(selection = TextRange(0, blkNameTv.text.length)) }) },
             confirmButton = {
                 TextButton(onClick = {
-                    val n = blkName.trim()
-                    if (n.isNotBlank()) {
-                        vm.saveBlockEditorBlock(n)
-                        saveDlg = false
-                        onSave(n)
+                    if (vm.blockEditorHasUnconfirmed()) {
+                        // 保留对话框，让用户回去处理待确认图形（不丢已输入的名字）
+                        Toast.makeText(ctx, "有未确认的图形，先确认或取消再保存", Toast.LENGTH_SHORT).show()
+                    } else {
+                        val n = blkName.trim()
+                        if (n.isNotBlank()) {
+                            vm.saveBlockEditorBlock(n)
+                            saveDlg = false
+                            onSave(n)
+                        }
                     }
                 }) { Text("保存") }
             },

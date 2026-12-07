@@ -1,10 +1,7 @@
 package com.scheda.app.ui.canvas
 
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.offset
@@ -27,7 +24,6 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
-import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import android.graphics.Paint
@@ -35,34 +31,14 @@ import android.graphics.Typeface
 import kotlin.math.abs
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import com.scheda.app.ui.components.panelTouchGuard
+import com.scheda.app.model.ArrayCountMapping
 import com.scheda.app.model.Bounds
+import com.scheda.app.model.BlockDef
 import com.scheda.app.model.DrawingPrimitive
 import com.scheda.app.model.LineStyle
 import com.scheda.app.model.LineType
 import com.scheda.app.model.Point2D
-import kotlin.math.ceil
-import kotlin.math.floor
-import kotlin.math.max
-import kotlin.math.min
-
-/**
- * 在 Initial 通道同步通知手柄按下/抬起。
- * Initial 通道早于同一事件的 Main 通道，因此 DrawingCanvas 处理该事件时已能看到标志，
- * 避免手柄拖动被画布当作"移动原始元素"抢走。
- */
-private fun Modifier.handleInterlock(onHandleActiveChanged: (Boolean) -> Unit): Modifier =
-    this.pointerInput(Unit) {
-        awaitEachGesture {
-            awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-            onHandleActiveChanged(true)
-            try {
-                waitForUpOrCancellation(PointerEventPass.Initial)
-            } finally {
-                // 协程取消（如阵列中途确认/取消）也必须复位，否则画布单指操作会被永久屏蔽
-                onHandleActiveChanged(false)
-            }
-        }
-    }
 
 /**
  * Array preview overlay with ghost elements and draggable handles for spacing and count.
@@ -96,6 +72,8 @@ fun ArrayOverlay(
     onHandleActiveChanged: (Boolean) -> Unit = {},
     primitives: List<DrawingPrimitive> = emptyList(),
     globalLineScale: Float = 1f,
+    // 块 ghost 渲染需要定义表（drawBlockContents 递归画块内容/嵌套块）
+    blockDefs: List<BlockDef> = emptyList(),
     modifier: Modifier = Modifier
 ) {
     if (rows <= 0 || cols <= 0) return
@@ -133,6 +111,13 @@ fun ArrayOverlay(
     val colCountScreen = worldToScreen(colCountX, colCountY)
     val rowCountScreen = worldToScreen(rowCountX, rowCountY)
 
+    // 手柄拖动换算必须读**实时**几何：pointerInput(Unit) 只在首次组合捕获参数，
+    // 进入阵列后移动图形 / 缩放画布会让捕获的旧包围盒、旧缩放与实时值错位，
+    // 表现为一按下数量手柄行列数就暴增、往回拖也减不回去（2026-11-20 修）。
+    val boundsState = rememberUpdatedState(bounds)
+    val canvasScaleState = rememberUpdatedState(canvasScale)
+    val flipCapPxState = rememberUpdatedState(with(density) { 120.dp.toPx() })
+
     // 数量手柄拖动中跟随手指（松手后吸附回整格边缘）
     var colCountDragX by remember { mutableStateOf<Float?>(null) }
     var rowCountDragY by remember { mutableStateOf<Float?>(null) }
@@ -152,6 +137,18 @@ fun ArrayOverlay(
                     val dy = r * (baseH + gapY) * dirY + selOffsetY
                     for (prim in primitives) {
                         when (prim) {
+                            is DrawingPrimitive.FillRegionPrimitive -> {
+                                val path = Path().apply {
+                                    fillType = androidx.compose.ui.graphics.PathFillType.EvenOdd
+                                    for (ring in prim.contours) {
+                                        if (ring.size < 3) continue
+                                        moveTo(ring[0].x + dx, ring[0].y + dy)
+                                        for (i in 1 until ring.size) lineTo(ring[i].x + dx, ring[i].y + dy)
+                                        close()
+                                    }
+                                }
+                                drawPath(path, ghostColor.copy(alpha = ghostColor.alpha * ghostAlpha))
+                            }
                             is DrawingPrimitive.FreehandPath -> {
                                 if (prim.points.size < 2) continue
                                 val modelPts = prim.points.map { Point2D(it.x + dx, it.y + dy) }
@@ -161,10 +158,10 @@ fun ArrayOverlay(
                                     color = ghostColor,
                                     strokeWidth = prim.strokeWidth,
                                     lineStyle = prim.lineStyle,
-                                    strokeScale = canvasScale * globalLineScale
+                                    strokeScale = globalLineScale
                                 )
                                 if (prim.lineStyle.type == LineType.LIGHTNING) {
-                                    drawLightningOnPolyline(modelPts, prim.isClosed, ghostColor, canvasScale * globalLineScale)
+                                    drawLightningOnPolyline(modelPts, prim.isClosed, ghostColor, globalLineScale)
                                 }
                             }
                             is DrawingPrimitive.RectanglePrimitive -> {
@@ -180,14 +177,14 @@ fun ArrayOverlay(
                                 }
                                 val pts = listOf(gcorner(-hw, -hh), gcorner(hw, -hh), gcorner(hw, hh), gcorner(-hw, hh))
                                 val path = Path().apply { moveTo(pts[0].x, pts[0].y); lineTo(pts[1].x, pts[1].y); lineTo(pts[2].x, pts[2].y); lineTo(pts[3].x, pts[3].y); close() }
-                                val sw = maxOf(prim.strokeWidth * canvasScale * globalLineScale, 1f)
+                                val sw = maxOf(prim.strokeWidth * globalLineScale, 1f)
                                 drawPath(path, ghostColor, style = Stroke(sw, cap = StrokeCap.Round, join = StrokeJoin.Round))
                             }
                             is DrawingPrimitive.CirclePrimitive -> {
                                 val center = worldToScreen(prim.centerX + dx, prim.centerY + dy)
                                 val rx = prim.radiusX * canvasScale
                                 val ry = prim.radiusY * canvasScale
-                                val sw = maxOf(prim.strokeWidth * canvasScale * globalLineScale, 1f)
+                                val sw = maxOf(prim.strokeWidth * globalLineScale, 1f)
                                 if (abs(prim.rotation) > 0.001f && abs(rx - ry) > 0.5f) {
                                     // 旋转椭圆：原生画布绕中心旋转
                                     val nc = drawContext.canvas.nativeCanvas
@@ -208,7 +205,7 @@ fun ArrayOverlay(
                             is DrawingPrimitive.LinePrimitive -> {
                                 val s = worldToScreen(prim.startX + dx, prim.startY + dy)
                                 val e = worldToScreen(prim.endX + dx, prim.endY + dy)
-                                val sw = maxOf(prim.strokeWidth * canvasScale * globalLineScale, 1f)
+                                val sw = maxOf(prim.strokeWidth * globalLineScale, 1f)
                                 drawLine(ghostColor, s, e, sw, StrokeCap.Round)
                             }
                             is DrawingPrimitive.TextPrimitive -> {
@@ -254,11 +251,36 @@ fun ArrayOverlay(
                                 nc.restore()
                             }
                             is DrawingPrimitive.BlockRefPrimitive -> {
+                                // 与 PFO 预览同口径画真实块内容（屏幕系）。
+                                // 本叠层没有 withTransform，一切都在屏幕坐标：
+                                //   · 几何变换矩阵的 scale 要含 canvasScale（世界→屏幕）
+                                //   · 线宽系数只带 globalLineScale（线宽不是几何，不该再乘一次世界缩放）
+                                // 此前这里是 strokeScale = canvasScale * globalLineScale，等于把线宽压成万分之一，
+                                // 大画布（0.0003）下幽灵单元几乎完全不可见。
+                                val bd = blockDefs.find { it.id == prim.blockDefId }
                                 val sc = worldToScreen(prim.x + dx, prim.y + dy)
-                                // Simple cross marker for block refs
-                                val sz = 8f * canvasScale
-                                drawLine(ghostColor, Offset(sc.x - sz, sc.y - sz), Offset(sc.x + sz, sc.y + sz), 1.5f)
-                                drawLine(ghostColor, Offset(sc.x + sz, sc.y - sz), Offset(sc.x - sz, sc.y + sz), 1.5f)
+                                if (bd != null && bd.primitives.isNotEmpty()) {
+                                    val absS = abs(prim.scale).coerceAtLeast(1e-4f)
+                                    drawBlockContents(
+                                        bd = bd,
+                                        blockDefs = blockDefs,
+                                        anchor = sc,
+                                        rotationRad = prim.rotation,
+                                        scale = prim.scale * canvasScale,
+                                        contentStrokeScale = blockContentStrokeScale(globalLineScale, prim.scale),
+                                        dashScale = globalLineScale,
+                                        alpha = ghostAlpha,
+                                        refStrokeWidth = prim.strokeWidth,
+                                        strokeFloorScale = 1f / absS,
+                                        flipX = prim.flipX,
+                                        flipY = prim.flipY
+                                    )
+                                } else {
+                                    // 定义缺失：小叉占位（原行为）
+                                    val sz = 8f   // 屏幕 px：占位标记不随世界缩放变化
+                                    drawLine(ghostColor, Offset(sc.x - sz, sc.y - sz), Offset(sc.x + sz, sc.y + sz), 1.5f)
+                                    drawLine(ghostColor, Offset(sc.x + sz, sc.y - sz), Offset(sc.x - sz, sc.y + sz), 1.5f)
+                                }
                             }
                         }
                     }
@@ -308,13 +330,13 @@ fun ArrayOverlay(
         val csDirXState = rememberUpdatedState(dirX)
         Box(Modifier.offset { IntOffset((colSpacingScreen.x - handleRadiusPx).toInt(), (colSpacingScreen.y - handleRadiusPx).toInt()) }
             .size(handleSize).clip(CircleShape)
-            .handleInterlock(onHandleActiveChanged)
+            .panelTouchGuard(onHandleActiveChanged)
             .pointerInput(Unit) {
                 detectDragGestures { ch, da ->
                     ch.consume()
                     // 最小间距 0：单元间距 = 图形宽度 + gap ≥ 图形宽度
                     // 反向阵列时向阵列生长方向（左）拖才增大间距
-                    val newGap = (csGapXState.value + da.x * csDirXState.value / canvasScale)
+                    val newGap = (csGapXState.value + da.x * csDirXState.value / canvasScaleState.value)
                         .coerceIn(0f, 10000f)
                     onGapXChange(newGap)
                 }
@@ -327,13 +349,13 @@ fun ArrayOverlay(
         val rsDirYState = rememberUpdatedState(dirY)
         Box(Modifier.offset { IntOffset((rowSpacingScreen.x - handleRadiusPx).toInt(), (rowSpacingScreen.y - handleRadiusPx).toInt()) }
             .size(handleSize).clip(CircleShape)
-            .handleInterlock(onHandleActiveChanged)
+            .panelTouchGuard(onHandleActiveChanged)
             .pointerInput(Unit) {
                 detectDragGestures { ch, da ->
                     ch.consume()
                     // 最小间距 0：单元间距 = 图形高度 + gap ≥ 图形高度
                     // 反向阵列时向阵列生长方向（上）拖才增大间距
-                    val newGap = (rsGapYState.value + da.y * rsDirYState.value / canvasScale)
+                    val newGap = (rsGapYState.value + da.y * rsDirYState.value / canvasScaleState.value)
                         .coerceIn(0f, 10000f)
                     onGapYChange(newGap)
                 }
@@ -346,11 +368,10 @@ fun ArrayOverlay(
         val colCountScreenState = rememberUpdatedState(colCountScreen)
         val canvasOffsetXState = rememberUpdatedState(canvasOffsetX)
         val selOffsetXState = rememberUpdatedState(selOffsetX)
-        val baseWState = rememberUpdatedState(baseW)
         val gapXState = rememberUpdatedState(gapX)
         Box(Modifier.offset { IntOffset((colCountScreenEff.x - handleRadiusPx).toInt(), (colCountScreenEff.y - handleRadiusPx).toInt()) }
             .size(handleSize).clip(CircleShape)
-            .handleInterlock(onHandleActiveChanged)
+            .panelTouchGuard(onHandleActiveChanged)
             .pointerInput(Unit) {
                 // 以拖动起点为锚累加位移，避免手柄吸附跳动造成计数失控
                 var anchorScreenX = 0f
@@ -367,34 +388,27 @@ fun ArrayOverlay(
                         ch.consume()
                         dragAccX += da.x
                         colCountDragX = anchorScreenX + dragAccX
-                        val fx = (anchorScreenX + dragAccX - canvasOffsetXState.value) / canvasScale - selOffsetXState.value
-                        val cellW = baseWState.value + gapXState.value
-                        if (cellW > 0.1f) {
-                            // 映射（与手柄位置语义严格对齐，手柄位于第 n 列外边缘）：
-                            //   正向域 n = 1 + ceil((fx - maxX)/cellW)，起动点恒等、跨出边缘即 2、满格 ±1；
-                            //   反向域 n = 1 + ceil((minX - fx)/cellW)，d<=0（大图形提前翻转）时取 2；
-                            //   翻转触发点 flipX = minX + max(0, baseW - flipCap)：从右边缘最多拖 flipCap 即翻转，
-                            //   不必物理穿过整个图形（治大图形/放大视图下"无法越过元素"）。
-                            //   中段（实体内）= 死区：保持 1 列、方向不变。
-                            val flipCap = with(density) { 120.dp.toPx() } / canvasScale
-                            val flipX = bounds.minX + max(0f, baseWState.value - flipCap)
-                            when {
-                                fx < flipX -> {
-                                    if (dirXState.value > 0) onDirXChange(-1)
-                                    val d = bounds.minX - fx
-                                    val n = if (d <= 0f) 2 else (1 + ceil(d / cellW).toInt()).coerceAtLeast(2)
-                                    if (n != colsState.value) onColsChange(n)
-                                }
-                                fx > bounds.maxX -> {
-                                    if (dirXState.value < 0) onDirXChange(1)
-                                    val u = (fx - bounds.maxX) / cellW
-                                    val n = if (u <= 0f) 1 else (1 + ceil(u).toInt()).coerceAtLeast(2)
-                                    if (n != colsState.value) onColsChange(n)
-                                }
-                                else -> {
-                                    if (colsState.value != 1) onColsChange(1)
-                                }
-                            }
+                        val sc = canvasScaleState.value
+                        val b = boundsState.value
+                        val fx = (anchorScreenX + dragAccX - canvasOffsetXState.value) / sc - selOffsetXState.value
+                        val bw = b.maxX - b.minX
+                        val cellW = bw + gapXState.value
+                        // 映射（与手柄位置语义严格对齐，手柄位于第 n 列外边缘；实现见 ArrayCountMapping）：
+                        //   正向域 1+ceil((fx-maxX)/cellW)，起手恒等、跨出边缘即 2；
+                        //   反向域 1+ceil((minX-fx)/cellW)，翻转点 flipX = minX+max(0,baseW-flipCap)；
+                        //   中段（实体内）死区：保持 1 列、方向不变。
+                        val target = ArrayCountMapping.countForAxis(
+                            finger = fx,
+                            min = b.minX,
+                            max = b.maxX,
+                            base = bw,
+                            cell = cellW,
+                            flipCap = flipCapPxState.value / sc,
+                            dir = dirXState.value,
+                        )
+                        if (target != null) {
+                            if (target.dir != dirXState.value) onDirXChange(target.dir)
+                            if (target.count != colsState.value) onColsChange(target.count)
                         }
                     }
                 )
@@ -406,11 +420,10 @@ fun ArrayOverlay(
         val rowCountScreenState = rememberUpdatedState(rowCountScreen)
         val canvasOffsetYState = rememberUpdatedState(canvasOffsetY)
         val selOffsetYState = rememberUpdatedState(selOffsetY)
-        val baseHState = rememberUpdatedState(baseH)
         val gapYState = rememberUpdatedState(gapY)
         Box(Modifier.offset { IntOffset((rowCountScreenEff.x - handleRadiusPx).toInt(), (rowCountScreenEff.y - handleRadiusPx).toInt()) }
             .size(handleSize).clip(CircleShape)
-            .handleInterlock(onHandleActiveChanged)
+            .panelTouchGuard(onHandleActiveChanged)
             .pointerInput(Unit) {
                 var anchorScreenY = 0f
                 var dragAccY = 0f
@@ -426,30 +439,25 @@ fun ArrayOverlay(
                         ch.consume()
                         dragAccY += da.y
                         rowCountDragY = anchorScreenY + dragAccY
-                        val fy = (anchorScreenY + dragAccY - canvasOffsetYState.value) / canvasScale - selOffsetYState.value
-                        val cellH = baseHState.value + gapYState.value
-                        if (cellH > 0.1f) {
-                            // 与列数手柄同款映射（纵向）：正向 1+ceil、反向 1+ceil（d<=0 取 2）、
-                            // 翻转触发点 flipY = minY + max(0, baseH - flipCap)、中段死区 1。
-                            val flipCap = with(density) { 120.dp.toPx() } / canvasScale
-                            val flipY = bounds.minY + max(0f, baseHState.value - flipCap)
-                            when {
-                                fy < flipY -> {
-                                    if (dirYState.value > 0) onDirYChange(-1)
-                                    val d = bounds.minY - fy
-                                    val n = if (d <= 0f) 2 else (1 + ceil(d / cellH).toInt()).coerceAtLeast(2)
-                                    if (n != rowsState.value) onRowsChange(n)
-                                }
-                                fy > bounds.maxY -> {
-                                    if (dirYState.value < 0) onDirYChange(1)
-                                    val u = (fy - bounds.maxY) / cellH
-                                    val n = if (u <= 0f) 1 else (1 + ceil(u).toInt()).coerceAtLeast(2)
-                                    if (n != rowsState.value) onRowsChange(n)
-                                }
-                                else -> {
-                                    if (rowsState.value != 1) onRowsChange(1)
-                                }
-                            }
+                        val sc = canvasScaleState.value
+                        val b = boundsState.value
+                        val fy = (anchorScreenY + dragAccY - canvasOffsetYState.value) / sc - selOffsetYState.value
+                        val bh = b.maxY - b.minY
+                        val cellH = bh + gapYState.value
+                        // 与列数手柄同款映射（纵向，实现见 ArrayCountMapping）：
+                        // 正向 1+ceil、反向 1+ceil（d<=0 取 2）、翻转点 flipY = minY+max(0,baseH-flipCap)、中段死区 1。
+                        val target = ArrayCountMapping.countForAxis(
+                            finger = fy,
+                            min = b.minY,
+                            max = b.maxY,
+                            base = bh,
+                            cell = cellH,
+                            flipCap = flipCapPxState.value / sc,
+                            dir = dirYState.value,
+                        )
+                        if (target != null) {
+                            if (target.dir != dirYState.value) onDirYChange(target.dir)
+                            if (target.count != rowsState.value) onRowsChange(target.count)
                         }
                     }
                 )

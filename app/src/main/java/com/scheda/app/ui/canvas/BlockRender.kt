@@ -26,7 +26,7 @@ import kotlin.math.sin
 private fun radToDeg(rad: Float): Float = radToDegrees(rad)
 
 /**
- * 块引用的唯一锚定变换：`T(anchor) · R(rotation) · S(scale) · T(-shapeCentroid)`
+ * 块引用的唯一锚定变换：`T(anchor) · R(rotation) · S(scale) · F(flip) · T(-shapeCentroid)`
  *
  * 数学等价于 model 包的 [com.scheda.app.model.blockMapPoint]（包围盒/DXF 导出用它算点），
  * 两侧必须保持一致——渲染侧走矩阵，非渲染侧走点映射。
@@ -35,7 +35,9 @@ private fun radToDeg(rad: Float): Float = radToDegrees(rad)
  * 同一个公式也被预览（PostCreationOverlay）、包围盒（computeBlockRefWorldBounds / pfoWorldBounds）、
  * DXF 导出（DxfExporter.explodePrimitives）使用，四者必须保持一致。
  *
- * ⚠️ Canvas 变换是右乘：`v' = anchor + R(S(v - centroid))`。
+ * flipX/flipY（镜像翻转）在缩放之后、减形心之前生效：绕形心翻转，形心仍落锚点。
+ *
+ * ⚠️ Canvas 变换是右乘：`v' = anchor + R(S(F(v - centroid)))`。
  * 形心的平移必须写在**最内层**（最后调用）；写成
  * `translate(anchor - centroid*scale) → rotate → scale`（平移在外层）会让平移量不参与旋转，
  * 块一转内容就整体飘离锚点（实测旋转 45° 可偏出数百世界单位）。
@@ -45,12 +47,15 @@ private inline fun DrawScope.withBlockTransform(
     rotationRad: Float,
     scale: Float,
     centroid: Point2D,
+    flipX: Boolean = false,
+    flipY: Boolean = false,
     block: DrawScope.() -> Unit
 ) {
     withTransform({
         translate(anchor.x, anchor.y)
         rotate(radToDeg(rotationRad), Offset.Zero)
         scale(scale, scale, Offset.Zero)
+        if (flipX || flipY) scale(if (flipX) -1f else 1f, if (flipY) -1f else 1f, Offset.Zero)
         translate(-centroid.x, -centroid.y)
     }, block)
 }
@@ -77,13 +82,15 @@ internal fun DrawScope.drawBlockContents(
     dashScale: Float,
     alpha: Float = 1f,
     refStrokeWidth: Float = 1f,
-    strokeFloorScale: Float = 1f
+    strokeFloorScale: Float = 1f,
+    flipX: Boolean = false,
+    flipY: Boolean = false
 ) {
     val centroid = blockContentCentroid(bd.primitives) ?: Point2D(0f, 0f)
     // 块整体线宽跟随块引用线宽（插入时=当前画笔线宽）。DXF 导入的块内线宽是 CAD 口径 0.25mm 级，
     // 直接用会细到几乎看不见；这里按 引用线宽/块内基准 放大，块内相对粗细不变。
     val lwScale = blockLineWidthScale(bd.primitives, refStrokeWidth)
-    withBlockTransform(anchor, rotationRad, scale, centroid) {
+    withBlockTransform(anchor, rotationRad, scale, centroid, flipX, flipY) {
         for (prim in bd.primitives) {
             // 块内每个图元走与画布完全相同的 drawPrimitive（唯一图元渲染入口），
             // 旋转/区间/嵌套块/尖角/线宽比例等行为才不会在预览里缺失。
@@ -116,11 +123,13 @@ internal fun DrawScope.drawBlockGlow(
     inflate: Float,
     gc: Color,
     refStrokeWidth: Float = 1f,
-    strokeFloorScale: Float = 1f
+    strokeFloorScale: Float = 1f,
+    flipX: Boolean = false,
+    flipY: Boolean = false
 ) {
     val centroid = blockContentCentroid(bd.primitives) ?: Point2D(0f, 0f)
     val lwScale = blockLineWidthScale(bd.primitives, refStrokeWidth)
-    withBlockTransform(anchor, rotationRad, scale, centroid) {
+    withBlockTransform(anchor, rotationRad, scale, centroid, flipX, flipY) {
         for (prim in bd.primitives) {
             drawSelectionGlowPass(
                 prim, inflate, gc,

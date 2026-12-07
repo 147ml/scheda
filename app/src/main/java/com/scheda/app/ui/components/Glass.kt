@@ -11,6 +11,8 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.navigationBars
@@ -19,6 +21,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.State
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
@@ -28,6 +31,8 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.kyant.backdrop.Backdrop
@@ -39,7 +44,7 @@ import com.kyant.backdrop.highlight.Highlight
 import com.kyant.backdrop.highlight.HighlightStyle
 
 /**
- * 统一液态玻璃口径（与 Nota / Scheda 浮动状态栏实参一致）：
+ * 统一液态玻璃口径：
  * vibrancy + blur(2dp) + lens(12, 24) + 膜 0x0AFFFFFF。
  * 改观感只动这几个参数，别在调用点各写一套。
  */
@@ -47,7 +52,7 @@ val GlassTint = Color(0x0AFFFFFF)
 val GlassFallback = Color(0xFF2A2A2A)
 
 /**
- * 边缘光统一口径（2026-11-08，与快记 / Nota / 文件盒子 / MarkPeek 同一套）：
+ * 边缘光统一口径：
  * 白色 + Plus 相加，0.15dp 芯 / 0.8dp 模糊 / alpha 1.0 / 光角 40° / falloff 1.5。
  *
  * Plus 是相加混合，只在下层有明暗内容处显形；纯白底上看不见，不是参数错。
@@ -102,6 +107,39 @@ fun Modifier.glassSurface(
 }
 
 /**
+ * 玻璃面板 / 手柄的触摸占用：按下瞬间在 Initial 通道置位、**全部手指抬起后**复位，
+ * 不消费事件。
+ *
+ * 面板容器只负责“长什么样”，不会自动声明“这块区域是我的”；点面板空白（按钮之间的缝、
+ * 上下留白）时事件会落到下层画布，画出一条线或移动元素。这里只在按下时打标：
+ * 面板内的按钮 / 滑杆 / 横向滚动全部照常工作（事件不被拦截），画布的一指处理读到
+ * 占用标志就跳过本次触摸。
+ *
+ * ⚠️ 不能用 waitForUpOrCancellation：它在事件被消费（面板内滑杆 / 缩略图横滑会消费
+ * move）或手指滑出边界时就返回 null，会让标志在手指仍按住时提前复位。
+ */
+@Composable
+fun Modifier.panelTouchGuard(onActiveChanged: (Boolean) -> Unit): Modifier {
+    val callback = rememberUpdatedState(onActiveChanged)
+    return this.pointerInput(Unit) {
+        awaitEachGesture {
+            awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+            callback.value(true)
+            try {
+                // 只认“全部抬起”，忽略 consumed / 出界：协程被取消（面板中途销毁等）
+                // 也会走 finally 复位，否则画布单指会被永久屏蔽
+                while (true) {
+                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                    if (event.changes.none { it.pressed }) break
+                }
+            } finally {
+                callback.value(false)
+            }
+        }
+    }
+}
+
+/**
  * 玻璃质感静态样式（无捕获源可用时）。
  * Compose 的 Dialog / Popup 是独立 Window，采样不到页面内的 LayerBackdrop，
  * 这些场景用半透明白膜 + 细边框模拟，保证全应用观感一致。
@@ -137,7 +175,7 @@ fun glassAdapt(c: Color, glass: Boolean): Color {
 
 // ───────────────────────── 彩虹描边（选中标记） ─────────────────────────
 
-/** 环带取色：首尾同色闭合（避免接缝），与文件盒子 AuroraGlassFab 同一套色序。 */
+/** 环带取色：首尾同色闭合（避免接缝）。 */
 private val AuroraColors = intArrayOf(
     0xFFFF5FA2.toInt(), // 品红
     0xFFFF8A3D.toInt(), // 橙
@@ -156,7 +194,6 @@ private val AuroraStops = floatArrayOf(
 /**
  * 沿圆角矩形轮廓描一圈彩虹边（带轻微光晕），当「选中」标记用。
  *
- * 与文件盒子 `AuroraGlassFab` 同源，区别是这里画**圆角矩形**而不是圆：
  * 用原生 `drawRoundRect` + 扫掠渐变描边，`cornerRadius >= 高度/2` 时自动成胶囊/正圆。
  *
  * 性能口径：`spinSeconds = 0` 时完全静态、零动画开销。工具栏是常驻玻璃条，

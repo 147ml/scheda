@@ -30,12 +30,15 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import com.kyant.backdrop.Backdrop
+import com.scheda.app.model.CANVAS_SCALE_MIN
 import com.scheda.app.model.DrawingPrimitive
+import com.scheda.app.model.LineAxisLock
 import com.scheda.app.model.LineSnap
 import com.scheda.app.model.SnapKind
 import com.scheda.app.model.SnapResult
 import kotlin.math.PI
 import kotlin.math.atan2
+import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.math.sqrt
 
@@ -57,6 +60,7 @@ private val SnapRingColor = Color(0xFF34C759)
  * 直线待确认的端点编辑层：两个圆形玻璃点直接压在线的两端上，替代整套框 + 旋转/缩放手柄。
  *
  * - 拖动端点改线长/角度，另一端固定，1:1 跟手（手指世界位移直接累加到端点）；
+ * - 正交锁定（[orthoLocked]）时只沿这条线自己的方向伸缩，角度不变，吸附暂停；
  * - 靠近其它线段/角点/交点/圆周时吸附，顶点级（端点、角点、交点、圆心）优先于边级；
  * - 首次吸附播一次波纹 + 球体轻弹 + 变色；沿同一目标继续滑动不重播（靠 key 判定）。
  */
@@ -71,6 +75,8 @@ fun LineEndpointOverlay(
     primitives: List<DrawingPrimitive>,
     /** 吸附池要排除的自身索引（选择态下这条线已在 primitives 里；待确认态传 -1） */
     excludeIndex: Int = -1,
+    /** 正交锁定：端点只沿这条线自己的方向移动（另一端固定，线角度不变） */
+    orthoLocked: Boolean = false,
     backdrop: Backdrop?,
     onMoveEndpoint: (isStart: Boolean, x: Float, y: Float) -> Unit,
     onBodyDrag: (dx: Float, dy: Float) -> Unit,
@@ -83,16 +89,29 @@ fun LineEndpointOverlay(
     val moveState = rememberUpdatedState(onMoveEndpoint)
     val bodyMove = rememberUpdatedState(onBodyDrag)
     val activeCb = rememberUpdatedState(onHandleActiveChanged)
+    val orthoState = rememberUpdatedState(orthoLocked)
 
-    val safeScale = canvasScale.coerceAtLeast(0.01f)
-    val freehandGap = with(density) { 6.dp.toPx() } / safeScale
+    val safeScale = canvasScale.coerceAtLeast(CANVAS_SCALE_MIN)
     val minLenPx = with(density) { 6.dp.toPx() }
-    // 线段池只在图元集合/缩放变化时重建；拖动端点期间 primitives 不变。
+    // 手绘简化间距：屏幕 6dp 折算成世界单位。缩放越小手绘点在屏幕上越挤，抽稀越狠——这是正确行为。
+    val freehandGapPx = with(density) { 6.dp.toPx() }
+    // 吸附池的重建条件：图元集合变化、或缩放跨过一档。
+    // 不能每次 canvasScale 变都重建——7901 个图元逐个 simplify 一遍，缩放期间每帧都重建一次。
+    // 量化到 2 的整数次幂：同一档内点距差异不到 2 倍，吸附结果在像素上难以分辨，但省掉了绝大部分重建。
+    val gapBucket = remember(canvasScale) {
+        val gapPx = freehandGapPx / canvasScale.coerceAtLeast(CANVAS_SCALE_MIN)
+        if (gapPx <= 0f) 0 else Math.floor(kotlin.math.log2(gapPx.toDouble())).toInt()
+    }
     // 选择态下这条线自身也在 primitives 里——必须排除，否则端点会被吸回原位。
     val snapPool = remember(primitives, excludeIndex) {
         if (excludeIndex >= 0) primitives.filterIndexed { i, _ -> i != excludeIndex } else primitives
     }
-    val pool = remember(snapPool, freehandGap) { LineSnap.buildPool(snapPool, freehandGap) }
+    val pool = remember(snapPool, gapBucket) {
+        // 用该档的**代表**间距建池（2^n），而不是每帧的精确值：同一档内结果一致，避免重建后吸附点漂移。
+        val representativeGap = if (gapBucket == 0) 0f else
+            Math.pow(2.0, gapBucket.toDouble()).toFloat()
+        LineSnap.buildPool(snapPool, representativeGap)
+    }
 
     val thresholds = rememberUpdatedState(
         floatArrayOf(
@@ -145,12 +164,23 @@ fun LineEndpointOverlay(
         var accY = 0f
         var prevKey: String? = null
         var hadSnap = false
+        var axisX = 1f
+        var axisY = 0f
+        var axisLocked = false
 
         detectDragGestures(
             onDragStart = {
                 val l = lineState.value
                 baseX = if (isStart) l.startX else l.endX
                 baseY = if (isStart) l.startY else l.endY
+                axisLocked = orthoState.value
+                if (axisLocked) {
+                    val ax = LineAxisLock.axisUnit(l.startX, l.startY, l.endX, l.endY)
+                    axisX = ax[0]
+                    axisY = ax[1]
+                    // 正交期间不走吸附，清掉残留的吸附态（球色/绿环跟着复位）
+                    if (isStart) startSnap = null else endSnap = null
+                }
                 accX = 0f
                 accY = 0f
                 // 起手若已吸着：退出阈值按该目标算（滞回），且不算“首次吸附”
@@ -163,21 +193,29 @@ fun LineEndpointOverlay(
             onDragCancel = { activeCb.value(false) },
             onDrag = { change, dragAmount ->
                 change.consume()
-                val cs = csState.value.coerceAtLeast(0.01f)
                 // 用「起手端点 + 累计手指位移」推自由位置，而不是从当前（可能被吸附改写的）
                 // 端点累加——否则吸附期间手指继续走，端点会丢失那段位移、脱离时错位。
-                accX += dragAmount.x / cs
-                accY += dragAmount.y / cs
+                accX += dragAmount.x
+                accY += dragAmount.y
                 // primitive 坐标（写回用）不含 pe.offset；吸附判定必须用真实世界坐标（含 offset），
                 // 否则按过 NudgePad / 拖过线身之后再拖端点，吸附位置会整体偏一个 offset。
-                val rawX = baseX + accX
-                val rawY = baseY + accY
+                val cs = csState.value.coerceAtLeast(0.01f)
+                val rawX: Float
+                val rawY: Float
+                if (axisLocked) {
+                    val p = LineAxisLock.project(baseX, baseY, axisX, axisY, accX, accY, cs)
+                    rawX = p[0]
+                    rawY = p[1]
+                } else {
+                    rawX = baseX + accX / cs
+                    rawY = baseY + accY / cs
+                }
                 val probeX = rawX + offsetX
                 val probeY = rawY + offsetY
 
                 val th = thresholds.value
                 val (segs, circles) = pool
-                val hit = LineSnap.snap(
+                val hit = if (axisLocked) null else LineSnap.snap(
                     px = probeX, py = probeY,
                     segments = segs, circles = circles,
                     vertexEnter = th[0], vertexExit = th[1],
@@ -242,11 +280,16 @@ fun LineEndpointOverlay(
             val midY = (startScreen.y + endScreen.y) / 2f
             val bodyW = lenPx.coerceAtMost(4000f)
             val bodyH = with(density) { 40.dp.toPx() }
-            val angleDeg = Math.toDegrees(atan2(vy.toDouble(), vx.toDouble())).toFloat()
+            val angleRad = atan2(vy, vx)
+            val angleDeg = Math.toDegrees(angleRad.toDouble()).toFloat()
+            // pointerInput(Unit) 拖拽期间不重建，闭包会捕获首次的角度；用 rememberUpdatedState 读最新值
+            val angleRadState = rememberUpdatedState(angleRad)
             Box(
                 modifier = Modifier
                     .offset { IntOffset((midX - bodyW / 2f).toInt(), (midY - bodyH / 2f).toInt()) }
                     .size(with(density) { bodyW.toDp() }, 40.dp)
+                    // 命中带沿斜线：graphicsLayer 必须在 pointerInput 之前，命中测试才按旋转后的
+                    // 矩形边界走；放后面会退化成未旋转的水平 axis-aligned 带，斜线按上去点不中。
                     .graphicsLayer { rotationZ = angleDeg }
                     .pointerInput(Unit) {
                         detectDragGestures(
@@ -255,8 +298,16 @@ fun LineEndpointOverlay(
                             onDragCancel = { activeCb.value(false) },
                             onDrag = { change, dragAmount ->
                                 change.consume()
+                                // dragAmount 是旋转层逆变换后的局部坐标（= R(-θ)·屏幕增量），
+                                // 直接用会让斜线拖动方向偏移、近竖直表现为反向。转回屏幕增量：
+                                // d_screen = R(θ)·dragAmount，再除以画布缩放得到世界增量。
+                                val c = cos(angleRadState.value)
+                                val s = sin(angleRadState.value)
                                 val cs = csState.value.coerceAtLeast(0.01f)
-                                bodyMove.value(dragAmount.x / cs, dragAmount.y / cs)
+                                bodyMove.value(
+                                    (dragAmount.x * c - dragAmount.y * s) / cs,
+                                    (dragAmount.x * s + dragAmount.y * c) / cs
+                                )
                             }
                         )
                     }

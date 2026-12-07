@@ -90,6 +90,99 @@ def _sanitize_layer_name(name, taken):
     taken.add(s.lower())
     return s
 
+# DXF 组码 370 只接受这些标准线宽档（1/100 mm），其余值 CAD 会自行吸附/告警
+_LINEWEIGHT_STEPS = (5, 9, 13, 15, 18, 20, 25, 30, 35, 40, 50, 53, 60,
+                     70, 80, 90, 100, 106, 120, 140, 158, 200, 211)
+# 画布线宽滑块范围 1~20（画布单位≈mm），而 CAD 显示线宽上限只有 2.11mm。
+# 直接 ×100 会让 2.11 以上全部撞上限、层次被压平（5 和 20 都变 2.11），
+# 所以把 1~20 等距铺到 0.13~2.11 的标准阶梯：保序、保住相对粗细。
+_LW_LADDER = (13, 15, 18, 20, 25, 30, 35, 40, 50, 53, 60, 70, 80, 90,
+              100, 106, 120, 140, 158, 211)
+
+
+def _snap_lineweight(value):
+    """画布线宽（滑块 1~20）→ CAD 标准线宽阶梯（1/100 mm）。"""
+    try:
+        raw = float(value)
+    except (TypeError, ValueError):
+        return None
+    if raw <= 0:
+        return None
+    clamped = min(max(raw, 1.0), 20.0)
+    idx = int(round((clamped - 1.0) * (len(_LW_LADDER) - 1) / 19.0))
+    return _LW_LADDER[idx]
+
+
+def _write_polyline_path(msp, pts, closed, sharp, dxf_attribs):
+    """手绘路径落盘：尖角处必须保持直边，平滑处才用样条。
+
+    画布 smoothPathFromPoints 的规则是「段 i→i+1 任一端是尖角就画直线，
+    否则按 Catmull-Rom 平滑」，这里照搬同一套规则，保证 DXF 与屏幕一致：
+    连续直段写 LWPOLYLINE（精确顶点、可闭合），连续平滑段写 SPLINE。
+    旧版一律 add_spline 会把矩形/门扇的直边鼓成弧线（2026-11-11 实锤）。
+    """
+    n = len(pts)
+    edge_count = n if closed else n - 1
+    if edge_count <= 0:
+        return
+
+    def dest(i):
+        return (i + 1) % n
+
+    def straight(i):
+        return (i in sharp) or (dest(i) in sharp)
+
+    if all(straight(i) for i in range(edge_count)):
+        msp.add_lwpolyline([(x, fy(y)) for x, y in pts], close=bool(closed),
+                           dxfattribs=dict(dxf_attribs))
+        return
+
+    runs = []
+    cur_kind = 'line' if straight(0) else 'smooth'
+    cur = [pts[0], pts[dest(0)]]
+    for i in range(1, edge_count):
+        kind = 'line' if straight(i) else 'smooth'
+        nxt = pts[dest(i)]
+        if kind == cur_kind:
+            cur.append(nxt)
+        else:
+            runs.append((cur_kind, cur))
+            cur = [pts[i], nxt]
+            cur_kind = kind
+    runs.append((cur_kind, cur))
+
+    for kind, run in runs:
+        if len(run) < 2:
+            continue
+        if kind == 'line':
+            msp.add_lwpolyline([(x, fy(y)) for x, y in run], close=False,
+                               dxfattribs=dict(dxf_attribs))
+        else:
+            _add_fit_spline(msp, run, dxf_attribs)
+
+
+def _add_fit_spline(msp, pts, dxf_attribs):
+    """平滑段：按拟合点建样条（沿用旧导出的切线算法，形状已验证）。"""
+    deg = 3 if len(pts) >= 4 else (2 if len(pts) == 3 else 1)
+    sp = msp.add_spline(fit_points=[Vec2(x, fy(y)) for x, y in pts],
+                        degree=deg, dxfattribs=dict(dxf_attribs))
+    if len(pts) >= 2:
+        for si in range(1, len(pts)):
+            dx = pts[si][0] - pts[0][0]
+            dy = pts[si][1] - pts[0][1]
+            length = math.hypot(dx, dy)
+            if length > 1e-6:
+                sp.dxf.start_tangent = (dx / length, -dy / length, 0.0)
+                break
+        for ei in range(len(pts) - 2, -1, -1):
+            dx = pts[-1][0] - pts[ei][0]
+            dy = pts[-1][1] - pts[ei][1]
+            length = math.hypot(dx, dy)
+            if length > 1e-6:
+                sp.dxf.end_tangent = (dx / length, -dy / length, 0.0)
+                break
+
+
 def _build_layer_table(doc, layers_data):
     """建 LAYER 表，返回 {app图层id: DXF层名}。
     隐藏图层的实体照常导出，但图层在 DXF 中置为 OFF（AutoCAD 中显示为关闭）。"""
@@ -104,6 +197,7 @@ def _build_layer_table(doc, layers_data):
         name_map[l.get('id', 0)] = s
         try:
             layer = doc.layers.add(name=s)
+            layer.dxf.lineweight = 25   # 图层默认 0.25mm；实体写了 370 时以实体为准
             if not l.get('isVisible', True):
                 layer.off()
         except Exception as e:
@@ -121,6 +215,8 @@ def scheda_to_dxf(scheda_path, output_path):
     
     # Create minimal DXF document
     doc = ezdxf.new("AC1015")
+    # 打开图面"显示线宽"，否则 CAD 里写了 370 也看不见
+    doc.header['$LWDISPLAY'] = 1
     _ensure_text_style(doc)
     _ensure_linetypes(doc)
     
@@ -157,7 +253,12 @@ def _write_primitive(msp, p, doc, name_map):
     dxf_attribs = {'layer': layer_name}
     if aci != 7:
         dxf_attribs['color'] = aci
-    
+    # 线宽（370，1/100 mm）：Kotlin 侧 strokeWidth 单位就是 mm，吸附到 CAD 标准档。
+    # 旧版从不写 370，CAD 里所有线都退回默认线宽（2026-11-11 实锤丢线宽）。
+    _lw = _snap_lineweight(p.get('strokeWidth'))
+    if _lw is not None:
+        dxf_attribs['lineweight'] = _lw
+
     if pt == 'line':
         sx, sy = p['startX'], p['startY']
         ex, ey = p['endX'], p['endY']
@@ -203,43 +304,24 @@ def _write_primitive(msp, p, doc, name_map):
                 _lightning_x(msp, ex1, ey1, ex2, ey2, aci, layer_name)
     
     elif pt == 'freehand':
-        pts = p['points']
-        closed = p.get('isClosed', False)
-        if len(pts) < 2: return
-        
+        pts = [(float(q[0]), float(q[1])) for q in p['points']]
+        closed = bool(p.get('isClosed', False))
+        if len(pts) < 2:
+            return
+
         if lt == 'LIGHTNING':
             _write_lightning_polyline(msp, pts, closed, aci, layer_name)
         else:
-            deg = 3 if len(pts) >= 4 else (2 if len(pts) == 3 else 1)
-            flags = 1 if closed else 0
-            fit_pts = [Vec2(pt[0], fy(pt[1])) for pt in pts]
             if lt == 'DASHED':
                 dxf_attribs['linetype'] = 'DASHED'
-            # Compute start/end tangents like Scheda does
-            sp = msp.add_spline(
-                fit_points=fit_pts,
-                degree=deg,
-                dxfattribs=dxf_attribs
-            )
-            # Set tangents
-            if not closed and len(pts) >= 2:
-                # Start tangent
-                for si in range(1, len(pts)):
-                    dx = pts[si][0] - pts[0][0]
-                    dy = pts[si][1] - pts[0][1]
-                    length = math.hypot(dx, dy)
-                    if length > 1e-6:
-                        sp.dxf.start_tangent = (dx/length, -dy/length, 0.0)
-                        break
-                # End tangent
-                for ei in range(len(pts)-2, -1, -1):
-                    dx = pts[-1][0] - pts[ei][0]
-                    dy = pts[-1][1] - pts[ei][1]
-                    length = math.hypot(dx, dy)
-                    if length > 1e-6:
-                        sp.dxf.end_tangent = (dx/length, -dy/length, 0.0)
-                        break
-    
+            # 尖角索引（画布用同一份数据决定"直边 vs 平滑"）
+            try:
+                sharp = {int(i) for i in (p.get('sharpCorners') or [])}
+            except (TypeError, ValueError):
+                sharp = set()
+            sharp = {i for i in sharp if 0 <= i < len(pts)}
+            _write_polyline_path(msp, pts, closed, sharp, dxf_attribs)
+
     elif pt == 'number':
         text = str(p.get('value', 0))
         fs = to_f32(p.get('fontSize', 30.0))
@@ -304,6 +386,23 @@ def _write_primitive(msp, p, doc, name_map):
             mdx, mdy = (rx*cr, rx*sr) if rx >= ry else (-ry*sr, ry*cr)
             msp.add_ellipse((cx, fy(cy)), (mdx, fy(mdy)),
                           ratio=ry/rx if rx>=ry else rx/ry, dxfattribs=dxf_attribs)
+
+    elif pt == 'fill':
+        rings_raw = p.get('contours') or []
+        rings = [[(pt2[0], fy(pt2[1])) for pt2 in ring] for ring in rings_raw if len(ring) >= 3]
+        # 逐环过滤后必须报数：否则坏环被静默丢弃，用户只看到「孔没挖出来」却收不到任何提示
+        dropped = len(rings_raw) - len(rings)
+        if dropped > 0:
+            _WARNINGS.append(f"fill: {dropped} contour(s) dropped (<3 points)")
+        if rings:
+            # 实心填充走 HATCH + solid fill：AutoCAD 与各类看图软件兼容性最好，
+            # 且能吃多环（第一环外轮廓、后续为孔洞，按奇偶规则解释）。
+            hatch = msp.add_hatch(dxfattribs={'layer': layer_name, 'color': aci})
+            hatch.set_solid_fill(color=aci)
+            for ring in rings:
+                hatch.paths.add_polyline_path(ring, is_closed=True)
+        else:
+            _WARNINGS.append("fill region has no valid contour")
 
     else:
         _WARNINGS.append(f"unknown primitive type: {pt}")
@@ -497,6 +596,8 @@ def scheda_json_to_dxf(json_str: str) -> bytes:
     layers_data = scheda.get('layers', [{'id': 0, 'name': '图层0', 'isVisible': True, 'color': -16777216}])
 
     doc = ezdxf.new("AC1015")
+    # 打开图面"显示线宽"，否则 CAD 里写了 370 也看不见
+    doc.header['$LWDISPLAY'] = 1
     _ensure_text_style(doc)
     _ensure_linetypes(doc)
     # LAYER 表（含名称净化与隐藏层 OFF 状态）

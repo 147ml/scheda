@@ -95,6 +95,8 @@ fun GestureHost(
     onStepRotateSelected: (Float) -> Unit = {},
     // ── ArrayOverlay 手柄联动（阵列手柄按下时同步暂停画布单指处理） ──
     arrayHandleActive: () -> Boolean = { false },
+    // ── 玻璃面板触摸占用（顶栏/底栏/浮动条等按下时暂停画布单指处理，防点击穿透） ──
+    overlayTouchActive: () -> Boolean = { false },
     // ── Layer backdrop（液态玻璃的采样源：画布层捕获） ──
     canvasBackdrop: LayerBackdrop? = null,
     // ── Modifier ──
@@ -133,7 +135,7 @@ fun GestureHost(
                 eraserRadius = eraserRadius,
                 eraserTouchPoint = eraserTouchPoint,
                 quickEraseEnabled = quickEraseEnabled,
-                isHandleActive = { isHandleActive || arrayHandleActive() },
+                isHandleActive = { isHandleActive || arrayHandleActive() || overlayTouchActive() },
                 onLongPressEraser = onLongPressEraser,
                 onCanvasTransform = onCanvasTransform,
                 onTouchStart = onTouchStart,

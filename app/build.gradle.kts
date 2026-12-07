@@ -12,8 +12,8 @@ android {
         applicationId = "com.scheda.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 33
-        versionName = "3.5.5"
+        versionCode = 70
+        versionName = "3.11.4"
 
         ndk {
             // 发布包只带 arm64-v8a（x86_64 仅供模拟器调试）。
@@ -25,7 +25,16 @@ android {
 
     chaquopy {
         defaultConfig {
-            buildPython("python")
+            // 构建用 Python 解释器：优先项目内 .venv（uv venv --python 3.11 创建），与 shell PATH 上的
+            // `python` 是哪个版本无关（Chaquopy 只认 3.11，版本不符会直接报 not a valid Python 3.11 command）。
+            // 没有 .venv 时退回 PATH；显式覆盖用 -PSCHEDA_BUILD_PYTHON=<路径> 或同名环境变量。
+            val venvPython = rootProject.file(".venv/Scripts/python.exe").takeIf { it.exists() }
+                ?: rootProject.file(".venv/bin/python").takeIf { it.exists() }
+            buildPython(
+                providers.gradleProperty("SCHEDA_BUILD_PYTHON").orNull
+                    ?: venvPython?.absolutePath
+                    ?: "python"
+            )
             version = "3.11"
             pip {
                 install("ezdxf")
@@ -35,18 +44,21 @@ android {
     }
 
     // 签名密钥不入库：有 release.keystore 就用正式签名，没有则退回 debug 签名，
-    // 保证任何人 clone 下来都能直接编译（正式密钥只在本机/CI 私密环境提供）。
+    // 保证任何人 clone 下来都能直接编译（正式密钥只在本地或 CI 私密环境提供）。
+    // 凭据读取顺序：-P 参数 / 环境变量 / ~/.gradle/gradle.properties。
+    fun secret(key: String, fallback: String): String =
+        providers.gradleProperty(key).orNull
+            ?: System.getenv(key)
+            ?: fallback
+
     val releaseKeystore = rootProject.file("release.keystore")
     signingConfigs {
         if (releaseKeystore.exists()) {
             create("release") {
                 storeFile = releaseKeystore
-                storePassword = (providers.gradleProperty("SCHEDA_STORE_PASSWORD")
-                    .orElse(System.getenv("SCHEDA_STORE_PASSWORD") ?: "")).get()
-                keyAlias = (providers.gradleProperty("SCHEDA_KEY_ALIAS")
-                    .orElse(System.getenv("SCHEDA_KEY_ALIAS") ?: "147ml")).get()
-                keyPassword = (providers.gradleProperty("SCHEDA_KEY_PASSWORD")
-                    .orElse(System.getenv("SCHEDA_KEY_PASSWORD") ?: "")).get()
+                storePassword = secret("SCHEDA_STORE_PASSWORD", "")
+                keyAlias = secret("SCHEDA_KEY_ALIAS", "147ml")
+                keyPassword = secret("SCHEDA_KEY_PASSWORD", "")
             }
         }
     }
@@ -99,6 +111,10 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.9.0")
 
     implementation("com.google.code.gson:gson:2.11.0")
+
+    // 增量更新：BSDIFF40 补丁合成（纯 Java；commons-compress 为其传递依赖，
+    // 客户端的 BZip2 解压即来自它）。单测里同时用它生成补丁做交叉对拍。
+    implementation("io.sigpipe:jbsdiff:1.0")
 
     // 液态玻璃效果（Kyant0 Backdrop，Apache 2.0）——NudgePad 微调键用
     implementation("io.github.kyant0:backdrop:1.0.6")

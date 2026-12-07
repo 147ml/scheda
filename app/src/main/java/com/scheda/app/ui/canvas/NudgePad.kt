@@ -32,6 +32,7 @@ import com.kyant.backdrop.drawBackdrop
 import com.kyant.backdrop.effects.blur
 import com.kyant.backdrop.effects.lens
 import com.scheda.app.ui.components.glassHighlight
+import com.scheda.app.ui.components.panelTouchGuard
 import com.kyant.backdrop.effects.vibrancy
 import kotlinx.coroutines.delay
 
@@ -46,7 +47,9 @@ fun NudgePad(
     onNudge: (Float, Float) -> Unit,
     modifier: Modifier = Modifier,
     stepUnit: Float = 1f,
-    backdrop: Backdrop? = null
+    backdrop: Backdrop? = null,
+    /** 面板按住状态（画布据此跳过单指操作，避免按方向键时同时落笔画图） */
+    onPanelTouch: (Boolean) -> Unit = {},
 ) {
     // 十字严格等臂（2026-11-04 重写）：四键圆心到中心同一距离 arm。
     // 原 Column(上, Row(左, 中空22, 右), 下) 拼法把纵向臂长锁死在 40dp（中行高度=键径），
@@ -55,7 +58,7 @@ fun NudgePad(
     // 时圆心正好落在四条臂的端点上，天然等距。
     val keyOuter = 40.dp   // 38dp 键 + 1dp 内边距 ×2
     val arm = 35.dp        // 圆心到布局中心
-    Box(modifier = modifier.size(keyOuter + arm * 2)) {
+    Box(modifier = modifier.size(keyOuter + arm * 2).panelTouchGuard(onPanelTouch)) {
         NudgeKey(backdrop, Icons.Default.KeyboardArrowUp, 0f, -1f, "上移", onNudge, stepUnit,
             Modifier.align(Alignment.TopCenter))
         NudgeKey(backdrop, Icons.Default.KeyboardArrowLeft, -1f, 0f, "左移", onNudge, stepUnit,
@@ -80,6 +83,9 @@ private fun NudgeKey(
 ) {
     var holding by remember { mutableStateOf(false) }
     val onNudgeState = rememberUpdatedState(onNudge)
+    // 步长必须走 rememberUpdatedState：手势协程 pointerInput(Unit) 只在首次组合启动，
+    // 直接捕获 stepUnit 会永远停在进入该缩放时的值——缩放改变后微调距离不再跟手。
+    val stepUnitState = rememberUpdatedState(stepUnit)
     // 长按自动重复：步长 1,1,2,2,4,4,8,8,16（每 2 tick 翻倍、上限 16×，加速平滑不过陡）；
     // 松手/滑出由 holding=false 取消本协程。
     LaunchedEffect(holding) {
@@ -88,7 +94,8 @@ private fun NudgeKey(
             var ticks = 0
             while (true) {
                 delay(110L)
-                onNudgeState.value(dirX * stepUnit * mult, dirY * stepUnit * mult)
+                val u = stepUnitState.value
+                onNudgeState.value(dirX * u * mult, dirY * u * mult)
                 ticks++
                 if (ticks % 2 == 0 && mult < 16) mult *= 2
             }
@@ -137,13 +144,15 @@ private fun NudgeKey(
                         if (!longStarted && System.currentTimeMillis() - t0 >= 500L) {
                             longStarted = true
                             holding = true
-                            onNudgeState.value(dirX * stepUnit, dirY * stepUnit)   // 长按判定即走第一步
+                            val u = stepUnitState.value
+                            onNudgeState.value(dirX * u, dirY * u)   // 长按判定即走第一步
                         }
                     }
                     if (longStarted) {
                         holding = false                        // 长按结束（抬起/滑出）→ 停止循环
                     } else if (!canceled) {
-                        onNudgeState.value(dirX * stepUnit, dirY * stepUnit)   // 单击一步
+                        val u = stepUnitState.value
+                        onNudgeState.value(dirX * u, dirY * u)   // 单击一步
                     }
                 }
             },

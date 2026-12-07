@@ -4,6 +4,7 @@ import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.sin
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -136,6 +137,42 @@ class RangeLabelLayoutTest {
             val de = kotlin.math.hypot(layout.endText.x - px, layout.endText.y - py)
             assertTrue("起始端距离不符 ds=$ds d=$d", abs(ds - d) < tol)
             assertTrue("结束端距离不符 de=$de d=$d", abs(de - d) < tol)
+        }
+    }
+
+    // ── 大画布（极小缩放）下的可见性下限 ──────────────────
+
+    @Test
+    fun normalScaleKeepsOriginalSizes() {
+        assertEquals(2f, RangeLabelLayout.visibleStrokeWidth(2f, 1f, 1f), tol)
+        assertEquals(10f, RangeLabelLayout.visibleWingLength(10f, 1f), tol)
+        assertEquals(30f, RangeLabelLayout.visibleFontSize(30f, 1f), tol)
+    }
+
+    @Test
+    fun tinyScaleKeepsArrowVisibleOnScreen() {
+        val scale = 0.01f
+        val sw = RangeLabelLayout.visibleStrokeWidth(2f, 1f, scale)
+        val hs = RangeLabelLayout.visibleWingLength(1f, scale)
+        val font = RangeLabelLayout.visibleFontSize(0.5f, scale)
+        assertTrue("箭线屏幕宽 ${sw * scale} 应 >= 2px", sw * scale >= RangeLabelLayout.MIN_ARROW_STROKE_PX - tol)
+        assertTrue("箭头翼屏幕长 ${hs * scale} 应 >= 10px", hs * scale >= RangeLabelLayout.MIN_ARROW_WING_PX - tol)
+        assertTrue("数字屏幕字号 ${font * scale} 应 >= 11px", font * scale >= RangeLabelLayout.MIN_ARROW_FONT_PX - tol)
+    }
+
+    @Test
+    fun largeWorldSizesAreNeverThickened() {
+        // scale=0.1 时下限折算为世界 20 / 100 / 110，原值更大就原样返回
+        assertEquals(200f, RangeLabelLayout.visibleStrokeWidth(200f, 1f, 0.1f), tol)
+        assertEquals(200f, RangeLabelLayout.visibleWingLength(200f, 0.1f), tol)
+        assertEquals(200f, RangeLabelLayout.visibleFontSize(200f, 0.1f), tol)
+    }
+
+    @Test
+    fun invalidScaleFallsBackToOne() {
+        for (scale in listOf(0f, -1f, Float.NaN, Float.POSITIVE_INFINITY)) {
+            assertEquals(2f, RangeLabelLayout.visibleStrokeWidth(2f, 1f, scale), tol)
+            assertEquals(10f, RangeLabelLayout.visibleWingLength(10f, scale), tol)
         }
     }
 }

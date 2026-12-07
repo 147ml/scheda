@@ -5,6 +5,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.lifecycle.ViewModel
 import com.scheda.app.file.PendingWrites
 import com.scheda.app.file.RecycleBinManager
+import com.scheda.app.file.ShareSelection
 import com.scheda.app.file.ShareUtil
 import com.scheda.app.file.SchedaSerializer
 import com.scheda.app.file.StorageManager
@@ -169,13 +170,26 @@ class HomeViewModel(
     }
 
     fun doShare() {
-        val fl = _sel.toList()
-        if (fl.isEmpty()) return
+        val selected = _sel.toList()
+        if (selected.isEmpty()) return
+        // 文件夹先递归展开为图纸；空文件夹给明确提示，不再把目录交给 readText
+        val files = ShareSelection.expand(selected)
+        if (files.isEmpty()) {
+            _err.value = "所选文件夹中没有可分享的图纸"
+            return
+        }
         try {
-            if (fl.size == 1) shareUtil.shareFile(fl.first())
-            else shareUtil.shareMultipleFiles(fl)
+            if (files.size == 1) {
+                shareUtil.shareFile(files.first())
+            } else {
+                val base = ShareSelection.commonBase(selected)
+                val entryNames = files.associateWith { ShareSelection.entryName(base, it) }
+                shareUtil.shareMultipleFiles(files, entryNames)
+            }
             exitShare()
-        } catch (_: Exception) {}
+        } catch (e: Exception) {
+            _err.value = "分享失败: ${e.message}"
+        }
     }
 
     /** 将选中的文件/文件夹移动到目标目录 */

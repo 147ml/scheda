@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
     <cache-path name="shares" path="shares/" />
+    <!-- 增量更新：合成出的新 APK（拉起安装用 content URI） -->
+    <files-path name="updates" path="update/" />
 </paths>

@@ -2,6 +2,7 @@ package com.scheda.app.export
 
 import androidx.compose.ui.graphics.Color
 import com.scheda.app.model.DrawingPrimitive
+import com.scheda.app.model.FONT_WORLD_MAX_ABS
 import com.scheda.app.model.Bounds
 import com.scheda.app.model.LineStyle
 import com.scheda.app.model.LineType
@@ -346,7 +347,7 @@ object DxfReader {
                     val rot = -Math.toRadians(gd(rec, 50) ?: 0.0).toFloat()
                     listOf(DrawingPrimitive.TextPrimitive(
                         text = content, x = px, y = py,
-                        rotation = rot, fontSize = (height / 1.3f).coerceIn(10f, 600f),
+                        rotation = rot, fontSize = (height / 1.3f).coerceIn(1f, FONT_WORLD_MAX_ABS),
                         color = color, horizontalOnly = true))
                 }
             }

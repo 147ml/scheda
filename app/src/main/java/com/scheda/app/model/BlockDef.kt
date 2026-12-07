@@ -86,9 +86,12 @@ fun blockStrokeReference(prims: List<DrawingPrimitive>): Float {
 /**
  * 块内容线宽系数 = 块引用线宽 / 块内参考线宽。
  *
- * 渲染时块内每个图元的线宽乘这个系数：块整体线宽跟随块引用（插入时=当前画笔线宽，
- * 之后可用工具栏“线宽”调），块内各条线之间的相对粗细比例保持不变。
- * 自己用画笔画的块参考值就等于引用线宽，系数为 1，外观不变。
+ * 渲染时块内每个图元的线宽乘这个系数，块内各条线之间的相对粗细比例保持不变。
+ *
+ * 引用线宽由 BlockRef 决定：插入 DXF 块时取 [blockStrokeReference]（CAD 口径 0.25mm 级），
+ * 系数为 1、与图纸里的其它线一致；手绘块参考值等于画笔线宽，外观也不变。
+ * 禁止拿当前画笔线宽（1~40）当 DXF 块的引用线宽——那会把块内线放大 20~160 倍，
+ * 视觉上比周围 CAD 线粗一个数量级。之后仍可用工具栏“线宽”单独调块引用。
  */
 fun blockLineWidthScale(prims: List<DrawingPrimitive>, refStrokeWidth: Float): Float {
     if (!refStrokeWidth.isFinite() || refStrokeWidth <= 0.0001f) return 1f

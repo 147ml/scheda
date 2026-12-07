@@ -9,6 +9,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
@@ -18,6 +19,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
@@ -28,6 +30,9 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import com.scheda.app.model.DrawingPrimitive
+import com.scheda.app.model.buildDrawPlan
+import com.scheda.app.model.DrawPlanCache
+import com.scheda.app.model.visibleEntries
 import com.scheda.app.model.BlockDef
 import com.scheda.app.model.blockContentCentroid
 import com.scheda.app.model.Layer
@@ -104,6 +109,25 @@ fun DrawingCanvas(
     val longPressEraserState = rememberUpdatedState(onLongPressEraser)
     val handleActiveState = rememberUpdatedState(isHandleActive)
     val canvasTransformState = rememberUpdatedState(onCanvasTransform)
+
+    // ── 每帧绘制的准备工作（排序 + 包围盒 + 视口剔除）──
+    // 原来这三件事都在 Canvas 的 draw lambda 里每帧重做：一张 7901 图元的大图实测
+    // 全量排序 3.6ms、逐图元 computeBounds 24ms，拖动时全在抢同一帧的时间。
+    //
+    // 现在用增量缓存：按图元**实例身份**逐位比对（引用相等，微秒级），
+    //   · 平移/缩放视图 → 零重算，只做矩形相交
+    //   · 拖动一个图元 → 只重算它自己的包围盒
+    //   · 增删/图层变化 → 整体重建
+    // 不用 remember(primitives)：编辑是原地替换元素，列表引用不变；
+    // 也不用内容签名（hashCode）：freehand/fill 的点全参与，实测 166ms，比重算还贵。
+    val measurePaint = remember {
+        android.graphics.Paint().apply {
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            isAntiAlias = true
+            textAlign = android.graphics.Paint.Align.CENTER
+        }
+    }
+    val planCache = remember { DrawPlanCache(measurePaint) }
 
     Box(modifier = modifier.fillMaxSize()) {
         // ── Layer 1: Drawing canvas ────────────────────────────
@@ -234,6 +258,10 @@ fun DrawingCanvas(
                     }
                 }
         ) {
+            // 绘制计划必须在 draw lambda 内取：这里的读取会订阅 SnapshotStateList，
+            // 图元变了 Compose 才会把它标脏重绘。放到组合期（lambda 外）取值只是捕获一次快照，
+            // 拖字号/改颜色后组合次数 +1 但画布不重绘，表现为「改了没反应、缩放一下才生效」。
+            val drawPlan = planCache.plan(primitives, layers)
             val visibleLayerIds = layers.filter { it.isVisible }.map { it.id }.toSet()
 
             withTransform({
@@ -280,22 +308,21 @@ fun DrawingCanvas(
                 }
 
                 // Committed primitives with selection highlight
-                // 按图层顺序绘制：列表末尾（图层0=底层）最先画，列表首部（顶层）最后画在最上
-                val layerOrder = layers.withIndex().associate { it.value.id to it.index }
-                val sortedByLayer = primitives.withIndex()
-                    .sortedByDescending { layerOrder[it.value.layerId] ?: -1 }
-                for ((origIdx, primitive) in sortedByLayer) {
-                    if (primitive.layerId in visibleLayerIds) {
-                        // Skip selected primitives when transform is active (PostCreationOverlay renders them)
-                        if (isTransforming && origIdx in selectedIndices) continue
-                        val compoundScale = globalLineScale * primitive.lineScaleFactor
-                        // 选中光晕：紧贴元素的淡蓝色辉光，画在元素本体之下
-                        // （变换拖动中图元由 PostCreationOverlay 渲染，光晕也在那边画）
-                        if (origIdx in selectedIndices) {
-                            drawSelectionGlow(primitive, canvasScale, compoundScale, blockDefs)
-                        }
-                        drawPrimitive(primitive, 1f, compoundScale, blockDefs)
+                // 绘制顺序与包围盒已在 drawPlan 里算好（图元/图层变化时才重建），
+                // 这里每帧只做「包围盒 vs 视口」相交，屏幕外的图元直接跳过。
+                // 放大看局部时绘制量从 7901 降到几十分之一；全图查看时等于全画（不损失）。
+                for (planEntry in visibleEntries(drawPlan, wl, wt, wr, wb)) {
+                    val origIdx = planEntry.index
+                    val primitive = planEntry.primitive
+                    // Skip selected primitives when transform is active (PostCreationOverlay renders them)
+                    if (isTransforming && origIdx in selectedIndices) continue
+                    val compoundScale = globalLineScale * primitive.lineScaleFactor
+                    // 选中光晕：紧贴元素的淡蓝色辉光，画在元素本体之下
+                    // （变换拖动中图元由 PostCreationOverlay 渲染，光晕也在那边画）
+                    if (origIdx in selectedIndices) {
+                        drawSelectionGlow(primitive, canvasScale, compoundScale, blockDefs)
                     }
+                    drawPrimitive(primitive, 1f, compoundScale, blockDefs, screenScale = canvasScale)
                 }
 
                 // Current drawing preview
@@ -335,19 +362,56 @@ internal fun DrawScope.drawPrimitive(
     dashScale: Float = strokeScale,
     // 线宽下限系数：块内容渲染传 1/块缩放，让 PATH_MIN_STROKE_WIDTH 与各处 1.5f 下限
     // 在块的局部坐标系里同比缩小——否则块放大几十倍后，细线会被下限抬粗（屏幕线宽随放大倍数膨胀）
-    strokeFloorScale: Float = 1f
+    strokeFloorScale: Float = 1f,
+    // 画布实际缩放（主画布传 canvasScale，块内传块变换后的等效缩放）。
+    // 用于极小缩放下把线宽下限抬到「屏幕至少 1px」——CAD 原图线宽 0.25 世界单位，
+    // 缩到 0.0003 时只有 0.00008px，整张图的线条都会消失（只剩文字）。
+    screenScale: Float = 1f
 ) {
     val floor = if (strokeFloorScale.isFinite() && strokeFloorScale > 0f) strokeFloorScale else 1f
+    // 线宽在屏幕上的最小可见宽度。各绘制分支的最终线宽是
+    // max(strokeWidth*strokeScale, PATH_MIN_STROKE_WIDTH*strokeFloorScale)，
+    // 要把下限提到「屏幕至少 MIN_SCREEN_STROKE_PX」，floor 需等于 (MIN_PX/screenScale)/PATH_MIN。
+    //
+    // 关键：不能设阈值（曾用 screenScale<0.1 判断，缩放跨过 0.1 时线宽从 1.5px 断崖跌到 0.025px）。
+    // 这里始终取 max，让下限随缩放连续变化；只在它真的高于原下限时才生效，
+    // 因此正常缩放（此时原下限 0.1 世界单位对应的屏幕宽度更大）行为完全不变。
+    val screenFloor = if (screenScale.isFinite() && screenScale > 0f)
+        (MIN_SCREEN_STROKE_PX / screenScale) / PATH_MIN_STROKE_WIDTH
+    else 0f
+    val minFloor = maxOf(floor, screenFloor)
     when (primitive) {
-        is DrawingPrimitive.FreehandPath -> drawFreehandPath(primitive, alpha, strokeScale, dashScale, floor)
-        is DrawingPrimitive.RectanglePrimitive -> drawRectanglePrimitive(primitive, alpha, strokeScale, dashScale, floor)
-        is DrawingPrimitive.CirclePrimitive -> drawCirclePrimitive(primitive, alpha, strokeScale, dashScale, floor)
-        is DrawingPrimitive.LinePrimitive -> drawLinePrimitive(primitive, alpha, strokeScale, dashScale, floor)
-        is DrawingPrimitive.NumberLabelPrimitive -> drawNumberLabel(primitive, alpha, strokeScale, floor)
+        is DrawingPrimitive.FreehandPath -> drawFreehandPath(primitive, alpha, strokeScale, dashScale, minFloor)
+        is DrawingPrimitive.RectanglePrimitive -> drawRectanglePrimitive(primitive, alpha, strokeScale, dashScale, minFloor)
+        is DrawingPrimitive.CirclePrimitive -> drawCirclePrimitive(primitive, alpha, strokeScale, dashScale, minFloor)
+        is DrawingPrimitive.LinePrimitive -> drawLinePrimitive(primitive, alpha, strokeScale, dashScale, minFloor)
+        is DrawingPrimitive.NumberLabelPrimitive -> drawNumberLabel(primitive, alpha, strokeScale, minFloor)
         is DrawingPrimitive.TextPrimitive -> drawTextPrimitive(primitive, alpha, strokeScale)
-        is DrawingPrimitive.RangeLabelPrimitive -> drawRangeLabel(primitive, alpha, strokeScale)
-        is DrawingPrimitive.BlockRefPrimitive -> drawBlockRef(primitive, alpha, strokeScale, blockDefs, dashScale, floor)
+        is DrawingPrimitive.RangeLabelPrimitive -> drawRangeLabel(primitive, alpha, strokeScale, screenScale)
+        is DrawingPrimitive.BlockRefPrimitive -> drawBlockRef(primitive, alpha, strokeScale, blockDefs, dashScale, minFloor)
+        is DrawingPrimitive.FillRegionPrimitive -> drawFillRegion(primitive, alpha)
     }
+}
+
+/** 极小缩放下线宽的屏幕最小可见宽度（px）。1.5 是 1080p 屏上稳定可辨的下限。 */
+private const val MIN_SCREEN_STROKE_PX = 1.5f
+
+/**
+ * 填充区域：多环按奇偶规则合成一条路径一次性实心绘制。
+ * 无描边——边界靠底下源图形的线条（填充刻意画在源图形下层，避免不透明色块盖线）。
+ */
+private fun DrawScope.drawFillRegion(p: DrawingPrimitive.FillRegionPrimitive, alpha: Float) {
+    if (p.contours.isEmpty()) return
+    val path = Path().apply {
+        fillType = PathFillType.EvenOdd
+        for (ring in p.contours) {
+            if (ring.size < 3) continue
+            moveTo(ring[0].x, ring[0].y)
+            for (i in 1 until ring.size) lineTo(ring[i].x, ring[i].y)
+            close()
+        }
+    }
+    drawPath(path, p.color.copy(alpha = p.color.alpha * alpha))
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -363,6 +427,10 @@ private fun DrawScope.drawFreehandPath(
 ) {
     if (p.points.size < 2) return
     val path = smoothPathFromPoints(p.points, p.isClosed, p.sharpCorners)
+    // 擦除断口：sharpCorners 里的端点索引 = 切口，画成方头直切；未标记的端点保持圆头（手绘笔触）
+    val buttStart = !p.isClosed && 0 in p.sharpCorners
+    val buttEnd = !p.isClosed && p.points.lastIndex in p.sharpCorners
+    val cutStyled = buttStart || buttEnd
     drawPathWithStyle(
         path = path,
         color = p.color.copy(alpha = alpha),
@@ -370,8 +438,23 @@ private fun DrawScope.drawFreehandPath(
         lineStyle = p.lineStyle,
         strokeScale = strokeScale,
         dashScale = dashScale,
-        minWidth = PATH_MIN_STROKE_WIDTH * strokeFloorScale
+        minWidth = PATH_MIN_STROKE_WIDTH * strokeFloorScale,
+        cap = if (cutStyled) StrokeCap.Butt else StrokeCap.Round,
+        join = if (cutStyled) StrokeJoin.Miter else StrokeJoin.Round
     )
+    if (cutStyled) {
+        // Butt 是整条路径统一的，会把原生端点也切方 → 这里把不该切的端点补回圆头
+        val w = maxOf(p.strokeWidth * strokeScale, PATH_MIN_STROKE_WIDTH * strokeFloorScale)
+        val c = p.color.copy(alpha = alpha)
+        if (!buttStart) {
+            drawCircle(color = c, radius = w / 2f,
+                center = Offset(p.points.first().x, p.points.first().y))
+        }
+        if (!buttEnd) {
+            drawCircle(color = c, radius = w / 2f,
+                center = Offset(p.points.last().x, p.points.last().y))
+        }
+    }
 
     // 闪电线型：按原始采样点的整段路径总长均匀分布X标记（不逐段调用，避免5px间距碎片化）
     if (p.lineStyle.type == LineType.LIGHTNING) {
@@ -744,10 +827,12 @@ private fun DrawScope.drawTextPrimitive(
 private fun DrawScope.drawRangeLabel(
     p: DrawingPrimitive.RangeLabelPrimitive,
     alpha: Float,
-    strokeScale: Float = 1f
+    strokeScale: Float = 1f,
+    screenScale: Float = 1f
 ) {
-    // 区间数字大小只由字号决定，不受线型比例影响（箭头线宽仍随线宽比例）
-    val fs = p.fontSize
+    // 区间数字大小只由字号决定，不受线型比例影响（箭头线宽仍随线宽比例）。
+    // 大画布缩小时字号/箭线/箭头会跌破 1px 消失，这里按屏幕像素兜底（与预览层同源）。
+    val fs = RangeLabelLayout.visibleFontSize(p.fontSize, screenScale)
     val hc = p.color.copy(alpha = alpha).toArgb()
     val paint = Paint().apply {
         color = hc; textSize = fs; isAntiAlias = true; textAlign = Paint.Align.CENTER
@@ -763,11 +848,15 @@ private fun DrawScope.drawRangeLabel(
     val ax1x = p.x - half * cosA; val ax1y = p.y - half * sinA
     val ax2x = p.x + half * cosA; val ax2y = p.y + half * sinA
 
-    val ap = Paint().apply { color = hc; strokeWidth = 2f * strokeScale; isAntiAlias = true }
+    val ap = Paint().apply {
+        color = hc
+        strokeWidth = RangeLabelLayout.visibleStrokeWidth(2f, strokeScale, screenScale)
+        isAntiAlias = true
+    }
     nc.drawLine(ax1x, ax1y, ax2x, ax2y, ap)
 
     // 箭头：非反向在结束端（+half），反向在起始端（-half）；翼公式统一走 RangeLabelLayout
-    val hs = maxOf(4f, fs / strokeScale * 0.3f) * strokeScale
+    val hs = RangeLabelLayout.visibleWingLength(maxOf(4f, fs * 0.3f), screenScale)
     val tipX = if (p.reversed) ax1x else ax2x
     val tipY = if (p.reversed) ax1y else ax2y
     val (wing1, wing2) = RangeLabelLayout.arrowheadWingOffsets(layout.arrowAngle, p.reversed)
@@ -825,7 +914,9 @@ private fun DrawScope.drawBlockRef(
             alpha = alpha,
             refStrokeWidth = p.strokeWidth,
             // 线宽下限换算到块局部坐标系；嵌套块逐层累乘
-            strokeFloorScale = strokeFloorScale / absScale
+            strokeFloorScale = strokeFloorScale / absScale,
+            flipX = p.flipX,
+            flipY = p.flipY
         )
     } else {
         // 块定义缺失：占位方块（与预览共用同一 helper）
@@ -862,7 +953,10 @@ internal fun DrawScope.drawPathWithStyle(
     // 实现"线宽不随块缩放、虚线图案随块放大"
     dashScale: Float = strokeScale,
     // 线宽下限（画布单位）：块内容渲染时按 1/块缩放 传入，避免块放大后细线被下限抬粗
-    minWidth: Float = PATH_MIN_STROKE_WIDTH
+    minWidth: Float = PATH_MIN_STROKE_WIDTH,
+    // 端头/拐角样式：擦除产生的断口用 Butt+Miter（直切、直角），手绘用 Round
+    cap: StrokeCap = StrokeCap.Round,
+    join: StrokeJoin = StrokeJoin.Round
 ) {
     val w = maxOf(strokeWidth * strokeScale, minWidth)
     when (lineStyle.type) {
@@ -872,8 +966,8 @@ internal fun DrawScope.drawPathWithStyle(
                 color = color,
                 style = Stroke(
                     width = w,
-                    cap = StrokeCap.Round,
-                    join = StrokeJoin.Round
+                    cap = cap,
+                    join = join
                 )
             )
         }
@@ -883,8 +977,8 @@ internal fun DrawScope.drawPathWithStyle(
                 color = color,
                 style = Stroke(
                     width = w,
-                    cap = StrokeCap.Round,
-                    join = StrokeJoin.Round,
+                    cap = cap,
+                    join = join,
                     pathEffect = PathEffect.dashPathEffect(
                         floatArrayOf(lineStyle.dashLength * dashScale, lineStyle.gapLength * dashScale)
                     )
@@ -898,8 +992,8 @@ internal fun DrawScope.drawPathWithStyle(
                 color = color,
                 style = Stroke(
                     width = w,
-                    cap = StrokeCap.Round,
-                    join = StrokeJoin.Round
+                    cap = cap,
+                    join = join
                 )
             )
             // X marks are drawn by the caller per-primitive
@@ -943,6 +1037,19 @@ internal fun DrawScope.drawSelectionGlowPass(
 ) {
     val nc = drawContext.canvas.nativeCanvas
     when (p) {
+        is DrawingPrimitive.FillRegionPrimitive -> {
+            // 填充无描边，光晕按轮廓描一圈，选中时能看清边界
+            val path = Path().apply {
+                fillType = PathFillType.EvenOdd
+                for (ring in p.contours) {
+                    if (ring.size < 3) continue
+                    moveTo(ring[0].x, ring[0].y)
+                    for (i in 1 until ring.size) lineTo(ring[i].x, ring[i].y)
+                    close()
+                }
+            }
+            drawPath(path, gc, style = Stroke(maxOf(1.5f, 2f * inflate), join = StrokeJoin.Round))
+        }
         is DrawingPrimitive.FreehandPath -> {
             if (p.points.size < 2) return
             val path = smoothPathFromPoints(p.points, p.isClosed, p.sharpCorners)
@@ -1095,7 +1202,9 @@ internal fun DrawScope.drawSelectionGlowPass(
                     inflate = if (p.scale != 0f) inflate / p.scale else inflate,
                     gc = gc,
                     refStrokeWidth = p.strokeWidth,
-                    strokeFloorScale = strokeFloorScale / abs(p.scale).coerceAtLeast(1e-4f)
+                    strokeFloorScale = strokeFloorScale / abs(p.scale).coerceAtLeast(1e-4f),
+                    flipX = p.flipX,
+                    flipY = p.flipY
                 )
             } else {
                 val halfSize = 30f * p.scale * strokeScale
@@ -1175,7 +1284,14 @@ private fun DrawScope.drawGrid(
     right: Float,
     bottom: Float
 ) {
-    val spacing = niceGridSpacing(scale)
+    // 极端缩放下网格会退化成海量细线（曾致 ANR：0.0003 缩放 × 固定 50 间距 = 每帧 21 万条）。
+    // 这里按「可见范围最多画多少条」反推最小间距，作为兜底——正常缩放时永远碰不到。
+    val spanX = right - left
+    val spanY = bottom - top
+    val maxSpan = maxOf(spanX, spanY)
+    val minSpacing = if (maxSpan > 0f && maxSpan.isFinite()) maxSpan / MAX_GRID_LINES else 0f
+    val spacing = maxOf(niceGridSpacing(scale), minSpacing)
+
     val minorColor = Color(0xFFE0E0E0)
     val majorColor = Color(0xFFD0D0D0)
 
@@ -1212,8 +1328,11 @@ private fun DrawScope.drawGrid(
     }
 }
 
+/** 网格每帧可见范围的最大线数（横竖各取此值）。2400px 屏上约 12px 一格，足够密。 */
+private const val MAX_GRID_LINES = 200f
+
 private fun niceGridSpacing(scale: Float): Float {
-    if (scale <= 0.001f) return 50f
+    if (!scale.isFinite() || scale <= 0f) return 50f
     val targetPixels = 50f
     var raw = targetPixels / scale
     val magnitude = 10.0.pow(floor(log10(raw.toDouble()))).toFloat()

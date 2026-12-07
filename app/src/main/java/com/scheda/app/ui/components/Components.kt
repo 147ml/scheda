@@ -126,6 +126,8 @@ fun BottomToolbar(
     onShowNumArrayDialog: () -> Unit = {},
     backdrop: com.kyant.backdrop.Backdrop? = null,
     modifier: Modifier = Modifier,
+    /** 面板按住状态（画布据此跳过单指操作，避免点工具栏空白穿透画图） */
+    onPanelTouch: (Boolean) -> Unit = {},
 ) {
     val glass = backdrop != null
     val fg: (Color) -> Color = { c -> glassAdapt(c, glass) }
@@ -137,6 +139,7 @@ fun BottomToolbar(
                 shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
                 fallback = Color(0xFF2A2A2A),
             )
+            .panelTouchGuard(onPanelTouch)
     ) {
         // 虚线间距弹窗（点“比例”文字弹出，位置贴着文字上方）
         var dashPopup by remember { mutableStateOf(false) }
@@ -248,12 +251,14 @@ fun BottomToolbar(
                 Spacer(Modifier.width(6.dp))
                 Text("%.1f".format(scaleValue), fontSize = 10.sp, color = fg(Color(0xFFCCCCCC)), modifier = Modifier.width(18.dp))
                 Spacer(Modifier.width(4.dp))
-                // 颜色圆 — 点击弹出颜色选择
+                // 颜色圆 — 点击弹出颜色选择（只控制描边色，填充色改由填充工具的状态条选择）
                 var colorDlg by remember { mutableStateOf(false) }
                 Box(Modifier.size(24.dp).clip(CircleShape).background(viewModel.toolbarColor)
                     .border(1.5f.dp, fg(Color(0xFFCCCCCC)), CircleShape)
                     .clickable { colorDlg = true })
-                if (colorDlg) ColorPickerDialog(viewModel.toolbarColor, { viewModel.setColor(it) }, { colorDlg = false })
+                if (colorDlg) ColorPickerDialog(viewModel.toolbarColor, {
+                    viewModel.setColor(it)
+                }, { colorDlg = false })
             }
 
 // ── Row 3 (bottom): 工具 ─────────────────────────
@@ -309,6 +314,7 @@ fun BottomToolbar(
                     ToolType.RECTANGLE to "矩形",
                     ToolType.CIRCLE to "圆形",
                     ToolType.LINE to "直线",
+                    ToolType.FILL to "填充",
                     ToolType.SELECT to "选择",
                     ToolType.ERASER to "橡皮"
                 )
@@ -1010,7 +1016,13 @@ fun CompactSlider(
     trackHeight: Dp = 4.dp,
     trackColor: Color = Color(0xFF4A4A4A),
     activeColor: Color = Color(0xFF64B5F6),
-    enabled: Boolean = true
+    enabled: Boolean = true,
+    /**
+     * 对数刻度：用于「比例型」参数（字号 1/10~10 倍这类）。
+     * 线性刻度会把基准值挤到 9% 位置，小值区拖一格跳很多、大值区拖一格没反应。
+     * 要求 valueRange 两端都 > 0。
+     */
+    logarithmic: Boolean = false
 ) {
     val density = LocalDensity.current
     val thumbSizePx = with(density) { thumbSize.toPx() }
@@ -1026,9 +1038,16 @@ fun CompactSlider(
         val widthPx = constraints.maxWidth.toFloat()
         if (widthPx <= 0f) return@BoxWithConstraints
 
-        val fraction = remember(value, valueRange) {
-            if (valueRange.endInclusive == valueRange.start) 0f
-            else ((value - valueRange.start) / (valueRange.endInclusive - valueRange.start)).coerceIn(0f, 1f)
+        val fraction = remember(value, valueRange, logarithmic) {
+            val lo = valueRange.start
+            val hi = valueRange.endInclusive
+            when {
+                hi == lo -> 0f
+                logarithmic && lo > 0f && hi > 0f ->
+                    (kotlin.math.log10((value.coerceAtLeast(lo) / lo).toDouble()) /
+                        kotlin.math.log10((hi / lo).toDouble())).toFloat().coerceIn(0f, 1f)
+                else -> ((value - lo) / (hi - lo)).coerceIn(0f, 1f)
+            }
         }
         // 拇指中心：fraction=0 时左边缘贴轨道起点，fraction=1 时右边缘贴轨道终点
         val thumbCenterX = thumbRadiusPx + fraction * (widthPx - thumbSizePx)
@@ -1058,16 +1077,25 @@ fun CompactSlider(
             )
         }
 
+        // 手势协程的参数必须走 rememberUpdatedState + pointerInput(Unit)：
+        // 字号滑块的 valueRange 每次 onValueChange 都会变（它是以当前值为中心的相对区间），
+        // 用 valueRange 当 key 会在拖动第一个 move 事件就重组、取消并重启手势协程，
+        // 结果拖动第一帧就被掐断，只剩按下那一下生效（表现为「点一下 ×10/÷10」的倍率按钮）。
+        val rangeState = rememberUpdatedState(valueRange)
+        val enabledState = rememberUpdatedState(enabled)
+        val logState = rememberUpdatedState(logarithmic)
+        val onChangeState = rememberUpdatedState(onValueChange)
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .pointerInput(valueRange, enabled) {
-                    if (!enabled) return@pointerInput
+                .pointerInput(Unit) {
                     awaitPointerEventScope {
                         while (true) {
                             val down = awaitFirstDown()
+                            if (!enabledState.value) continue
                             updateSliderValue(
-                                down.position.x, widthPx, thumbSizePx, valueRange, onValueChange
+                                down.position.x, widthPx, thumbSizePx,
+                                rangeState.value, logState.value, onChangeState.value
                             )
 
                             var currentX = down.position.x
@@ -1079,7 +1107,8 @@ fun CompactSlider(
                                     change.consume()
                                     currentX = change.position.x
                                     updateSliderValue(
-                                        currentX, widthPx, thumbSizePx, valueRange, onValueChange
+                                        currentX, widthPx, thumbSizePx,
+                                        rangeState.value, logState.value, onChangeState.value
                                     )
                                 }
                             }
@@ -1095,11 +1124,19 @@ private fun updateSliderValue(
     widthPx: Float,
     thumbSizePx: Float,
     valueRange: ClosedFloatingPointRange<Float>,
+    logarithmic: Boolean,
     onValueChange: (Float) -> Unit
 ) {
     if (widthPx <= thumbSizePx) return
     val fraction = ((x - thumbSizePx / 2f) / (widthPx - thumbSizePx)).coerceIn(0f, 1f)
-    val newValue = valueRange.start + fraction * (valueRange.endInclusive - valueRange.start)
+    val lo = valueRange.start
+    val hi = valueRange.endInclusive
+    val newValue = if (logarithmic && lo > 0f && hi > 0f) {
+        val logSpan = kotlin.math.log10((hi / lo).toDouble())
+        (lo * Math.pow(10.0, fraction * logSpan)).toFloat()
+    } else {
+        lo + fraction * (hi - lo)
+    }
     onValueChange(newValue)
 }
 

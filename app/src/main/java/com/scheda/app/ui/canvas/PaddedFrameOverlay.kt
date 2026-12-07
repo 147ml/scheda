@@ -35,6 +35,9 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import com.kyant.backdrop.Backdrop
 import com.kyant.backdrop.drawBackdrop
 import com.kyant.backdrop.effects.blur
@@ -43,6 +46,7 @@ import com.kyant.backdrop.effects.vibrancy
 import com.scheda.app.model.Bounds
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
 
@@ -104,7 +108,7 @@ fun PaddedFrameOverlay(
     val halfW = customHalfW ?: maxOf(((bounds.maxX - bounds.minX) / 2f) * scaleX, minHalf / canvasScale)
     val halfH = customHalfH ?: maxOf(((bounds.maxY - bounds.minY) / 2f) * scaleY, minHalf / canvasScale)
     // 未受 minHalf 抬升前的“真实”半尺寸：中点拖拽的缩放/补偿必须按真实半尺寸计算，
-    // 否则小图形（显示框被 minHalf 撑大）拖动时对边会漂移（2026-10-13 双模型复核结论）
+    // 否则小图形（显示框被 minHalf 撑大）拖动时对边会漂移
     val rawHalfW = customHalfW ?: ((bounds.maxX - bounds.minX) / 2f * kotlin.math.abs(scaleX))
     val rawHalfH = customHalfH ?: ((bounds.maxY - bounds.minY) / 2f * kotlin.math.abs(scaleY))
 
@@ -208,17 +212,11 @@ fun PaddedFrameOverlay(
 
 
         // Layer 3: Corner handles
-        // 正交步进模式：四角手柄按「屏幕方位」锁位——右上↻、左下↺、左上/右下缩放。
-        // 几何角会随框旋转互换，按几何角绑定时点一次旋转按钮整组手柄就跟着"转"过去；
-        // 按屏幕方位排序后，每次步进 90° 按钮仍停在原位（语义与几何角解耦）。
-        val cornerHandles: List<Pair<Offset, Int>> = if (orthoStep) {
-            val sorted = paddedCorners.sortedBy { c ->
-                kotlin.math.atan2((c.y - centerScreen.y).toDouble(), (c.x - centerScreen.x).toDouble())
-            }
-            // 屏幕角度升序：左上(-135°) → 右上(-45°) → 右下(45°) → 左下(135°)
-            val slotSemantic = intArrayOf(0, 1, 3, 2)
-            sorted.mapIndexed { slot, c -> c to slotSemantic[slot] }
-        } else paddedCorners.mapIndexed { i, c -> c to i }
+        // 步进档位：每点一次旋转按钮 ±1。点按后按钮停在屏幕原方位；手动拖拽不改变它，按钮跟着图形转。
+        // 初值按当前框角度量化，PFO 重建时自动对齐屏幕方位。
+        var stepTurns by remember { mutableStateOf(((frameRotation / (Math.PI / 2).toFloat()).roundToInt() % 4 + 4) % 4) }
+        val cornerSemantic = cornerSemanticForStep(stepTurns)
+        val cornerHandles: List<Pair<Offset, Int>> = paddedCorners.mapIndexed { i, c -> c to cornerSemantic[i] }
         for ((corner, i) in cornerHandles) {
             val cornerState = rememberUpdatedState(corner)
             val centerState = rememberUpdatedState(centerScreen)
@@ -230,31 +228,41 @@ fun PaddedFrameOverlay(
                     .offset { IntOffset((corner.x - handleRadiusPx).toInt(), (corner.y - handleRadiusPx).toInt()) }
                     .size(handleSize).clip(CircleShape)
                     .pointerInput(orthoStep, i) {
-                        // 正交步进：i=1 右上 ↻ 顺时针，i=2 左下 ↺ 逆时针，只认点击
-                        if (orthoStep && (i == 1 || i == 2)) {
-                            detectTapGestures {
-                                onStepRotateState.value(
-                                    if (i == 1) (Math.PI / 2).toFloat() else (-Math.PI / 2).toFloat()
-                                )
-                            }
-                            return@pointerInput
-                        }
-                        detectDragGestures(
-                            onDragStart = { cornerActive = true; onHandleActiveChanged(true) },
-                            onDragEnd = { cornerActive = false; onHandleActiveChanged(false); onTransformEndState.value() },
-                            onDragCancel = { cornerActive = false; onHandleActiveChanged(false); onTransformEndState.value() },
-                            onDrag = { change, dragAmount ->
-                                change.consume()
-                                val c = cornerState.value; val cs = centerState.value
-                                val hx = c.x - cs.x; val hy = c.y - cs.y; val dsq = hx * hx + hy * hy
-                                when (i) {
-                                    0 -> { if (dsq > 1f) { val r = (hx * dragAmount.x + hy * dragAmount.y) / dsq; onCornerScaleState.value(1f + r) } }
-                                    1 -> { if (dsq > 1f) { val r = (hx * dragAmount.y - hy * dragAmount.x) / dsq * 0.5f; onCornerRotateState.value(r) } }
-                                    2 -> { if (dsq > 1f) { val r = (hx * dragAmount.y - hy * dragAmount.x) / dsq * 0.5f; onCornerRotateState.value(r) } }
-                                    3 -> { if (dsq > 1f) { val r = (hx * dragAmount.x + hy * dragAmount.y) / dsq; onCornerScaleState.value(1f + r) } }
+                        // 旋转角（i=1 右上 ↻ / i=2 左下 ↺）：两种模式都支持点按精确 ±90°。
+                        // 锁定正交：只认点按（不拖拽）；未锁定：点按步进 + 拖拽自由旋转并存。
+                        val isRotateHandle = i == 1 || i == 2
+                        coroutineScope {
+                            if (isRotateHandle) {
+                                launch(start = CoroutineStart.UNDISPATCHED) {
+                                    detectTapGestures {
+                                        stepTurns += if (i == 1) 1 else -1
+                                        onStepRotateState.value(
+                                            if (i == 1) (Math.PI / 2).toFloat() else (-Math.PI / 2).toFloat()
+                                        )
+                                    }
                                 }
                             }
-                        )
+                            if (!(orthoStep && isRotateHandle)) {
+                                launch(start = CoroutineStart.UNDISPATCHED) {
+                                    detectDragGestures(
+                                        onDragStart = { cornerActive = true; onHandleActiveChanged(true) },
+                                        onDragEnd = { cornerActive = false; onHandleActiveChanged(false); onTransformEndState.value() },
+                                        onDragCancel = { cornerActive = false; onHandleActiveChanged(false); onTransformEndState.value() },
+                                        onDrag = { change, dragAmount ->
+                                            change.consume()
+                                            val c = cornerState.value; val cs = centerState.value
+                                            val hx = c.x - cs.x; val hy = c.y - cs.y; val dsq = hx * hx + hy * hy
+                                            when (i) {
+                                                0 -> { if (dsq > 1f) { val r = (hx * dragAmount.x + hy * dragAmount.y) / dsq; onCornerScaleState.value(1f + r) } }
+                                                1 -> { if (dsq > 1f) { val r = (hx * dragAmount.y - hy * dragAmount.x) / dsq * 0.5f; onCornerRotateState.value(r) } }
+                                                2 -> { if (dsq > 1f) { val r = (hx * dragAmount.y - hy * dragAmount.x) / dsq * 0.5f; onCornerRotateState.value(r) } }
+                                                3 -> { if (dsq > 1f) { val r = (hx * dragAmount.x + hy * dragAmount.y) / dsq; onCornerScaleState.value(1f + r) } }
+                                            }
+                                        }
+                                    )
+                                }
+                            }
+                        }
                     }
             ) {
                 // 玻璃手柄视觉（功能色掺色毛玻璃·无高光）：绿=缩放角(0,3)、橙=旋转角(1,2)
@@ -381,3 +389,13 @@ internal fun Modifier.glassHandle(backdrop: Backdrop?, shape: Shape, tint: Color
         shadow = null,
         innerShadow = null,
     ) else this.clip(shape).background(tint.copy(alpha = 0.92f), shape)
+
+/** 四角语义表：屏幕方位固定——左上缩放(0)、右上↻(1)、右下缩放(3)、左下↺(2)。
+ *  几何角初始槽位：0=TL→左上(0)、1=TR→右上(1)、2=BL→左下(3)、3=BR→右下(2)。
+ *  stepTurns 为点按步进档位（每点一次旋转按钮 ±1）；手动拖拽不改变它。
+ *  于是点按 90° 后，同一屏幕方位的语义不变（按钮不换位）；拖拽时表不变（按钮跟着图形转）。 */
+internal fun cornerSemanticForStep(stepTurns: Int): IntArray {
+    val slotSemantic = intArrayOf(0, 1, 3, 2) // 屏幕槽位 → 语义（固定）
+    val baseSlot = intArrayOf(0, 1, 3, 2)     // 几何角 → 初始屏幕槽位
+    return IntArray(4) { geo -> slotSemantic[((baseSlot[geo] + stepTurns) % 4 + 4) % 4] }
+}

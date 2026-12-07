@@ -38,7 +38,7 @@ object DxfExporter {
      * DXF 的 IMAGE 实体是外部文件引用（IMAGEDEF 存相对文件名），
      * 导出后图片需与 DXF 放在同一目录（打包 ZIP 或一并分享）。
      */
-    data class Result(val success: Boolean, val imageFiles: List<File> = emptyList())
+    data class Result(val success: Boolean, val imageFiles: List<File> = emptyList(), val warningCount: Int = 0)
 
     @Synchronized
     private fun ensurePython(ctx: Context): Boolean {
@@ -138,7 +138,8 @@ object DxfExporter {
                 append(")")
                 if (warnings.isNotBlank()) append("\nWarnings:\n").append(warnings)
             }
-            return Result(true, imageFiles)
+            val warnCount = if (warnings.isBlank()) 0 else warnings.lines().count { it.isNotBlank() }
+            return Result(true, imageFiles, warnCount)
         } catch (e: Exception) {
             lastError = "FAILED at ${lastError}\n${e.javaClass.simpleName}: ${e.message}\n${e.stackTraceToString()}"
             Log.e(TAG, "Export failed", e)
@@ -188,13 +189,20 @@ object DxfExporter {
                         Log.w(TAG, "Block nesting too deep, skipped: ${bd.name}")
                     else -> {
                         // 与 drawBlockRef 一致：先缩放，再绕引用点旋转，最后平移使形心落在 (x, y)
+                        // flip 在最内层（缩放、减形心之前），与 blockMapPoint 同公式
                         val cosR = cos(p.rotation)
                         val sinR = sin(p.rotation)
                         val s = p.scale
+                        val fx = if (p.flipX) -1f else 1f
+                        val fy = if (p.flipY) -1f else 1f
+                        val a = s * cosR * fx
+                        val b = -s * sinR * fy
+                        val c = s * sinR * fx
+                        val d = s * cosR * fy
                         val local = Affine(
-                            a = s * cosR, b = -s * sinR, c = s * sinR, d = s * cosR,
-                            tx = p.x - s * (cosR * centroid.x - sinR * centroid.y),
-                            ty = p.y - s * (sinR * centroid.x + cosR * centroid.y)
+                            a = a, b = b, c = c, d = d,
+                            tx = p.x - (a * centroid.x + b * centroid.y),
+                            ty = p.y - (c * centroid.x + d * centroid.y)
                         )
                         out.addAll(explodePrimitives(bd.primitives, defMap, m.then(local), depth + 1))
                     }
@@ -278,6 +286,8 @@ object DxfExporter {
         is DrawingPrimitive.NumberLabelPrimitive -> finite(p.x, p.y, p.fontSize, p.rotation)
         is DrawingPrimitive.RangeLabelPrimitive -> finite(p.x, p.y, p.fontSize, p.rotation, p.arrowSpan)
         is DrawingPrimitive.BlockRefPrimitive -> finite(p.x, p.y, p.scale, p.rotation)
+        is DrawingPrimitive.FillRegionPrimitive ->
+            p.contours.all { ring -> ring.all { it.x.isFinite() && it.y.isFinite() } }
     }
 
     private fun finite(vararg v: Float) = v.all { it.isFinite() }
@@ -294,6 +304,7 @@ object DxfExporter {
                 is DrawingPrimitive.TextPrimitive -> "text"
                 is DrawingPrimitive.RangeLabelPrimitive -> "range"
                 is DrawingPrimitive.CirclePrimitive -> "circle"
+                is DrawingPrimitive.FillRegionPrimitive -> "fill"
                 else -> "unknown"
             },
             "layerId" to p.layerId,
@@ -306,6 +317,9 @@ object DxfExporter {
             is DrawingPrimitive.FreehandPath -> {
                 base["points"] = p.points.map { listOf(it.x, it.y) }
                 base["isClosed"] = p.isClosed
+                // 尖角索引必须一起交给 Python：画布按它决定"直边 vs 平滑"，
+                // 漏了它矩形/门扇的直边会被写成三次样条、鼓成弧（2026-11-11 实锤）
+                base["sharpCorners"] = p.sharpCorners.toList()
             }
             is DrawingPrimitive.RectanglePrimitive -> {
                 base["corners"] = p.corners.map { listOf(it.x, it.y) }
@@ -360,6 +374,10 @@ object DxfExporter {
                 base["centerX"] = p.centerX; base["centerY"] = p.centerY
                 base["radiusX"] = p.radiusX; base["radiusY"] = p.radiusY
                 base["rotation"] = p.rotation
+            }
+            is DrawingPrimitive.FillRegionPrimitive -> {
+                // 多环按奇偶规则交给 Python 的 HATCH：第一个是外环，其余是孔洞
+                base["contours"] = p.contours.map { ring -> ring.map { listOf(it.x, it.y) } }
             }
             else -> { /* BlockRef 已在导出前炸开；其余未知类型由 Python 端记录告警 */ }
         }

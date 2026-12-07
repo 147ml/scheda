@@ -50,6 +50,7 @@ import com.scheda.app.model.RangeLabelLayout
 import com.scheda.app.model.SelectionState
 import com.scheda.app.model.blockContentCentroid
 import com.scheda.app.model.blockMapPoint
+import com.scheda.app.model.screenLenToWorld
 import com.kyant.backdrop.backdrops.LayerBackdrop
 import com.kyant.backdrop.drawBackdrop
 import com.kyant.backdrop.effects.blur
@@ -207,9 +208,9 @@ fun PostCreationOverlay(
             np = p.copy(corners = nc)
         } else return
         onUpdatePrimitive(np)
-        // 被拖边中点（世界/存储坐标），供 PFO 让被拖手柄跟随显示
+        // 被拖边中点（先算存储视觉点，再套待确认变换到世界坐标），供 PFO 让被拖手柄跟随显示
         val hRot = np.rotation
-        peRectDragHandle = if (abs(hRot) < 0.001f) {
+        val storedMid: Offset? = if (abs(hRot) < 0.001f) {
             val pr = peRectDragPair
             if (pr == null) null else {
                 val a = np.corners[pr[0]]; val b = np.corners[pr[1]]
@@ -225,6 +226,10 @@ fun PostCreationOverlay(
                 Offset(s[0] + dx * cosP - dy * sinP, s[1] + dx * sinP + dy * cosP)
             }
         }
+        // 存储点 → 世界：必须与图形预览同一套待确认变换（scale → 绕 pivot 旋转 → offset）。
+        // 待确认里点过旋转按钮时 rotation 存在 pendingEdit、图元自身仍是 0°，只交存储中点
+        // 会让手柄停在"转之前"的位置，与被拖的边差一个旋转角（2026-11-17 手柄飞出）。
+        peRectDragHandle = storedMid?.let { pendingEditApplyToPoint(it, pendingEdit) }
     }
 
     // ── Pending-edit specific values ──
@@ -373,6 +378,7 @@ fun PostCreationOverlay(
                         canvasOffsetX = canvasOffsetX,
                         canvasOffsetY = canvasOffsetY,
                         primitives = primitives,
+                        orthoLocked = orthoStep,
                         backdrop = canvasBackdrop,
                         onMoveEndpoint = { isStart, x, y ->
                             val cur = pendingEdit.primitive as? DrawingPrimitive.LinePrimitive
@@ -390,8 +396,11 @@ fun PostCreationOverlay(
             }
 
             // 方向键微调（游戏手柄十字布局）：单击=精准一步、长按=加速连续移动（上限 16×）
+            // 步长按当前画布缩放折算：任何缩放下单击都移动屏幕 1px（scale=1 时即 1 世界单位，
+            // 与旧手感一致；0.0003 缩放下 1 世界单位只有 0.0003px，几乎看不见）
             NudgePad(
                 onNudge = { dx, dy -> onUpdateOffset(dx, dy) },
+                stepUnit = screenLenToWorld(1f, canvasScale),
                 modifier = Modifier.align(Alignment.BottomEnd).padding(end = 16.dp, bottom = glassToolbarInset() + 52.dp),   // 与选择模式微调键同高（2026-10-14）
                 backdrop = canvasBackdrop
             )
@@ -525,6 +534,7 @@ fun PostCreationOverlay(
                     canvasOffsetY = canvasOffsetY,
                     primitives = primitives,
                     excludeIndex = singleLineIdx,
+                    orthoLocked = orthoStep,
                     backdrop = canvasBackdrop,
                     onMoveEndpoint = { isStart, x, y -> onMoveSelectedLineEndpoint(isStart, x, y) },
                     onBodyDrag = onMoveSelected,
@@ -577,6 +587,26 @@ fun PostCreationOverlay(
 //  Primitive preview drawing
 // ═══════════════════════════════════════════════════════════
 
+/**
+ * 预览层（待确认/选择态）的线宽下限，**屏幕像素**。
+ *
+ * 这里所有坐标都是手工换算到屏幕空间的（见 worldToScreen），所以下限也必须用屏幕 px。
+ * 原来写的是 `1.5f * canvasScale`（世界单位下限），在 0.0003 缩放下只剩 0.00045px——
+ * 待确认的线条在大画布上细到看不见。主画布侧有 MIN_SCREEN_STROKE_PX 兜底，预览层漏了。
+ */
+private const val PREVIEW_MIN_STROKE_PX = 1.5f
+
+/**
+ * 把「屏幕 1.5px」折算成本绘制趟的画布单位下限，供 drawPathWithStyle 的 minWidth 用。
+ *
+ * drawPathWithStyle 的最终线宽 = max(strokeWidth * strokeScale, minWidth)，单位与 strokeScale 一致。
+ * 本层的 strokeScale 已含 canvasScale，所以等价换算为 PREVIEW_MIN_STROKE_PX / (strokeScale * canvasScale)。
+ */
+private fun previewMinWidthWorld(strokeScale: Float, canvasScale: Float): Float {
+    val denom = strokeScale * canvasScale
+    return if (denom > 1e-6f) PREVIEW_MIN_STROKE_PX / denom else PATH_MIN_STROKE_WIDTH
+}
+
 private fun DrawScope.drawPrimitiveAt(
     primitive: DrawingPrimitive, edit: PendingEdit, canvasScale: Float, canvasOffsetX: Float, canvasOffsetY: Float,
     strokeScale: Float = 1f,
@@ -611,13 +641,34 @@ private fun DrawScope.drawPrimitiveAt(
     }
 
     when (primitive) {
+        is DrawingPrimitive.FillRegionPrimitive -> {
+            // 选择态变换预览：轮廓先映射到屏幕，再按奇偶规则实心填充
+            val path = Path().apply {
+                fillType = androidx.compose.ui.graphics.PathFillType.EvenOdd
+                for (ring in primitive.contours) {
+                    if (ring.size < 3) continue
+                    val s0 = worldToScreen(ring[0].x, ring[0].y)
+                    moveTo(s0.x, s0.y)
+                    for (i in 1 until ring.size) {
+                        val sp = worldToScreen(ring[i].x, ring[i].y)
+                        lineTo(sp.x, sp.y)
+                    }
+                    close()
+                }
+            }
+            if (glow) {
+                drawPath(path, glowColor, style = Stroke(maxOf(1.5f, 2f * gInf), join = StrokeJoin.Round))
+            } else {
+                drawPath(path, primitive.color.copy(alpha = primitive.color.alpha * alpha))
+            }
+        }
         is DrawingPrimitive.FreehandPath -> {
             if (primitive.points.size >= 2) {
                 val screenPts = primitive.points.map { worldToScreen(it.x, it.y) }
                 val modelPts = screenPts.map { Point2D(it.x, it.y) }
                 val path = smoothPathFromPoints(modelPts, primitive.isClosed, primitive.sharpCorners)
                 if (glow) {
-                    val w = maxOf(primitive.strokeWidth * strokeScale * canvasScale, 1.5f * canvasScale) + 2f * gInf
+                    val w = maxOf(primitive.strokeWidth * strokeScale * canvasScale, PREVIEW_MIN_STROKE_PX) + 2f * gInf
                     drawPath(path, glowColor, style = Stroke(w, cap = StrokeCap.Round, join = StrokeJoin.Round))
                 } else {
                     drawPathWithStyle(
@@ -626,7 +677,7 @@ private fun DrawScope.drawPrimitiveAt(
                         strokeWidth = primitive.strokeWidth,
                         lineStyle = primitive.lineStyle,
                         strokeScale = strokeScale * canvasScale,
-                        minWidth = 1.5f * canvasScale
+                        minWidth = previewMinWidthWorld(strokeScale, canvasScale)
                     )
                     if (primitive.lineStyle.type == LineType.LIGHTNING && primitive.points.size >= 2) {
                         drawLightningOnPolyline(modelPts, primitive.isClosed, primitive.color.copy(alpha = alpha), strokeScale * canvasScale)
@@ -672,7 +723,7 @@ private fun DrawScope.drawPrimitiveAt(
                 lineTo(cornersScreen[3].x, cornersScreen[3].y)
                 close()
             }
-            val sw = maxOf(primitive.strokeWidth * strokeScale * canvasScale, 1.5f * canvasScale)
+            val sw = maxOf(primitive.strokeWidth * strokeScale * canvasScale, PREVIEW_MIN_STROKE_PX)
             if (glow) {
                 // 光晕趟：连续描边即可（不做虚线/闪电效果）
                 drawPath(path, strokeColor, style = Stroke(sw + 2f * gInf, cap = StrokeCap.Round, join = StrokeJoin.Round))
@@ -684,7 +735,7 @@ private fun DrawScope.drawPrimitiveAt(
                     strokeWidth = primitive.strokeWidth,
                     lineStyle = primitive.lineStyle,
                     strokeScale = strokeScale * canvasScale,
-                    minWidth = 1.5f * canvasScale
+                    minWidth = previewMinWidthWorld(strokeScale, canvasScale)
                 )
                 if (primitive.lineStyle.type == LineType.LIGHTNING) {
                     val xs = strokeScale * canvasScale
@@ -703,7 +754,7 @@ private fun DrawScope.drawPrimitiveAt(
             val drawRy = primitive.radiusY * abs(sy) * canvasScale
             val totalRot = primitive.rotation + edit.rotation  // full rotation around own center
             val cosT = cos(totalRot); val sinT = sin(totalRot)
-            val sw = maxOf(primitive.strokeWidth * strokeScale * canvasScale, 1.5f * canvasScale)
+            val sw = maxOf(primitive.strokeWidth * strokeScale * canvasScale, PREVIEW_MIN_STROKE_PX)
             // 统一采样成折线路径：addOval 无法带旋转，而虚线(PathEffect)与闪电(X 标记)
             // 都需要“沿路径度量”的语义，采样后才能与画布最终渲染一致
             val steps = 96
@@ -727,7 +778,7 @@ private fun DrawScope.drawPrimitiveAt(
                     strokeWidth = primitive.strokeWidth,
                     lineStyle = primitive.lineStyle,
                     strokeScale = strokeScale * canvasScale,
-                    minWidth = 1.5f * canvasScale
+                    minWidth = previewMinWidthWorld(strokeScale, canvasScale)
                 )
                 if (primitive.lineStyle.type == LineType.LIGHTNING) {
                     // 与 DrawingCanvas.drawCirclePrimitive 同源：按周长等分，最少 8 个 X
@@ -748,7 +799,7 @@ private fun DrawScope.drawPrimitiveAt(
             }
         }
         is DrawingPrimitive.LinePrimitive -> {
-            val sw = maxOf(primitive.strokeWidth * strokeScale * canvasScale, 1.5f * canvasScale)
+            val sw = maxOf(primitive.strokeWidth * strokeScale * canvasScale, PREVIEW_MIN_STROKE_PX)
             if (glow) {
                 // 光晕趟：连续描边即可（不做虚线/闪电效果）
                 lineWSP(primitive.startX, primitive.startY, primitive.endX, primitive.endY,
@@ -768,7 +819,7 @@ private fun DrawScope.drawPrimitiveAt(
                     strokeWidth = primitive.strokeWidth,
                     lineStyle = primitive.lineStyle,
                     strokeScale = strokeScale * canvasScale,
-                    minWidth = 1.5f * canvasScale
+                    minWidth = previewMinWidthWorld(strokeScale, canvasScale)
                 )
                 if (primitive.lineStyle.type == LineType.LIGHTNING) {
                     // X 标记必须用屏幕坐标（此前传的是世界坐标，标记被画到别处，只剩一条实线）
@@ -831,7 +882,7 @@ private fun DrawScope.drawPrimitiveAt(
                 val circlePaint = Paint().apply {
                     color = strokeColor.toArgb()
                     style = Paint.Style.STROKE
-                    strokeWidth = maxOf(primitive.strokeWidth * strokeScale * canvasScale, 1.5f * canvasScale) + 2f * gInf
+                    strokeWidth = maxOf(primitive.strokeWidth * strokeScale * canvasScale, PREVIEW_MIN_STROKE_PX) + 2f * gInf
                     isAntiAlias = true
                 }
                 if (kotlin.math.abs(totalRot) < 0.01f) {
@@ -874,7 +925,9 @@ private fun DrawScope.drawPrimitiveAt(
                         inflate = gInf / s.coerceAtLeast(0.001f),
                         gc = glowColor,
                         refStrokeWidth = primitive.strokeWidth,
-                        strokeFloorScale = blockFloor
+                        strokeFloorScale = blockFloor,
+                        flipX = primitive.flipX,
+                        flipY = primitive.flipY
                     )
                 } else {
                     // dashScale 用未除块缩放的 strokeScale：虚线图案随块放大，跟线宽解耦
@@ -884,7 +937,9 @@ private fun DrawScope.drawPrimitiveAt(
                         contentStrokeScale = contentStrokeScale,
                         dashScale = strokeScale,
                         refStrokeWidth = primitive.strokeWidth,
-                        strokeFloorScale = blockFloor
+                        strokeFloorScale = blockFloor,
+                        flipX = primitive.flipX,
+                        flipY = primitive.flipY
                     )
                 }
             } else {
@@ -906,7 +961,8 @@ private fun DrawScope.drawPrimitiveAt(
             val nc = drawContext.canvas.nativeCanvas
             // 待确认/选择变换：布局旋转角 = 图元旋转 + 编辑旋转（纯函数统一计算）。
             // 屏幕空间计算：x/y、字号、arrowSpan 一并缩放，锚点直接落在屏幕坐标。
-            val fs = primitive.fontSize * canvasScale * avgScale
+            // 预览层已是屏幕坐标：字号按屏幕像素兜底，避免大画布缩小时数字/箭头看不清
+            val fs = RangeLabelLayout.visibleFontSize(primitive.fontSize * canvasScale * avgScale, 1f)
             val spanScaled = primitive.arrowSpan * canvasScale * avgScale
             val storedRotation = primitive.rotation + edit.rotation
             val layout = RangeLabelLayout.compute(storedRotation, drawX, drawY, fs, spanScaled, primitive.reversed,
@@ -927,9 +983,13 @@ private fun DrawScope.drawPrimitiveAt(
             val cosA = cos(layout.arrowAngle); val sinA = sin(layout.arrowAngle)
             val ax1x = drawX - half * cosA; val ax1y = drawY - half * sinA
             val ax2x = drawX + half * cosA; val ax2y = drawY + half * sinA
-            val sw = maxOf(2f * strokeScale * canvasScale, 1.5f * canvasScale) + 2f * gInf
+            val sw = RangeLabelLayout.visibleSize(
+                2f * strokeScale * canvasScale, 1f, RangeLabelLayout.MIN_ARROW_STROKE_PX
+            ) + 2f * gInf
             drawLine(strokeColor, Offset(ax1x, ax1y), Offset(ax2x, ax2y), sw)
-            val hs = maxOf(maxOf(4f, primitive.fontSize * 0.3f * avgScale) * canvasScale, 1.5f * canvasScale)
+            val hs = RangeLabelLayout.visibleWingLength(
+                maxOf(4f, primitive.fontSize * 0.3f * avgScale) * canvasScale, 1f
+            )
             val tipX = if (primitive.reversed) ax1x else ax2x
             val tipY = if (primitive.reversed) ax1y else ax2y
             // 翼公式统一走 RangeLabelLayout（与画布渲染、DXF 导出同源）
@@ -958,6 +1018,21 @@ private fun DrawScope.drawPrimitiveAt(
 }
 
 
+
+/** 待确认变换作用于单点：存储视觉坐标 → 世界坐标。
+ *  与 drawPrimitiveAt 的 worldToScreen 同一套式子（先 scale、再绕 pivot 旋转、最后加 offset），
+ *  但不含画布 scale/offset —— 那部分由 PFO 的 worldToScreen 负责。
+ *  被拖手柄跟随位置必须走这里：待确认里点过旋转按钮时 rotation 存在 pendingEdit、
+ *  图元自身仍为 0°，只取存储中点会让手柄与被拖边差一个旋转角（2026-11-17 手柄飞出）。 */
+internal fun pendingEditApplyToPoint(p: Offset, pe: PendingEdit): Offset {
+    val lx = (p.x - pe.pivotX) * pe.scaleX
+    val ly = (p.y - pe.pivotY) * pe.scaleY
+    val c = cos(pe.rotation); val s = sin(pe.rotation)
+    return Offset(
+        pe.pivotX + lx * c - ly * s + pe.offsetX,
+        pe.pivotY + lx * s + ly * c + pe.offsetY
+    )
+}
 
 /** Compute tight half-dimensions for a primitive's selection/pending-edit frame.
  *  Returns (halfW, halfH) for actual dimensions, or null to let PFO fall back to bounds+minHalf.

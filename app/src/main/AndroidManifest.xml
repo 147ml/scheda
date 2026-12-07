@@ -3,6 +3,8 @@
 
     <!-- 全部文件访问权限：Android 11+ 生效，低版本系统忽略此权限 -->
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+    <!-- 增量更新：合成完成后拉起系统安装 -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <application
         android:allowBackup="true"
@@ -21,6 +23,29 @@
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- 增量更新入口：文件管理器点 .schedaupd 补丁包 → 以 Scheda 打开 → 合成并拉起安装。
+             合成失败/基底对不上统一提示装完整包（见 UpdateEntryActivity）。 -->
+        <activity
+            android:name=".update.UpdateEntryActivity"
+            android:exported="true"
+            android:theme="@style/Theme.Scheda">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="content" android:mimeType="application/octet-stream" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="content" android:mimeType="*/*" android:pathPattern=".*\\.schedaupd" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="file" android:pathPattern=".*\\.schedaupd" />
             </intent-filter>
         </activity>
 

@@ -47,6 +47,34 @@ object RangeLabelLayout {
     /** 90°（弧度），横屏旋转偏移量（仅供生成新图元时使用，渲染路径不再消费）。 */
     val PI_HALF: Float = (PI / 2).toFloat()
 
+    /** 区间箭线的屏幕最小可见宽度（px）：缩小到 1px 以下时线条会消失。 */
+    const val MIN_ARROW_STROKE_PX = 2f
+    /** 箭头两翼的屏幕最小可见长度（px）：太短时箭头退化成一个点。 */
+    const val MIN_ARROW_WING_PX = 10f
+    /** 两端数字的屏幕最小可见字号（px）：大画布缩小时仍要能读数。 */
+    const val MIN_ARROW_FONT_PX = 11f
+
+    /**
+     * 把世界单位尺寸按屏幕像素下限兜底。
+     * 用 max 而不是阈值切换：缩放跨过临界点时不会断崖跳变，正常缩放完全不改原值。
+     */
+    fun visibleSize(worldSize: Float, screenScale: Float, minScreenPx: Float): Float {
+        val s = if (screenScale.isFinite() && screenScale > 0f) screenScale else 1f
+        return maxOf(worldSize, minScreenPx / s)
+    }
+
+    /** 箭线宽度：世界值 `base * strokeScale`，缩得太细时抬到屏幕 [MIN_ARROW_STROKE_PX]。 */
+    fun visibleStrokeWidth(baseWorld: Float, strokeScale: Float, screenScale: Float): Float =
+        visibleSize(baseWorld * strokeScale, screenScale, MIN_ARROW_STROKE_PX)
+
+    /** 箭头翼长：缩得太短时抬到屏幕 [MIN_ARROW_WING_PX]。 */
+    fun visibleWingLength(worldWing: Float, screenScale: Float): Float =
+        visibleSize(worldWing, screenScale, MIN_ARROW_WING_PX)
+
+    /** 区间数字字号：缩得太小时抬到屏幕 [MIN_ARROW_FONT_PX]。 */
+    fun visibleFontSize(worldFontSize: Float, screenScale: Float): Float =
+        visibleSize(worldFontSize, screenScale, MIN_ARROW_FONT_PX)
+
     /** 两端数字绘制角：false = 朝下（正向，0），true = 朝左（+90°，屏幕顺时针）。 */
     fun numberAngleFor(numbersFaceLeft: Boolean): Float = if (numbersFaceLeft) PI_HALF else 0f
 

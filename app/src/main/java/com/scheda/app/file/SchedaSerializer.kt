@@ -2,6 +2,7 @@ package com.scheda.app.file
 
 import android.content.Context
 import com.google.gson.Gson
+import com.scheda.app.model.FONT_WORLD_MAX_ABS
 import com.scheda.app.model.*
 import com.scheda.app.model.DrawingPrimitive.*
 import androidx.compose.ui.graphics.toArgb
@@ -186,7 +187,13 @@ class SchedaSerializer(private val context: Context) {
                 x = x, y = y,
                 scale = scale,
                 rotation = rotation,
-                snapPointIndex = snapPointIndex
+                snapPointIndex = snapPointIndex,
+                flipX = flipX,
+                flipY = flipY
+            )
+            is DrawingPrimitive.FillRegionPrimitive -> base.copy(
+                type = "fill",
+                contours = contours.map { ring -> ring.map { listOf(it.x, it.y) } }
             )
         }
     }
@@ -244,7 +251,7 @@ class SchedaSerializer(private val context: Context) {
                 value = value ?: 0,
                 x = x ?: 0f, y = y ?: 0f,
                 rotation = rotation ?: 0f,
-                fontSize = fontSize ?: 30f,
+                fontSize = (fontSize ?: 30f).coerceIn(1f, FONT_WORLD_MAX_ABS),
                 color = color, strokeWidth = strokeWidth,
                 layerId = layerId, horizontalOnly = horizontalOnly ?: false,
                 circled = circled ?: false, lineScaleFactor = lsf
@@ -253,7 +260,7 @@ class SchedaSerializer(private val context: Context) {
                 text = text ?: "",
                 x = x ?: 0f, y = y ?: 0f,
                 rotation = rotation ?: 0f,
-                fontSize = fontSize ?: 40f,
+                fontSize = (fontSize ?: 40f).coerceIn(1f, FONT_WORLD_MAX_ABS),
                 color = color, strokeWidth = strokeWidth,
                 layerId = layerId, horizontalOnly = horizontalOnly ?: false, lineScaleFactor = lsf
             )
@@ -262,7 +269,7 @@ class SchedaSerializer(private val context: Context) {
                 endValue = endValue ?: 2,
                 x = x ?: 0f, y = y ?: 0f,
                 rotation = rotation ?: 0f,
-                fontSize = fontSize ?: 30f,
+                fontSize = (fontSize ?: 30f).coerceIn(1f, FONT_WORLD_MAX_ABS),
                 arrowSpan = scale ?: 1f,
                 reversed = reversed ?: false,
                 numbersFaceLeft = numbersFaceLeft ?: false,
@@ -276,8 +283,19 @@ class SchedaSerializer(private val context: Context) {
                 rotation = rotation ?: 0f,
                 snapPointIndex = snapPointIndex ?: -1,
                 color = color, strokeWidth = strokeWidth,
-                layerId = layerId, lineStyle = lineStyle, lineScaleFactor = lsf
+                layerId = layerId, lineStyle = lineStyle, lineScaleFactor = lsf,
+                flipX = flipX ?: false,
+                flipY = flipY ?: false
             )
+            "fill" -> {
+                val rings = contours?.map { ring -> ring.map { Point2D(it[0], it[1]) } } ?: emptyList()
+                if (rings.all { it.size < 3 }) null
+                else FillRegionPrimitive(
+                    contours = rings,
+                    color = color, strokeWidth = strokeWidth,
+                    layerId = layerId, lineStyle = lineStyle, lineScaleFactor = lsf
+                )
+            }
             else -> null
         }
     }

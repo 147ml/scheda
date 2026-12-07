@@ -149,46 +149,36 @@ class DrawingViewModel(
     // ─── 正交模式：移动约束到水平/垂直轴（拖动会话首判主方向后锁轴）、旋转吸附 45° 档 ──
     private val _orthoMode = mutableStateOf(false)
     val orthoMode: Boolean get() = _orthoMode.value
-    /** 正交移动会话（选择/待确认各一套，避免跨模式串扰） */
-    private class OrthoSession {
-        var last = 0L
-        var accX = 0f
-        var accY = 0f
-        var axis = -1                    // -1=未定轴 0=水平 1=垂直
-    }
-    private val _orthoSel = OrthoSession()
-    private val _orthoPe = OrthoSession()
-    private var _orthoFreeRot: Float? = null
+    /** 正交移动会话（选择/待确认各一套，避免跨模式串扰）；会话类型与块编辑器共用一份 */
+    private val _orthoSel = OrthoDragSession()
+    private val _orthoPe = OrthoDragSession()
+    /** 选择态旋转吸附余量（正交 45° 档）；块编辑器有自己的一份，互不影响 */
+    private val _selRotSnap = RotationSnapState()
     private var _orthoPeFreeRot: Float? = null
 
     fun toggleOrthoMode() {
         _orthoMode.value = !_orthoMode.value
-        _orthoFreeRot = null; _orthoPeFreeRot = null
+        _selRotSnap.reset(); _orthoPeFreeRot = null
         _orthoSel.axis = -1; _orthoPe.axis = -1
+        // 块编辑器的两套状态（选择移动 / 待确认平移）一起清，避免切换开关后沿用旧轴向与旧旋转余量
+        _blockEditorOrthoFreeRot.reset(); _blockEditorOrthoPeFreeRot = null
+        _blockEditorOrthoSel.axis = -1; _blockEditorOrthoPe.axis = -1
         saveSettings()
     }
 
     /** 正交移动约束（会话级）：累计超过阈值后按主方向定轴、只放行该轴增量。
      *  [forceNewSession]=拖动手势首帧（重置累计与轴）；否则 2.5s 无操作兜底视为新会话。
      *  [pe]=true 使用"待确认偏移"独立会话（避免与选择移动互相污染）。
-     *  阈值按屏幕等效（8px）折算世界单位；未达阈值前也按当前主方向投影（不产生非正交残余）。 */
-    private fun applyOrthoConstraint(dx: Float, dy: Float, forceNewSession: Boolean = false, pe: Boolean = false): Pair<Float, Float> {
-        if (!_orthoMode.value) return dx to dy
-        val s = if (pe) _orthoPe else _orthoSel
-        val now = System.currentTimeMillis()
-        if (forceNewSession || now - s.last > 2500L) { s.accX = 0f; s.accY = 0f; s.axis = -1 }
-        s.last = now
-        s.accX += dx; s.accY += dy
-        if (s.axis == -1) {
-            if (maxOf(abs(s.accX), abs(s.accY)) > 8f / maxOf(canvasScale, 0.01f)) {
-                s.axis = if (abs(s.accX) >= abs(s.accY)) 0 else 1
-            } else {
-                // 未达阈值：不锁轴，但已按当前主方向投影（消除非正交残余）
-                return if (abs(s.accX) >= abs(s.accY)) dx to 0f else 0f to dy
-            }
-        }
-        return if (s.axis == 0) dx to 0f else 0f to dy
-    }
+     *  阈值按屏幕等效（8px）折算世界单位；未达阈值前也按当前主方向投影（不产生非正交残余）。
+     *  2026-11-21：算法抽到 SelectionTransformOps.orthoConstrain（块编辑器共用），此处仅选会话。 */
+    private fun applyOrthoConstraint(dx: Float, dy: Float, forceNewSession: Boolean = false, pe: Boolean = false): Pair<Float, Float> =
+        orthoConstrain(
+            session = if (pe) _orthoPe else _orthoSel,
+            enabled = _orthoMode.value,
+            canvasScale = canvasScale,
+            dx = dx, dy = dy,
+            forceNewSession = forceNewSession
+        )
 
     // ─── 工具状态 ─────────────────────────────────────────
     private val _currentTool = mutableStateOf(ToolType.FREEHAND)
@@ -686,25 +676,16 @@ class DrawingViewModel(
     // 避免双指缩放的第一触点触发"擦除→快照→取消→撤销→存盘"的卡顿链
     private var eraserDownPoint: Point2D? = null
     private var _rectMidpointActive = false
-    // ── 矩形中点拖拽锁定状态（2026-10-13，越界翻转修复）──────────────
-    // 拖动首帧把矩形 corners 规范化为 [TL,TR,BR,BL] 固定顺序并锁定"被拖边的两点索引"，
-    // 后续帧只移动锁定两点、不再每帧 min/max 重排（否则越过对边后语义换边、图形乱动）。
-    // 旋转矩形：改用"带符号半宽+中心"持续累加（保持存储恒为轴对齐的不变量），负半宽=翻转。
-    private var _rectDragCornerIdx: IntArray? = null
-    private var _rectDragNormalLockX: Float = 0f
-    private var _rectDragNormalLockY: Float = 0f
-    private var _rectDragRotSigned: FloatArray? = null      // [cAx, cAy, hxSig, hySig]（带符号半宽）
-    private var _rectDragRotLocalNx: Float = 0f
-    private var _rectDragRotLocalNy: Float = 0f
+    // ── 矩形中点拖拽锁定状态（2026-10-13，越界翻转修复；2026-11-21 抽到 SelectionTransformOps 共用）──
+    // 主画布与块编辑器各持一个实例，算法只有一份。
+    private val _rectDragLock = RectDragLock()
     private val _rectDragHandleWorld = mutableStateOf<Point2D?>(null)
     /** 被拖边中点（世界坐标；PFO 用它让被拖手柄跟随该边；未拖拽=null） */
     val rectDragHandleWorld: Point2D? get() = _rectDragHandleWorld.value
 
     /** 清空矩形中点拖拽锁定状态（finalize/取消/清空选择时调用） */
     private fun clearRectDragLocks() {
-        _rectDragCornerIdx = null; _rectDragRotSigned = null
-        _rectDragNormalLockX = 0f; _rectDragNormalLockY = 0f
-        _rectDragRotLocalNx = 0f; _rectDragRotLocalNy = 0f
+        _rectDragLock.clear()
         _rectDragHandleWorld.value = null
     }
     private val _fineEraseEnabled = mutableStateOf(true)
@@ -728,8 +709,9 @@ class DrawingViewModel(
     fun enterTemporaryEraser() {
         if (!_quickEraseEnabled.value) return
         if (_currentTool.value == ToolType.ERASER) return
-        // 有待确认图形时不激活临时橡皮擦
+        // 有待确认图形时不激活临时橡皮擦（主画布与块编辑器两套独立状态都要挡）
         if (_pendingEdit.value.isActive()) return
+        if (_blockEditorPendingEdit.value.isActive()) return
         // 数字阵列编辑中不激活（避免擦掉组成员破坏整组重建的索引假设）
         if (_numArrayActive.value) return
         _isTemporaryEraser.value = true
@@ -739,12 +721,16 @@ class DrawingViewModel(
             _currentPrimitive.value = null
         }
         _currentTool.value = ToolType.ERASER
+        // 绕过了 setTool，工具已变，块编辑器选择态必须同步清
+        clearBlockEditorSelection()
     }
 
     fun exitTemporaryEraser() {
         if (!_isTemporaryEraser.value) return
         _isTemporaryEraser.value = false
         _currentTool.value = _previousToolBeforeEraser
+        // 回到 SELECT 时不能让残留选择态复活（擦除期间索引可能已删/已偏移）
+        clearBlockEditorSelection()
     }
 
     // ─── 图块 ─────────────────────────────────────────────
@@ -771,6 +757,61 @@ class DrawingViewModel(
     val blockEditorViewX: Float get() = _blockEditorViewX.value
     private val _blockEditorViewY = mutableFloatStateOf(0f)
     val blockEditorViewY: Float get() = _blockEditorViewY.value
+    /** 块编辑器选择框状态：与主画布 _selection 完全独立，供 PostCreationOverlay 显示端点球/变换框。
+     *  索引恒为 blockEditorSelectedIndex（单选），bounds 随图元变化重算。 */
+    private val _blockEditorSelection = mutableStateOf(SelectionState())
+    val blockEditorSelection: SelectionState get() = _blockEditorSelection.value
+    private var blockEditorEndpointUndoPushed = false
+    // ── 块编辑器选择变换会话状态（与主画布完全隔离；算法共用 SelectionTransformOps）──
+    /** 变换会话快照：首次变换时建立并压一条撤销，松手由 blockEditorFinalizeTransform 烘焙 */
+    private var _blockEditorTransformState: SelectionTransformSnapshot? = null
+    /** 正交旋转吸附余量（选择态 / 待确认态各一份，避免串扰） */
+    private val _blockEditorOrthoFreeRot = RotationSnapState()
+    private var _blockEditorOrthoPeFreeRot: Float? = null
+    /** 正交平移会话（块编辑器自己的，不碰主画布 _orthoSel） */
+    private val _blockEditorOrthoSel = OrthoDragSession()
+    /** 块编辑器待确认态专用正交会话，避免与选择移动串扰（对应主画布 _orthoPe） */
+    private val _blockEditorOrthoPe = OrthoDragSession()
+    /** 矩形中点拖锁边状态 + 被拖手柄跟随位置（PFO 用） */
+    private val _blockEditorRectDragLock = RectDragLock()
+    private val _blockEditorRectDragHandleWorld = mutableStateOf<Point2D?>(null)
+    /** 被拖边中点（世界坐标）；块编辑器 PFO 的 dragHandleWorld */
+    val blockEditorRectDragHandleWorld: Point2D? get() = _blockEditorRectDragHandleWorld.value
+    /** 本次拖动已直接烘焙角点（矩形中点拖），松手跳过快照回烘焙 */
+    private var _blockEditorRectMidpointActive = false
+    /** 方向键微调撤销合并窗口（0.7s 内连续微调只记一条撤销） */
+    private val _blockEditorNudgeGate = NudgeUndoGate()
+    /** 统一清块编辑器选择态：任何改动 _blockEditorPrimitives 索引/清空列表的地方都必须调，
+     *  否则残留 selectedIndices 指向已删/已偏移图元，端点球会显示在错直线上并改写错图元。 */
+    private fun clearBlockEditorSelection() {
+        _blockEditorSelection.value = SelectionState()
+        _blockEditorSelectedIndex.value = -1
+        blockEditorEndpointUndoPushed = false
+        // 选择没了，未收尾的变换会话必须一起清（否则下次选中会用旧快照烘焙）
+        _blockEditorTransformState = null
+        _blockEditorRectMidpointActive = false
+        _blockEditorRectDragLock.clear()
+        _blockEditorRectDragHandleWorld.value = null
+        _blockEditorOrthoFreeRot.reset()
+    }
+    /** 块编辑器选择态变更后的统一同步：写入选中索引 + 选择框 + 图元自身旋转（单选口径）。 */
+    private fun setBlockEditorSelection(idx: Int) {
+        val p = _blockEditorPrimitives.getOrNull(idx)
+        _blockEditorSelectedIndex.value = if (p != null) idx else -1
+        _blockEditorTransformState = null
+        _blockEditorRectMidpointActive = false
+        _blockEditorRectDragLock.clear()
+        _blockEditorRectDragHandleWorld.value = null
+        _blockEditorOrthoFreeRot.reset()
+        blockEditorEndpointUndoPushed = false
+        _blockEditorSelection.value = if (p != null) SelectionState(
+            selectedIndices = setOf(idx),
+            bounds = blockEditorSelectionBounds(idx),
+            rotation = p.intrinsicRotation,
+            // 文字/数字不出中点手柄（与主画布点选口径一致）
+            hideMidpoints = p is DrawingPrimitive.TextPrimitive || p is DrawingPrimitive.NumberLabelPrimitive
+        ) else SelectionState()
+    }
     private val _blockEditorUndoHistory = mutableListOf<List<DrawingPrimitive>>()
     private val _blockEditorRedoHistory = mutableListOf<List<DrawingPrimitive>>()
     private val _canBlockEditorUndo = mutableStateOf(false)
@@ -783,15 +824,8 @@ class DrawingViewModel(
     private var _lastNumberFontSize: Float = 30f
 
     // ─── 选择变换快照 ─────────────────────────────────────
-    private data class SelectionTransformState(
-        val snapshot: Map<Int, DrawingPrimitive>,
-        val startRotation: Float,
-        val startScaleX: Float,
-        val startScaleY: Float,
-        val startOffsetX: Float,
-        val startOffsetY: Float
-    )
-    private var _transformState: SelectionTransformState? = null
+    // 快照结构与主画布/块编辑器共用的 SelectionTransformOps 一致（2026-11-21 抽取）
+    private var _transformState: SelectionTransformSnapshot? = null
 
     // ─── 属性对话框 ─────────────────────────────────────
     private val _showPropertiesDlg = mutableStateOf(false)
@@ -830,6 +864,21 @@ class DrawingViewModel(
         // 有待确认图形(PFO)时：立即取消 PFO/输入，再切换到新工具
         if (_pendingEdit.value.isActive() && tool != _currentTool.value) {
             cancelPendingEdit()
+        }
+        // 首次进入填充工具时，填充色默认跟随当前描边色（之后用户自选的不再覆盖）
+        if (tool == ToolType.FILL && !_fillColorInit) {
+            _fillColor.value = _currentColor.value
+            _fillColorInit = true
+        }
+        // 块编辑器的待确认态是独立变量，切工具时必须一起清，否则进选择工具后
+        // 旧的端点球/确认框仍赖在画布上，下一次拖动仍命中它（"怎么拖都不跟手"的成因之一）
+        if (_blockEditorPendingEdit.value.isActive() && tool != _currentTool.value) {
+            _blockEditorPendingEdit.value = PendingEdit()
+            _blockEditorCurrent.value = null
+        }
+        // 离开块编辑器选择态时清掉独立选择框
+        if (tool != ToolType.SELECT && _blockEditorSelection.value.selectedIndices.isNotEmpty()) {
+            clearBlockEditorSelection()
         }
         // 选择变换中切工具 → 先应用变换再切
         if (tool != _currentTool.value && _currentTool.value == ToolType.SELECT && _transformState != null) {
@@ -979,15 +1028,17 @@ class DrawingViewModel(
         _numberLabel.value = _numberLabel.value.copy(startFrom = value, currentValue = value)
     }
     fun setNumberFontSize(size: Float) {
-        _numberLabel.value = _numberLabel.value.copy(fontSize = size.coerceIn(30f, 600f))
+        _numberLabel.value = _numberLabel.value.copy(fontSize = size.coerceIn(1f, FONT_WORLD_MAX_ABS))
     }
     fun updateNumberLabelValue(newValue: Int) {
         _numberLabel.value = _numberLabel.value.copy(currentValue = newValue)
     }
     fun getLastTextFontSize(): Float = _lastTextFontSize
     fun getLastNumberFontSize(): Float = _lastNumberFontSize
-    /** 文字工具栏字号滑块（无 pending 时）：与缩放钳制一致 30..600 */
-    fun setLastTextFontSize(size: Float) { _lastTextFontSize = size.coerceIn(30f, 600f); saveSettings() }
+    /** 文字工具栏字号滑块（无 pending 时）：范围按当前视图缩放折算 */
+    fun setLastTextFontSize(size: Float) {
+        _lastTextFontSize = size.coerceIn(1f, FONT_WORLD_MAX_ABS); saveSettings()
+    }
 
     // Persisted text orientation
     private val _textHorizontalOnly = mutableStateOf(false)
@@ -1013,7 +1064,7 @@ class DrawingViewModel(
         _rangeLabel.value = _rangeLabel.value.copy(endValue = value)
     }
     fun setRangeFontSize(size: Float) {
-        _rangeLabel.value = _rangeLabel.value.copy(fontSize = size.coerceIn(20f, 600f))
+        _rangeLabel.value = _rangeLabel.value.copy(fontSize = size.coerceIn(1f, FONT_WORLD_MAX_ABS))
     }
     fun toggleRangeOrientation() {
         _rangeLabel.value = _rangeLabel.value.copy(horizontalOnly = !_rangeLabel.value.horizontalOnly)
@@ -1056,7 +1107,8 @@ class DrawingViewModel(
             DrawingPrimitive.NumberLabelPrimitive(
                 value = na.startValue + step * i,
                 x = numArrayBaseX + cosA * na.gap * i, y = numArrayBaseY + sinA * na.gap * i,
-                fontSize = na.fontSize, color = _currentColor.value,
+                fontSize = clampFontSizeForNewPrimitive(na.fontSize, _canvasScale.value),
+                color = _currentColor.value,
                 strokeWidth = _currentStrokeWidth.value, layerId = _activeLayerId.value,
                 horizontalOnly = true, circled = na.circled,
                 rotation = if (_isLandscape.value) (Math.PI / 2).toFloat() else 0f
@@ -1079,7 +1131,7 @@ class DrawingViewModel(
         if (_numArrayActive.value) regenerateNumArray()
     }
     fun setNumArrayFontSize(size: Float) {
-        _numArrayLabel.value = _numArrayLabel.value.copy(fontSize = size.coerceIn(20f, 600f))
+        _numArrayLabel.value = _numArrayLabel.value.copy(fontSize = size.coerceIn(1f, FONT_WORLD_MAX_ABS))
         if (_numArrayActive.value) regenerateNumArray()
     }
     fun setNumArrayGap(gap: Float) {
@@ -1241,7 +1293,7 @@ class DrawingViewModel(
     fun transformCanvas(zoom: Float, centroid: Offset, pan: Offset) {
         val oldScale = _canvasScale.value
         if (oldScale <= 0f) return
-        val newScale = (oldScale * zoom).coerceIn(0.015f, 50f)
+        val newScale = (oldScale * zoom).coerceIn(CANVAS_SCALE_MIN, CANVAS_SCALE_MAX)
         if (zoom != 1f) {
             val ratio = newScale / oldScale
             _canvasOffsetX.value = centroid.x - (centroid.x - _canvasOffsetX.value) * ratio
@@ -1255,7 +1307,7 @@ class DrawingViewModel(
     fun transformBlockEditorCanvas(zoom: Float, centroid: Offset, pan: Offset) {
         val oldScale = _blockEditorViewScale.value
         if (oldScale <= 0f) return
-        val newScale = (oldScale * zoom).coerceIn(0.015f, 50f)
+        val newScale = (oldScale * zoom).coerceIn(CANVAS_SCALE_MIN, CANVAS_SCALE_MAX)
         if (zoom != 1f) {
             val ratio = newScale / oldScale
             _blockEditorViewX.value = centroid.x - (centroid.x - _blockEditorViewX.value) * ratio
@@ -1289,13 +1341,202 @@ class DrawingViewModel(
         if (cw <= 0f || ch <= 0f) return
         val sp = 40f; val aw = screenWidth - 2f * sp; val ah = screenHeight - 2f * sp
         if (aw <= 0f || ah <= 0f) return
-        val ns = minOf(aw / cw, ah / ch).coerceIn(0.05f, 50f)
+        val ns = minOf(aw / cw, ah / ch).coerceIn(CANVAS_SCALE_MIN, CANVAS_SCALE_MAX)
         val cx = (minX + maxX) / 2f; val cy = (minY + maxY) / 2f
         val scx = screenWidth / 2f; val scy = screenHeight / 2f
         _canvasScale.value = ns; _canvasOffsetX.value = scx - cx * ns; _canvasOffsetY.value = scy - cy * ns
     }
 
+    /** 搜索命中定位：文字居中 + 缩放到可读字号，并选中对应主画布图元（块内文字选中其 BlockRef）。 */
+    fun focusTextHit(hit: TextHit, screenW: Float, screenH: Float) {
+        if (screenW <= 0f || screenH <= 0f) return
+        if (_primitives.getOrNull(hit.primitiveIndex) == null) return
+        val s = CanvasTextSearch.focusScale(hit, screenW, screenH)
+        val (ox, oy) = CanvasTextSearch.focusOffset(hit, s, screenW, screenH)
+        _canvasScale.value = s
+        _canvasOffsetX.value = ox
+        _canvasOffsetY.value = oy
+        val indices = setOf(hit.primitiveIndex)
+        _selection.value = SelectionState(
+            selectedIndices = indices,
+            bounds = computeSelectionBounds(indices),
+            rotation = computeSelectionRotation(indices),
+            hideMidpoints = hit.hideMidpoints
+        )
+    }
+
     // ═══════════════════════════════════════════════════════
+
+    // ═══════════════════════════════════════════════════════
+    //  填充区域：点选闭合图形 → 布尔运算 → 生成填充图元
+    // ═══════════════════════════════════════════════════════
+
+    private val _fillColor = mutableStateOf(Color.Black)
+    val fillColor: Color get() = _fillColor.value
+    private var _fillColorInit = false
+
+    private val _fillMessage = mutableStateOf<String?>(null)
+    val fillMessage: String? get() = _fillMessage.value
+    fun consumeFillMessage() { _fillMessage.value = null }
+
+    /** 最近一次 DXF 导出的告警条数（如填充轮廓环点数不足被跳过），导出成功后提示用 */
+    private val _lastExportWarnings = mutableStateOf(0)
+    val lastExportWarnings: Int get() = _lastExportWarnings.value
+
+    fun setFillColor(c: Color) { _fillColor.value = c; _fillColorInit = true }
+
+    /** 闭合图元的「点在内部」判定；非闭合图元（线/文字/块/填充本身）返回 null */
+    private fun closedPrimitiveContains(p: DrawingPrimitive, x: Float, y: Float): Boolean? = when (p) {
+        is DrawingPrimitive.RectanglePrimitive -> {
+            val xs = p.corners.map { it.x }; val ys = p.corners.map { it.y }
+            val cx = (xs.min() + xs.max()) / 2f; val cy = (ys.min() + ys.max()) / 2f
+            val hw = (xs.max() - xs.min()) / 2f; val hh = (ys.max() - ys.min()) / 2f
+            if (hw < 0.5f || hh < 0.5f) null else {
+                val dx = x - cx; val dy = y - cy
+                val cr = cos(-p.rotation.toDouble()).toFloat(); val sr = sin(-p.rotation.toDouble()).toFloat()
+                val lx = dx * cr - dy * sr; val ly = dx * sr + dy * cr
+                abs(lx) <= hw && abs(ly) <= hh
+            }
+        }
+        is DrawingPrimitive.CirclePrimitive -> {
+            val rx = p.radiusX; val ry = p.radiusY
+            if (rx < 0.5f || ry < 0.5f) null else {
+                val dx = x - p.centerX; val dy = y - p.centerY
+                val cr = cos(-p.rotation.toDouble()).toFloat(); val sr = sin(-p.rotation.toDouble()).toFloat()
+                val lx = dx * cr - dy * sr; val ly = dx * sr + dy * cr
+                (lx * lx) / (rx * rx) + (ly * ly) / (ry * ry) <= 1f
+            }
+        }
+        is DrawingPrimitive.FreehandPath ->
+            if (!p.isClosed || p.points.size < 3) null else polygonContains(p.points, x, y)
+        else -> null
+    }
+
+    private fun polygonContains(ring: List<Point2D>, x: Float, y: Float): Boolean {
+        var inside = false
+        var j = ring.size - 1
+        for (i in ring.indices) {
+            val xi = ring[i].x; val yi = ring[i].y
+            val xj = ring[j].x; val yj = ring[j].y
+            if ((yi > y) != (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi) inside = !inside
+            j = i
+        }
+        return inside
+    }
+
+    /** 闭合图元 → 世界坐标路径（与画布渲染同一几何：矩形绕中心旋转、椭圆带 rotation） */
+    private fun closedPrimitivePath(p: DrawingPrimitive): android.graphics.Path? = when (p) {
+        is DrawingPrimitive.RectanglePrimitive -> {
+            val xs = p.corners.map { it.x }; val ys = p.corners.map { it.y }
+            val cx = (xs.min() + xs.max()) / 2f; val cy = (ys.min() + ys.max()) / 2f
+            val hw = (xs.max() - xs.min()) / 2f; val hh = (ys.max() - ys.min()) / 2f
+            if (hw < 0.5f || hh < 0.5f) null else android.graphics.Path().apply {
+                val cr = cos(p.rotation.toDouble()).toFloat(); val sr = sin(p.rotation.toDouble()).toFloat()
+                val pts = listOf(-hw to -hh, hw to -hh, hw to hh, -hw to hh)
+                    .map { (lx, ly) -> Point2D(cx + lx * cr - ly * sr, cy + lx * sr + ly * cr) }
+                moveTo(pts[0].x, pts[0].y)
+                for (i in 1 until 4) lineTo(pts[i].x, pts[i].y)
+                close()
+            }
+        }
+        is DrawingPrimitive.CirclePrimitive -> {
+            val rx = p.radiusX; val ry = p.radiusY
+            if (rx < 0.5f || ry < 0.5f) null else android.graphics.Path().apply {
+                val oval = android.graphics.Path()
+                oval.addOval(-rx, -ry, rx, ry, android.graphics.Path.Direction.CW)
+                val m = android.graphics.Matrix()
+                m.postRotate(p.rotation * 180f / Math.PI.toFloat())
+                m.postTranslate(p.centerX, p.centerY)
+                oval.transform(m)
+                addPath(oval)
+            }
+        }
+        is DrawingPrimitive.FreehandPath -> {
+            if (!p.isClosed || p.points.size < 3) null else android.graphics.Path().apply {
+                moveTo(p.points[0].x, p.points[0].y)
+                for (i in 1 until p.points.size) lineTo(p.points[i].x, p.points[i].y)
+                close()
+            }
+        }
+        else -> null
+    }
+
+    /** 路径 → 轮廓环点列（每个 contour 一圈，采样密度按周长自适应，最多约 400 点/环） */
+    private fun pathToContours(path: android.graphics.Path): List<List<Point2D>> {
+        val pm = android.graphics.PathMeasure(path, false)
+        val out = ArrayList<List<Point2D>>()
+        do {
+            val len = pm.length
+            if (len >= 2f) {
+                val step = maxOf(1f, len / 400f)
+                val pts = ArrayList<Point2D>()
+                val pos = FloatArray(2)
+                var d = 0f
+                while (d < len) {
+                    pm.getPosTan(d, pos, null)
+                    pts.add(Point2D(pos[0], pos[1]))
+                    d += step
+                }
+                if (pts.size >= 3) out.add(pts)
+            }
+        } while (pm.nextContour())
+        return out
+    }
+
+    /**
+     * 填充工具落下点：取「包含该点的闭合图形」求交，再挖掉「不含该点但与区域重叠」的图形。
+     * 两个圆相交时：点中间→交集，点侧边→月牙，点外面→提示无闭合图形。
+     */
+    private fun fillRegionAt(pt: Point2D) {
+        val containing = ArrayList<DrawingPrimitive>()
+        val excluding = ArrayList<DrawingPrimitive>()
+        for (p in _primitives) {
+            if (!isEditLayerVisible(p.layerId)) continue
+            val inside = closedPrimitiveContains(p, pt.x, pt.y) ?: continue
+            if (inside) containing.add(p) else excluding.add(p)
+        }
+        if (containing.isEmpty()) { _fillMessage.value = "此处没有闭合图形"; return }
+        if (_selection.value.selectedIndices.isNotEmpty()) clearSelection()
+
+        var acc: android.graphics.Path? = null
+        for (p in containing) {
+            val pp = closedPrimitivePath(p) ?: continue
+            if (acc == null) acc = android.graphics.Path(pp)
+            else {
+                val next = android.graphics.Path(acc)
+                if (!next.op(pp, android.graphics.Path.Op.INTERSECT)) {
+                    _fillMessage.value = "此处没有可填充区域"; return
+                }
+                acc = next
+            }
+        }
+        var region = acc ?: run { _fillMessage.value = "此处没有闭合图形"; return }
+
+        for (p in excluding) {
+            val pp = closedPrimitivePath(p) ?: continue
+            val rb = android.graphics.RectF().also { region.computeBounds(it, true) }
+            val bb = android.graphics.RectF().also { pp.computeBounds(it, true) }
+            if (!android.graphics.RectF.intersects(rb, bb)) continue
+            val next = android.graphics.Path(region)
+            next.op(pp, android.graphics.Path.Op.DIFFERENCE)
+            val nb = android.graphics.RectF().also { next.computeBounds(it, true) }
+            if (nb.isEmpty) continue   // 差集把区域挖空（数值退化）：保留原区域
+            region = next
+        }
+
+        val contours = pathToContours(region)
+        if (contours.isEmpty()) { _fillMessage.value = "此处没有可填充区域"; return }
+        pushUndo()
+        // 插到最底层：不透明色块不会盖住任何已有线条
+        _primitives.add(0, DrawingPrimitive.FillRegionPrimitive(
+            contours = contours,
+            color = _fillColor.value,
+            strokeWidth = 0f,
+            layerId = _activeLayerId.value
+        ))
+        autoSave()
+        _fillMessage.value = null
+    }
 
     fun startPrimitive(start: Point2D) {
         val activeLayer = _layers.find { it.id == _activeLayerId.value }
@@ -1323,9 +1564,9 @@ class DrawingViewModel(
                 return
             }
             ToolType.SELECT -> { startSelection(start); return }
-            ToolType.ANNOTATE, ToolType.TEXT, ToolType.RANGE, ToolType.NUM_ARRAY -> {
+            ToolType.ANNOTATE, ToolType.TEXT, ToolType.RANGE, ToolType.NUM_ARRAY, ToolType.FILL -> {
                 // 只记位置，松手（commitPrimitive）才创建；双指缩放时 cancelPrimitive 清掉，
-                // 全程不产生预览，避免缩放手势第一触点闪现数字/文字
+                // 全程不产生预览，避免缩放手势第一触点闪现数字/文字/填充
                 labelPendingStart = start
                 return
             }
@@ -1366,7 +1607,8 @@ class DrawingViewModel(
             val initRotation = if (nl.horizontalOnly) 0f else (Math.PI / 2).toFloat()
             DrawingPrimitive.NumberLabelPrimitive(
                 value = nl.currentValue, x = start.x, y = start.y,
-                fontSize = nl.fontSize, color = _currentColor.value,
+                fontSize = clampFontSizeForNewPrimitive(nl.fontSize, _canvasScale.value),
+                color = _currentColor.value,
                 strokeWidth = _currentStrokeWidth.value, layerId = _activeLayerId.value,
                 horizontalOnly = nl.horizontalOnly, circled = nl.circled, rotation = initRotation
             )
@@ -1374,12 +1616,27 @@ class DrawingViewModel(
         ToolType.TEXT -> {
             val txt = _pendingTextContent.value.ifBlank { "文本" }
             val textHoriz = _textHorizontalOnly.value
-            DrawingPrimitive.TextPrimitive(
-                text = txt, x = start.x, y = start.y,
-                fontSize = _lastTextFontSize, color = _currentColor.value,
-                strokeWidth = _currentStrokeWidth.value, layerId = _activeLayerId.value,
-                horizontalOnly = textHoriz, rotation = if (textHoriz) 0f else (Math.PI / 2).toFloat()
-            )
+            // 纯数字文本直接落成数字格式：能 ±1、能搜到、能再切回文本；
+            // 否则它只是个长得像数字的文字，属性面板里也不认它是数字。
+            val asNumber = NumberOps.parsePureInt(txt)
+            if (asNumber != null) {
+                DrawingPrimitive.NumberLabelPrimitive(
+                    value = asNumber, x = start.x, y = start.y,
+                    fontSize = clampFontSizeForNewPrimitive(_lastTextFontSize, _canvasScale.value),
+                    color = _currentColor.value,
+                    strokeWidth = _currentStrokeWidth.value, layerId = _activeLayerId.value,
+                    horizontalOnly = textHoriz, circled = false,
+                    rotation = if (textHoriz) 0f else (Math.PI / 2).toFloat()
+                )
+            } else {
+                DrawingPrimitive.TextPrimitive(
+                    text = txt, x = start.x, y = start.y,
+                    fontSize = clampFontSizeForNewPrimitive(_lastTextFontSize, _canvasScale.value),
+                    color = _currentColor.value,
+                    strokeWidth = _currentStrokeWidth.value, layerId = _activeLayerId.value,
+                    horizontalOnly = textHoriz, rotation = if (textHoriz) 0f else (Math.PI / 2).toFloat()
+                )
+            }
         }
         ToolType.RANGE -> {
             val rl = _rangeLabel.value
@@ -1390,7 +1647,8 @@ class DrawingViewModel(
             DrawingPrimitive.RangeLabelPrimitive(
                 startValue = rl.startValue, endValue = rl.endValue,
                 x = start.x, y = start.y,
-                fontSize = rl.fontSize, color = _currentColor.value,
+                fontSize = clampFontSizeForNewPrimitive(rl.fontSize, _canvasScale.value),
+                color = _currentColor.value,
                 strokeWidth = _currentStrokeWidth.value, layerId = _activeLayerId.value,
                 horizontalOnly = rl.horizontalOnly, rotation = initRotation,
                 arrowSpan = docDefaultArrowSpan, reversed = rl.reversed,
@@ -1480,6 +1738,8 @@ class DrawingViewModel(
             labelPendingStart = null
             // 数字阵列：直接生成整组普通数字，进入专属编辑模式（不进 PendingEdit）
             if (_currentTool.value == ToolType.NUM_ARRAY) { startNumArray(st); return }
+            // 填充：点哪填哪（区域由闭合图形布尔运算得出，无结果时提示）
+            if (_currentTool.value == ToolType.FILL) { fillRegionAt(st); return }
             _currentPrimitive.value = buildLabelPrimitive(st)
         }
         val cp = _currentPrimitive.value ?: return
@@ -1660,16 +1920,17 @@ class DrawingViewModel(
         var newScaleX = pe.scaleX * sx
         var newScaleY = pe.scaleY * sy
         val p = pe.primitive
-        // 文字/数字/区间：缩放范围直接对齐字号范围（与字号滑块一致）。
-        // 不能用通用 0.1..10 钳制 —— 基础字号 40 时到不了 600(=滑块100级)，
-        // 基础字号大时到不了 30/20(=滑块1级)，且与滑块设置的大 scale 互相打架（卡死/跳变）
-        val fontLimits: Pair<Float, Float>? = when (p) {
-            is DrawingPrimitive.TextPrimitive -> 30f to 600f
-            is DrawingPrimitive.NumberLabelPrimitive -> 30f to 600f
-            is DrawingPrimitive.RangeLabelPrimitive -> 20f to 600f
+        // 文字/数字/区间：缩放比例区间以「图元自身当前字号」为基准，上下各 10 倍（与滑块同口径）。
+        // 不用通用 0.1..10 钳制 —— 那不是字号语义；也不能按视图缩放折算，
+        // 否则同一图元换个缩放级别，缩放比例上限就变了（跨缩放不守恒）。
+        val baseFs: Float? = when (p) {
+            is DrawingPrimitive.TextPrimitive -> p.fontSize
+            is DrawingPrimitive.NumberLabelPrimitive -> p.fontSize
+            is DrawingPrimitive.RangeLabelPrimitive -> p.fontSize
             else -> null
         }
-        if (fontLimits != null) {
+        val fontRange = baseFs?.let { fontRangeAround(it) }
+        if (fontRange != null) {
             val baseFontSize = when (p) {
                 is DrawingPrimitive.TextPrimitive -> p.fontSize
                 is DrawingPrimitive.NumberLabelPrimitive -> p.fontSize
@@ -1677,8 +1938,8 @@ class DrawingViewModel(
                 else -> 1f
             }
             if (baseFontSize > 0f) {
-                val minS = fontLimits.first / baseFontSize
-                val maxS = fontLimits.second / baseFontSize
+                val minS = fontRange.start / baseFontSize
+                val maxS = fontRange.endInclusive / baseFontSize
                 newScaleX = newScaleX.coerceIn(minS, maxS)
                 newScaleY = newScaleY.coerceIn(minS, maxS)
             }
@@ -1696,7 +1957,7 @@ class DrawingViewModel(
         val pe = _pendingEdit.value
         if (pe.primitive is DrawingPrimitive.RangeLabelPrimitive) {
             val p = pe.primitive as DrawingPrimitive.RangeLabelPrimitive
-            val newFs = (p.fontSize + delta).coerceIn(20f, 600f)
+            val newFs = (p.fontSize + delta).coerceIn(1f, FONT_WORLD_MAX_ABS)
             _pendingEdit.value = pe.copy(primitive = p.copy(fontSize = newFs))
         } else {
             val factor = 1f + delta / 50f
@@ -1723,7 +1984,7 @@ class DrawingViewModel(
         val pe = _pendingEdit.value
         val p = pe.primitive
         if (p is DrawingPrimitive.RangeLabelPrimitive) {
-            val clamped = targetSize.coerceIn(20f, 600f)
+            val clamped = targetSize.coerceIn(1f, FONT_WORLD_MAX_ABS)
             _pendingEdit.value = pe.copy(primitive = p.copy(fontSize = clamped))
         }
     }
@@ -1739,11 +2000,11 @@ class DrawingViewModel(
         }
         val avgScale = sqrt(abs(pe.scaleX * pe.scaleY))
         return when (p) {
-            is DrawingPrimitive.TextPrimitive -> (p.fontSize * avgScale).coerceIn(30f, 600f)
-            is DrawingPrimitive.NumberLabelPrimitive -> (p.fontSize * avgScale).coerceIn(30f, 600f)
+            is DrawingPrimitive.TextPrimitive -> clampToRelativeFontRange(p.fontSize, avgScale)
+            is DrawingPrimitive.NumberLabelPrimitive -> clampToRelativeFontRange(p.fontSize, avgScale)
             is DrawingPrimitive.RangeLabelPrimitive -> {
                 val isUniform = abs(pe.scaleX - pe.scaleY) < 0.01f
-                (p.fontSize * (if (isUniform) avgScale else 1f)).coerceIn(20f, 600f)
+                clampToRelativeFontRange(p.fontSize, if (isUniform) avgScale else 1f)
             }
             else -> _lastTextFontSize
         }
@@ -1759,7 +2020,7 @@ class DrawingViewModel(
         }
         if (baseFontSize <= 0f) return
         // 不钳制比例：滑块范围由 getPendingEffectiveFontSize/applyTransform 的
-        // coerceIn(30f,600f) 兜底，保证滑块能拉满整个范围
+        // coerceIn(30f,5000f) 兜底，保证滑块能拉满整个范围
         val scale = targetSize / baseFontSize
         _pendingEdit.value = pe.copy(scaleX = scale, scaleY = scale)
     }
@@ -1808,16 +2069,23 @@ class DrawingViewModel(
         val dragSelected = _primitives.indices.filter { i ->
             val p = _primitives[i] ?: return@filter false
             if (!isEditLayerVisible(p.layerId)) return@filter false  // 隐藏层不参与选择，避免误删/误移不可见元素
-            val pb = p.computeBounds(boundsMeasurePaint) ?: return@filter false
+            // BlockRef 的 computeBounds 是固定占位框（±50×缩放，不含真实内容）：
+            // 用它判"全部盖住"永远差一圈（占位框伸出内容外），必须按真实内容包围盒判
+            val pb = if (p is DrawingPrimitive.BlockRefPrimitive) {
+                computeBlockRefWorldBounds(p)?.let { floatArrayOf(it.minX, it.minY, it.maxX, it.maxY) }
+            } else null
+            val bb = pb ?: (p.computeBounds(boundsMeasurePaint) ?: return@filter false)
             if (lr) {
                 // FULLY_COVER：完全包含
-                pb[0] >= selBounds.minX && pb[1] >= selBounds.minY &&
-                    pb[2] <= selBounds.maxX && pb[3] <= selBounds.maxY
+                bb[0] >= selBounds.minX && bb[1] >= selBounds.minY &&
+                    bb[2] <= selBounds.maxX && bb[3] <= selBounds.maxY
             } else {
-                // 交叉选中：有交集，且实际碰触图形（不选隔空戳到包围盒的）
-                pb[0] <= selBounds.maxX && pb[2] >= selBounds.minX &&
-                    pb[1] <= selBounds.maxY && pb[3] >= selBounds.minY &&
-                    p.fenceHitsGeometry(selBounds)
+                // 交叉选中：有交集，且实际碰触图形（不选隔空戳到包围盒的）。
+                // BlockRef 的 fenceHitsGeometry 只判锚点在框内——块本体过框但锚点没过就漏选，
+                // 真实包围盒相交即算碰到（块内容基本填满包围盒，无需逐图元判断）
+                bb[0] <= selBounds.maxX && bb[2] >= selBounds.minX &&
+                    bb[1] <= selBounds.maxY && bb[3] >= selBounds.minY &&
+                    (pb != null || p.fenceHitsGeometry(selBounds))
             }
         }.toSet()
         // 判断拖框是否有实际面积（区分点击 vs 拖拽）
@@ -1832,7 +2100,11 @@ class DrawingViewModel(
             var bestIdx = -1; var bestDist = Float.MAX_VALUE
             for ((i, p) in _primitives.withIndex()) {
                 if (!isEditLayerVisible(p.layerId)) continue  // 隐藏层不参与点选
-                val dist = p.distanceTo(tapPoint)
+                // BlockRef 的 distanceTo 只算到锚点（形心）的距离：点块本体边缘永远选不中、
+                // 复制的块与原块重叠时还常误中原块——按真实内容包围盒算距离（盒内=0）
+                val dist = if (p is DrawingPrimitive.BlockRefPrimitive) {
+                    distanceToBlockRef(p, tapPoint)
+                } else p.distanceTo(tapPoint)
                 if (dist < bestDist) { bestDist = dist; bestIdx = i }
             }
             val tappedIdx = if (bestIdx >= 0 && bestDist < tol) bestIdx else -1
@@ -1912,6 +2184,19 @@ class DrawingViewModel(
         return Bounds(xs.min(), ys.min(), xs.max(), ys.max())
     }
 
+    /**
+     * 点到 BlockRef 真实内容包围盒的距离（盒内=0）。
+     * 点选用：BlockRefPrimitive.distanceTo 只算到锚点的距离，点块本体边缘选不中；
+     * 包围盒缺失（块定义丢失）时退回锚点距离。
+     */
+    private fun distanceToBlockRef(p: DrawingPrimitive.BlockRefPrimitive, point: Point2D): Float {
+        val b = computeBlockRefWorldBounds(p) ?: return p.distanceTo(point)
+        val dx = maxOf(b.minX - point.x, 0f, point.x - b.maxX)
+        val dy = maxOf(b.minY - point.y, 0f, point.y - b.maxY)
+        if (dx == 0f && dy == 0f) return 0f
+        return sqrt(dx * dx + dy * dy)
+    }
+
     fun clearSelection() {
         _selection.value = SelectionState(
             selScaleX = 1f, selScaleY = 1f, selOffsetX = 0f, selOffsetY = 0f
@@ -1948,30 +2233,9 @@ class DrawingViewModel(
         if (indices.isEmpty()) return
         val (mDx, mDy) = applyOrthoConstraint(dx, dy, forceNewSession = _transformState == null)
         if (_transformState == null) {
-            val s = _selection.value
-            _transformState = SelectionTransformState(
-                snapshot = indices.associateWith { _primitives[it] },
-                startRotation = s.rotation,
-                startScaleX = s.selScaleX,
-                startScaleY = s.selScaleY,
-                startOffsetX = s.selOffsetX,
-                startOffsetY = s.selOffsetY
-            )
-            _selection.value = _selection.value.copy(
-                initialBounds = _selection.value.bounds,
-                startRotation = s.rotation,
-                startScaleX = s.selScaleX,
-                startScaleY = s.selScaleY,
-                startX = s.selOffsetX,
-                startY = s.selOffsetY
-            )
-            pushUndo()
+            beginSelectionTransformSession(indices)
         }
-        _selection.value = _selection.value.copy(
-            isTransforming = true,
-            selOffsetX = _selection.value.selOffsetX + mDx,
-            selOffsetY = _selection.value.selOffsetY + mDy
-        )
+        _selection.value = _selection.value.movedBy(mDx, mDy)
     }
 
     // ═══════════════════════════════════════════════════════
@@ -1988,14 +2252,11 @@ class DrawingViewModel(
     fun moveSelectedLineEndpoint(isStart: Boolean, x: Float, y: Float) {
         val idx = _selection.value.selectedIndices.singleOrNull() ?: return
         val p = _primitives.getOrNull(idx) as? DrawingPrimitive.LinePrimitive ?: return
-        val fixedX = if (isStart) p.endX else p.startX
-        val fixedY = if (isStart) p.endY else p.startY
-        val minLen = 6f / _canvasScale.value.coerceAtLeast(0.01f)
-        val ddx = x - fixedX
-        val ddy = y - fixedY
-        if (ddx * ddx + ddy * ddy < minLen * minLen) return
+        val minLen = screenLenToWorld(6f, _canvasScale.value)
+        // 零长保护与端点改写算法在 SelectionTransformOps.dragLineEndpoint（块编辑器共用）
+        val np = dragLineEndpoint(p, isStart, x, y, minLen) ?: return
         if (!lineEndpointUndoPushed) { pushUndo(); lineEndpointUndoPushed = true }
-        _primitives[idx] = if (isStart) p.copy(startX = x, startY = y) else p.copy(endX = x, endY = y)
+        _primitives[idx] = np
         // 端点改了，选择框必须跟着走，否则后续阵列/缩放仍按旧包围盒计算
         _selection.value = _selection.value.copy(
             bounds = computeSelectionBounds(setOf(idx)),
@@ -2018,54 +2279,18 @@ class DrawingViewModel(
         val indices = _selection.value.selectedIndices
         if (indices.isEmpty()) return
         if (_transformState == null) {
-            val s = _selection.value
-            _transformState = SelectionTransformState(
-                snapshot = indices.associateWith { _primitives[it] },
-                startRotation = s.rotation,
-                startScaleX = s.selScaleX,
-                startScaleY = s.selScaleY,
-                startOffsetX = s.selOffsetX,
-                startOffsetY = s.selOffsetY
-            )
-            _selection.value = _selection.value.copy(
-                initialBounds = _selection.value.bounds,
-                startRotation = s.rotation,
-                startScaleX = s.selScaleX,
-                startScaleY = s.selScaleY,
-                startX = s.selOffsetX,
-                startY = s.selOffsetY
-            )
-            pushUndo()
+            beginSelectionTransformSession(indices)
         }
-        val curSX = _selection.value.selScaleX
-        val curSY = _selection.value.selScaleY
-        _selection.value = _selection.value.copy(
-            isTransforming = true,
-            selScaleX = (curSX * sx).coerceIn(0.1f, 10f),
-            selScaleY = (curSY * sy).coerceIn(0.1f, 10f)
-        )
+        _selection.value = _selection.value.scaledBy(sx, sy)
     }
 
     /** 开启一次选择变换会话（首次变换：快照 + 一次 undo）。 */
     private fun beginSelectionTransformSession(indices: Set<Int>) {
         if (_transformState != null) return
         val s = _selection.value
-        _transformState = SelectionTransformState(
-            snapshot = indices.associateWith { _primitives[it] },
-            startRotation = s.rotation,
-            startScaleX = s.selScaleX,
-            startScaleY = s.selScaleY,
-            startOffsetX = s.selOffsetX,
-            startOffsetY = s.selOffsetY
-        )
-        _selection.value = _selection.value.copy(
-            initialBounds = _selection.value.bounds,
-            startRotation = s.rotation,
-            startScaleX = s.selScaleX,
-            startScaleY = s.selScaleY,
-            startX = s.selOffsetX,
-            startY = s.selOffsetY
-        )
+        val session = snapshotSelectionTransform(indices, _primitives, s)
+        _transformState = session
+        _selection.value = s.startingAt(session)
         pushUndo()
     }
 
@@ -2074,59 +2299,31 @@ class DrawingViewModel(
         val indices = _selection.value.selectedIndices
         if (indices.isEmpty()) return
         beginSelectionTransformSession(indices)
-        _orthoFreeRot = null
-        _selection.value = _selection.value.copy(
-            isTransforming = true,
-            rotation = _selection.value.rotation + delta
-        )
+        _selection.value = _selection.value.stepRotate(delta, _selRotSnap)
     }
 
     fun rotateSelectedPrimitives(rotation: Float) {
         val indices = _selection.value.selectedIndices
         if (indices.isEmpty()) return
         beginSelectionTransformSession(indices)
-        if (_orthoMode.value) {
-            // 正交：旋转吸附 45° 档。seed 校验：snap(free)≈当前角 → 连续微调保留自由余量；
-            // 否则（选择切换/外部重置）对齐当前角，避免 22.5° 分界附近丢余量跳档。
-            val cur = _selection.value.rotation
-            val fr = _orthoFreeRot
-            if (fr == null || Math.abs(Math.round(fr / 45f) * 45f - cur) > 1f) {
-                _orthoFreeRot = cur
-            }
-            val free = (_orthoFreeRot ?: cur) + rotation
-            _orthoFreeRot = free
-            _selection.value = _selection.value.copy(
-                isTransforming = true,
-                rotation = Math.round(free / 45f) * 45f
-            )
-        } else {
-            _orthoFreeRot = null
-            val curR = _selection.value.rotation
-            _selection.value = _selection.value.copy(
-                isTransforming = true,
-                rotation = curR + rotation
-            )
-        }
+        // 正交：旋转吸附 45° 档（算法在 SelectionTransformOps.rotateBy，块编辑器共用）
+        _selection.value = _selection.value.rotateBy(rotation, _orthoMode.value, _selRotSnap)
     }
 
     /** 方向键微调：对选中图形做小步平移（连续微调会话 0.7s 内合并为一次 undo；结束后延迟自动保存）。 */
-    private var _nudgeLastTime = 0L
+    private val _nudgeGate = NudgeUndoGate()
     private var _nudgeSaveJob: kotlinx.coroutines.Job? = null
 
     fun nudgeSelection(dx: Float, dy: Float) {
         val indices = _selection.value.selectedIndices
         if (indices.isEmpty()) return
-        val now = System.currentTimeMillis()
-        if (now - _nudgeLastTime > 700L) pushUndo()
-        _nudgeLastTime = now
+        if (_nudgeGate.shouldPushUndo()) pushUndo()
         for (i in indices) {
             val p = _primitives.getOrNull(i) ?: continue
             _primitives[i] = p.shiftPrimitive(dx, dy)
         }
         _selection.value = _selection.value.copy(
-            bounds = _selection.value.bounds?.let {
-                Bounds(it.minX + dx, it.minY + dy, it.maxX + dx, it.maxY + dy)
-            },
+            bounds = _selection.value.bounds.shiftedBy(dx, dy),
             initialBounds = null
         )
         hasUnsavedChanges = true
@@ -2148,12 +2345,7 @@ class DrawingViewModel(
         if (_transformState == null) {
             pushUndo()
             val s = _selection.value
-            _transformState = SelectionTransformState(
-                snapshot = indices.associateWith { _primitives[it] },
-                startRotation = s.rotation,
-                startScaleX = s.selScaleX, startScaleY = s.selScaleY,
-                startOffsetX = s.selOffsetX, startOffsetY = s.selOffsetY
-            )
+            _transformState = snapshotSelectionTransform(indices, _primitives, s)
             // 同步 SelectionState 的变换起始值：预览 transformEdit 用 sel.start* 算增量，
             // 不更新会残留上一个手势的旧旋转/偏移，导致预览偏转、整体位移
             _selection.value = _selection.value.copy(
@@ -2171,19 +2363,13 @@ class DrawingViewModel(
             when (val p = _primitives.getOrNull(idx)) {
                 is DrawingPrimitive.RectanglePrimitive -> {
                     // 锁定身份版：固定两点索引 + 首帧法向（越过对边自然翻转、不再换边乱动）
-                    _primitives[idx] = applyLockedRectDrag(p, edgeIndex, amount)
+                    _primitives[idx] = applyLockedRectDrag(_rectDragLock, p, edgeIndex, amount)
                 }
                 is DrawingPrimitive.CirclePrimitive -> {
                     val np = p.dragEdge(edgeIndex.coerceIn(0, 3), amount)
                     _primitives[idx] = np
                     // 手柄跟随被拖顶点（带符号半径）：拉过圆心时手柄连续穿过、不跳对面
-                    val ci = edgeIndex.coerceIn(0, 3)
-                    _rectDragHandleWorld.value = when (ci) {
-                        0 -> Point2D(np.centerX, np.centerY - np.rawRadiusY)
-                        1 -> Point2D(np.centerX, np.centerY + np.rawRadiusY)
-                        2 -> Point2D(np.centerX - np.rawRadiusX, np.centerY)
-                        else -> Point2D(np.centerX + np.rawRadiusX, np.centerY)
-                    }
+                    _rectDragHandleWorld.value = circleDragHandleWorld(np, edgeIndex)
                 }
                 is DrawingPrimitive.LinePrimitive -> {
                     val dx = p.endX - p.startX; val dy = p.endY - p.startY
@@ -2204,18 +2390,11 @@ class DrawingViewModel(
         updateRectDragHandleWorld(indices)
 
         // 重算选中框包围盒（跟随矩形当前位置，包围盒始终包裹元素）。
-        // 注（2026-10-13 双模型复核结论）：对单选矩形此处产出"局部 AABB"（computeBounds 不含旋转），
+        // 注：对单选矩形此处产出"局部 AABB"（computeBounds 不含旋转），
         // 与 PFO「局部 AABB + frameRotation」的约定一致；当前该值仅中心被消费（局部/世界 AABB 中心相同），
         // 不要改成 worldBounds——否则与 frameRotation 叠加有双重旋转隐患。
         // 真正需要世界范围的消费者（如多选合并）请显式调用 worldBounds()。
-        val allXs = mutableListOf<Float>(); val allYs = mutableListOf<Float>()
-        for (idx in indices) {
-            val p = _primitives.getOrNull(idx) ?: continue
-            val b = p.computeBounds(null) ?: continue
-            allXs.add(b[0]); allXs.add(b[2]); allYs.add(b[1]); allYs.add(b[3])
-        }
-        val newBounds = if (allXs.isNotEmpty()) Bounds(allXs.min(), allYs.min(), allXs.max(), allYs.max())
-            else _selection.value.bounds ?: Bounds(0f, 0f, 100f, 100f)
+        val newBounds = unionLocalBounds(_primitives, indices) ?: _selection.value.bounds ?: Bounds(0f, 0f, 100f, 100f)
 
         // 设置 PFO 选框匹配新矩形（重置 scale/offset，已在角点上直接烘焙）
         _selection.value = _selection.value.copy(
@@ -2228,156 +2407,47 @@ class DrawingViewModel(
     }
 
     // ── 矩形中点拖拽 锁定实现（2026-10-13，越界翻转修复）──────────────────
+    // 锁定状态与算法在 SelectionTransformOps.RectDragLock（块编辑器共用），此处只持有一份实例（见字段区）。
+
     /** 首帧：规范化 corners 顺序 + 锁定"被拖边身份"（两点索引 / 旋转带符号状态） */
     private fun lockRectDragTargets(indices: Set<Int>, pfoEdgeIndex: Int) {
-        _rectDragCornerIdx = null; _rectDragRotSigned = null
-        _rectDragNormalLockX = 0f; _rectDragNormalLockY = 0f
-        val single = indices.singleOrNull() ?: return
-        val p = _primitives.getOrNull(single) as? DrawingPrimitive.RectanglePrimitive ?: return
-        // PFO midpoint index → rectangle edge index: PFO[top,bottom,left,right]=[edge0,edge2,edge3,edge1]
-        val edgeIdx = intArrayOf(0, 2, 3, 1)[pfoEdgeIndex.coerceIn(0, 3)]
-        // 规范化存储顺序为 [TL,TR,BR,BL]（仅顺序；几何不变）
-        val normalized = p.normalizedCorners()
-        if (normalized.size == 4) _primitives[single] = p.copy(corners = normalized)
-        _rectDragCornerIdx = intArrayOf(edgeIdx, (edgeIdx + 1) % 4)
-        val lnx: Float; val lny: Float
-        when (edgeIdx) {
-            0 -> { lnx = 0f; lny = -1f }
-            1 -> { lnx = 1f; lny = 0f }
-            2 -> { lnx = 0f; lny = 1f }
-            else -> { lnx = -1f; lny = 0f }
-        }
-        val rot = p.rotation
-        if (abs(rot) < 0.001f) {
-            _rectDragNormalLockX = lnx; _rectDragNormalLockY = lny
-        } else {
-            // 世界外法向 = R(rot)·局部法向
-            val cosP = cos(rot); val sinP = sin(rot)
-            _rectDragNormalLockX = lnx * cosP - lny * sinP
-            _rectDragNormalLockY = lnx * sinP + lny * cosP
-            // 带符号状态：[cAx, cAy, hxSig, hySig]（hxSig/hySig 允许负=翻转）
-            val xs = normalized.map { it.x }; val ys = normalized.map { it.y }
-            val cAx = (xs.min() + xs.max()) / 2f; val cAy = (ys.min() + ys.max()) / 2f
-            val hx0 = (xs.max() - xs.min()) / 2f; val hy0 = (ys.max() - ys.min()) / 2f
-            val hxSig = if (edgeIdx == 3) -hx0 else hx0
-            val hySig = if (edgeIdx == 0) -hy0 else hy0
-            _rectDragRotSigned = floatArrayOf(cAx, cAy, hxSig, hySig)
-            _rectDragRotLocalNx = lnx; _rectDragRotLocalNy = lny
-        }
-    }
-
-    /** 拖动帧：按锁定状态应用位移（未旋转=固定两点直移；旋转=带符号量累加，保轴对齐不变量） */
-    private fun applyLockedRectDrag(
-        p: DrawingPrimitive.RectanglePrimitive, pfoEdgeIndex: Int, amount: Float
-    ): DrawingPrimitive.RectanglePrimitive {
-        val pair = _rectDragCornerIdx
-        if (pair == null) {
-            // 锁定不可用（非单选/异常）：退回原路径保底
-            val edgeIdx = intArrayOf(0, 2, 3, 1)[pfoEdgeIndex.coerceIn(0, 3)]
-            return p.dragEdge(edgeIdx, amount)
-        }
-        val rotStat = _rectDragRotSigned
-        if (rotStat == null) {
-            // 未旋转：锁定两点沿首帧法向移动（允许交叉=负宽翻转，边身份持续）
-            val nc = p.corners.toMutableList()
-            if (nc.size == 4) {
-                val nx = _rectDragNormalLockX; val ny = _rectDragNormalLockY
-                for (k in pair) {
-                    val pt = nc[k]
-                    nc[k] = Point2D(pt.x + nx * amount, pt.y + ny * amount)
-                }
-            }
-            return p.copy(corners = nc)
-        }
-        // 旋转：边沿世界法向移 amount ⇔ 局部系：中心 += nLocal·(amount/2)；带符号半宽 += amount/2
-        val half = amount / 2f
-        val cAx = rotStat[0] + _rectDragRotLocalNx * half
-        val cAy = rotStat[1] + _rectDragRotLocalNy * half
-        val hx = rotStat[2] + (if (_rectDragRotLocalNx != 0f) half else 0f)
-        val hy = rotStat[3] + (if (_rectDragRotLocalNy != 0f) half else 0f)
-        _rectDragRotSigned = floatArrayOf(cAx, cAy, hx, hy)
-        return p.copy(corners = listOf(
-            Point2D(cAx - hx, cAy - hy), Point2D(cAx + hx, cAy - hy),
-            Point2D(cAx + hx, cAy + hy), Point2D(cAx - hx, cAy + hy)
-        ))
+        val single = indices.singleOrNull()
+        val p = single?.let { _primitives.getOrNull(it) } as? DrawingPrimitive.RectanglePrimitive
+        val normalized = lockRectDragTargets(_rectDragLock, p, pfoEdgeIndex)
+        if (normalized != null && single != null) _primitives[single] = normalized
     }
 
     /** 更新"被拖边中点"（世界坐标），供 PFO 让被拖手柄跟随显示 */
     private fun updateRectDragHandleWorld(indices: Set<Int>) {
         val single = indices.singleOrNull()
         val prim = single?.let { _primitives.getOrNull(it) }
-        if (prim is DrawingPrimitive.CirclePrimitive) {
-            // 圆：拖动分支内已设置"被拖顶点"的跟随位置——此处不得清空（否则 override 失效=过圆心跳变回归）
-            return
-        }
-        val p = prim as? DrawingPrimitive.RectanglePrimitive
-        if (p == null || p.corners.size != 4) { _rectDragHandleWorld.value = null; return }
-        val rot = p.rotation
-        if (abs(rot) < 0.001f) {
-            val pair = _rectDragCornerIdx ?: run { _rectDragHandleWorld.value = null; return }
-            val a = p.corners[pair[0]]; val b = p.corners[pair[1]]
-            _rectDragHandleWorld.value = Point2D((a.x + b.x) / 2f, (a.y + b.y) / 2f)
-        } else {
-            val s = _rectDragRotSigned ?: run { _rectDragHandleWorld.value = null; return }
-            // 被拖边中点（局部）：拖 x 轴边 → (cAx+hxSig, cAy)；拖 y 轴边 → (cAx, cAy+hySig)
-            val mx = if (_rectDragRotLocalNx != 0f) s[0] + s[2] else s[0]
-            val my = if (_rectDragRotLocalNy != 0f) s[1] + s[3] else s[1]
-            val cosP = cos(rot); val sinP = sin(rot)
-            val dx = mx - s[0]; val dy = my - s[1]
-            _rectDragHandleWorld.value = Point2D(s[0] + dx * cosP - dy * sinP, s[1] + dx * sinP + dy * cosP)
-        }
+        // 圆：拖动分支内已设置"被拖顶点"的跟随位置——此处不得清空（否则 override 失效=过圆心跳变回归）
+        if (prim is DrawingPrimitive.CirclePrimitive) return
+        _rectDragHandleWorld.value = rectDragEdgeHandleWorld(_rectDragLock, prim)
     }
 
     /** 选择变换实时生效：清除快照但保留旋转（包围盒已更新）。 */
     fun finalizeSelectionTransform() {
         val ts = _transformState
         val s = _selection.value
-        // 矩形中点拖拽已直接烘焙角点，跳过快照回烘焙（否则会把角点改动退回）
-        if (ts != null && s.isTransforming && !_rectMidpointActive) {
-            val bakeEdit = PendingEdit(
-                active = true,
-                rotation = s.rotation - ts.startRotation,
-                scaleX = if (ts.startScaleX != 0f) s.selScaleX / ts.startScaleX else 1f,
-                scaleY = if (ts.startScaleY != 0f) s.selScaleY / ts.startScaleY else 1f,
-                offsetX = s.selOffsetX - ts.startOffsetX,
-                offsetY = s.selOffsetY - ts.startOffsetY,
-                bounds = s.bounds,
-                pivotX = s.bounds?.let { (it.minX + it.maxX) / 2f } ?: 0f,
-                pivotY = s.bounds?.let { (it.minY + it.maxY) / 2f } ?: 0f
-            )
-            for (i in s.selectedIndices) {
-                val p = ts.snapshot[i] ?: continue
-                if (i < _primitives.size) _primitives[i] = p.applyTransform(bakeEdit)
-            }
+        // 松手烘焙算法在 SelectionTransformOps.bakeSelectionTransform（块编辑器共用）
+        val bake = bakeSelectionTransform(ts, s, _rectMidpointActive)
+        for ((i, p) in bake.baked) {
+            if (i < _primitives.size) _primitives[i] = p
         }
         _transformState = null
         _rectMidpointActive = false
         clearRectDragLocks()
-        val s2 = _selection.value
-        // 平移/缩放已烘焙进基元，bounds 必须同步缩放+平移（旋转仍由选框 rotation 承担，不动 bounds），
-        // 否则 selScale/selOffset 清零后选框停留在旧尺寸/旧位置，多次缩放后图形超出 PFO
-        val bakedDx = if (ts != null) s.selOffsetX - ts.startOffsetX else 0f
-        val bakedDy = if (ts != null) s.selOffsetY - ts.startOffsetY else 0f
-        val bakedSx = if (ts != null && ts.startScaleX != 0f) s.selScaleX / ts.startScaleX else 1f
-        val bakedSy = if (ts != null && ts.startScaleY != 0f) s.selScaleY / ts.startScaleY else 1f
-        val shiftedBounds = s2.bounds?.let {
-            if (bakedDx != 0f || bakedDy != 0f || bakedSx != 1f || bakedSy != 1f) {
-                val pcx = (it.minX + it.maxX) / 2f; val pcy = (it.minY + it.maxY) / 2f
-                val hx = (it.maxX - it.minX) / 2f * bakedSx
-                val hy = (it.maxY - it.minY) / 2f * bakedSy
-                Bounds(pcx - hx + bakedDx, pcy - hy + bakedDy, pcx + hx + bakedDx, pcy + hy + bakedDy)
-            } else it
-        }
-        // 松手后按烘焙结果同步 bounds（平移+缩放已折算进 shiftedBounds），不从基元重算，
+        // 松手后按烘焙结果同步 bounds（平移+缩放已折算进 bake.bounds），不从基元重算，
         // 避免旋转后的 AABB 与选框 rotation 叠加造成二次旋转
-        _selection.value = s2.copy(
+        _selection.value = s.copy(
             isTransforming = false,
             initialBounds = null,
-            bounds = shiftedBounds,
+            bounds = bake.bounds,
             // Keep the accumulated rotation so the selection frame stays oriented.
             // It is NOT reset — the baked primitives carry their own intrinsic rotation
             // which computeSelectionRotation will reflect for the next fresh selection.
-            rotation = if (s.isTransforming) s.rotation else computeSelectionRotation(s2.selectedIndices),
+            rotation = bake.rotation ?: computeSelectionRotation(s.selectedIndices),
             selScaleX = 1f, selScaleY = 1f,
             selOffsetX = 0f, selOffsetY = 0f
         )
@@ -2451,7 +2521,11 @@ class DrawingViewModel(
                     val p = _primitives[i]
                     _primitives[i] = p.mirrorPrimitive(cx, cy, flipY = _isLandscape.value)
                 }
-                _selection.value = _selection.value.copy(bounds = computeSelectionBounds(indices))
+                _selection.value = _selection.value.copy(
+                    bounds = computeSelectionBounds(indices),
+                    // 块/矩形镜像后 rotation 取反，选框角必须跟着刷新（否则框朝向停在旧角度）
+                    rotation = computeSelectionRotation(indices)
+                )
                 autoSave(); return
             }
             else -> {}
@@ -2633,7 +2707,7 @@ class DrawingViewModel(
     fun updateSelectedFontSize(fontSize: Float) {
         val indices = _selection.value.selectedIndices; if (indices.isEmpty()) return
         sliderSessionBegin()
-        val clamped = fontSize.coerceIn(20f, 600f)
+        val clamped = fontSize.coerceIn(1f, FONT_WORLD_MAX_ABS)
         for (i in indices.sortedDescending()) {
             when (val p = _primitives[i]) {
                 is DrawingPrimitive.NumberLabelPrimitive -> _primitives[i] = p.copy(fontSize = clamped)
@@ -2651,7 +2725,12 @@ class DrawingViewModel(
         pushUndo()
         for (i in indices.sortedDescending()) {
             val p = _primitives[i]
-            if (p is DrawingPrimitive.TextPrimitive) _primitives[i] = p.copy(text = text)
+            if (p is DrawingPrimitive.TextPrimitive) {
+                val updated = p.copy(text = text)
+                // 内容是纯整数时后台自动转成数字格式（能 ±1、能搜到），否则保持文本——
+                // 与新建文字（buildLabelPrimitive）同一判定，工具栏不再提供手动切换入口。
+                _primitives[i] = NumberOps.toNumberLabel(updated) ?: updated
+            }
         }
         // 文字宽度随内容变化，选择框必须同步重算，否则框停在旧尺寸
         _selection.value = _selection.value.copy(
@@ -2667,7 +2746,34 @@ class DrawingViewModel(
         for (i in indices.sortedDescending()) {
             val p = _primitives[i]
             if (p is DrawingPrimitive.NumberLabelPrimitive) _primitives[i] = p.copy(value = value)
-        }; autoSave()
+        }
+        // 数值位数变化（9→10、-1→1）会改文字宽度，选择框必须同步重算
+        _selection.value = _selection.value.copy(
+            bounds = computeSelectionBounds(indices),
+            rotation = computeSelectionRotation(indices)
+        )
+        autoSave()
+    }
+
+    /**
+     * 选中数字整体 ±1：普通数字逐个加/减，区间数字两端同时加/减（跨度不变），
+     * 其余类型原样跳过。数字阵列确认后就是一串普通数字，天然被覆盖。
+     */
+    fun stepSelectedNumbers(delta: Int) {
+        val indices = _selection.value.selectedIndices
+        if (indices.isEmpty() || delta == 0) return
+        val changes = indices.sortedDescending().mapNotNull { i ->
+            val p = _primitives.getOrNull(i) ?: return@mapNotNull null
+            NumberOps.stepPrimitive(p, delta)?.let { i to it }
+        }
+        if (changes.isEmpty()) return
+        pushUndo()
+        for ((i, np) in changes) _primitives[i] = np
+        _selection.value = _selection.value.copy(
+            bounds = computeSelectionBounds(indices),
+            rotation = computeSelectionRotation(indices)
+        )
+        autoSave()
     }
 
     fun updateSelectedCircled(circled: Boolean) {
@@ -2747,6 +2853,7 @@ class DrawingViewModel(
         enterBlockEditor()
         for (p in prims) _blockEditorPrimitives.add(p.withLayerId(1))
         _currentTool.value = ToolType.SELECT
+        clearBlockEditorSelection()
         blockEditorFitPending = true
     }
 
@@ -2756,7 +2863,7 @@ class DrawingViewModel(
         val b = computeBlockBounds(_blockEditorPrimitives) ?: return
         val cw = maxOf(b.maxX - b.minX, 1f); val ch = maxOf(b.maxY - b.minY, 1f)
         val sp = 60f
-        val ns = minOf((w - 2 * sp) / cw, (h - 2 * sp) / ch).coerceIn(0.01f, 50f)
+        val ns = minOf((w - 2 * sp) / cw, (h - 2 * sp) / ch).coerceIn(CANVAS_SCALE_MIN, CANVAS_SCALE_MAX)
         _blockEditorViewScale.value = ns
         _blockEditorViewX.value = w / 2f - (b.minX + b.maxX) / 2f * ns
         _blockEditorViewY.value = h / 2f - (b.minY + b.maxY) / 2f * ns
@@ -2821,7 +2928,7 @@ class DrawingViewModel(
         _blockEditorPrimitives.clear()
         for (p in bd.primitives) _blockEditorPrimitives.add(p)
         _blockEditorCurrent.value = null
-        _blockEditorSelectedIndex.value = -1
+        clearBlockEditorSelection()
         _blockEditorPendingEdit.value = PendingEdit()
         _blockEditorViewScale.value = 1f; _blockEditorViewX.value = 0f; _blockEditorViewY.value = 0f
         _blockEditorUndoHistory.clear(); _blockEditorRedoHistory.clear()
@@ -2838,20 +2945,31 @@ class DrawingViewModel(
         val vy = (screenH / 2f - _canvasOffsetY.value) / _canvasScale.value
         // 根据块实际内容算包围盒
         val realBounds = computeBlockBounds(blockDef.primitives)
-        val halfW = realBounds?.let { (it.maxX - it.minX) / 2f } ?: 50f
-        val halfH = realBounds?.let { (it.maxY - it.minY) / 2f } ?: 50f
+        // 插入缩放按当前视口折算：块内容恒占视口短边约 24%，与画布缩放解耦。
+        // 旧写死 5× 在 0.0003 缩放下只有 1~2px（放大画布后块几乎看不见）。
+        val insertScale = blockInsertScaleFor(
+            contentW = realBounds?.let { it.maxX - it.minX } ?: 0f,
+            contentH = realBounds?.let { it.maxY - it.minY } ?: 0f,
+            screenW = screenW, screenH = screenH,
+            canvasScale = _canvasScale.value
+        )
+        val halfW = realBounds?.let { (it.maxX - it.minX) / 2f * insertScale } ?: 50f
+        val halfH = realBounds?.let { (it.maxY - it.minY) / 2f * insertScale } ?: 50f
         // 渲染时块内容形心落在锚点（drawBlockRef）：反推锚点，使内容包围盒中心正对屏幕中心
         val centroid = blockContentCentroid(blockDef.primitives)
         val ax = if (realBounds != null && centroid != null)
-            vx - ((realBounds.minX + realBounds.maxX) / 2f - centroid.x) else vx
+            vx - ((realBounds.minX + realBounds.maxX) / 2f - centroid.x) * insertScale else vx
         val ay = if (realBounds != null && centroid != null)
-            vy - ((realBounds.minY + realBounds.maxY) / 2f - centroid.y) else vy
+            vy - ((realBounds.minY + realBounds.maxY) / 2f - centroid.y) * insertScale else vy
         _pendingEdit.value = PendingEdit(
             active = true,
             primitive = DrawingPrimitive.BlockRefPrimitive(
                 blockDefId = blockDef.id, x = ax, y = ay,
-                scale = 1f, rotation = 0f, snapPointIndex = -1,
-                color = _currentColor.value, strokeWidth = _currentStrokeWidth.value,
+                scale = insertScale, rotation = 0f, snapPointIndex = -1,
+                // 引用线宽取块内基准，而不是当前画笔线宽：DXF 导入块是 CAD 口径 0.25mm 级，
+                // 若拿画笔线宽（1~40）当引用，渲染的 lwScale 会把块内细线放大 20~160 倍，
+                // 比周围 CAD 线粗一个数量级。手绘块基准=画笔线宽，行为不变。
+                color = _currentColor.value, strokeWidth = blockStrokeReference(blockDef.primitives),
                 layerId = _activeLayerId.value, lineStyle = _currentLineStyle.value
             ),
             bounds = Bounds(vx - halfW, vy - halfH, vx + halfW, vy + halfH),
@@ -2862,7 +2980,13 @@ class DrawingViewModel(
         return true
     }
 
+    /** 图块是否有未确认/未落定的内容（待确认框或正在画）：此时不允许保存，避免丢图形。 */
+    fun blockEditorHasUnconfirmed(): Boolean =
+        _blockEditorPendingEdit.value.isActive() || _blockEditorCurrent.value != null
+
     fun saveBlockEditorBlock(name: String): Boolean {
+        // 有未确认/未落定的图形时拒绝保存：这些图形不在 _blockEditorPrimitives 内，硬存会静默丢弃
+        if (blockEditorHasUnconfirmed()) return false
         if (_blockEditorPrimitives.isEmpty()) return false
         val editId = _editingBlockId.value
         val bd = if (editId != null) {
@@ -2882,6 +3006,7 @@ class DrawingViewModel(
             _blockDefs.add(bd)
         }
         _blockEditorPrimitives.clear(); _blockEditorCurrent.value = null
+        clearBlockEditorSelection()
         _editingBlockId.value = null
         // 同步到块文件
         storageManager.saveBlockFile(serializer.blockDefToSerializable(bd))
@@ -2891,7 +3016,7 @@ class DrawingViewModel(
 
     fun enterBlockEditor() {
         _blockEditorPrimitives.clear(); _blockEditorCurrent.value = null
-        _blockEditorSelectedIndex.value = -1
+        clearBlockEditorSelection()
         _blockEditorPendingEdit.value = PendingEdit()
         _editingBlockId.value = null
         _blockEditorViewScale.value = 1f; _blockEditorViewX.value = 0f; _blockEditorViewY.value = 0f
@@ -2907,14 +3032,16 @@ class DrawingViewModel(
             return
         }
         if (_currentTool.value == ToolType.SELECT) {
-            // Tap to select nearest primitive
+            // Tap to select nearest primitive（单选：写入独立选择框，PCO 据此显示变换框/端点球）
             val tol = 40f / _blockEditorViewScale.value
             var bestIdx = -1; var bestDist = Float.MAX_VALUE
             for ((i, p) in _blockEditorPrimitives.withIndex()) {
                 val dist = p.distanceTo(start)
                 if (dist < bestDist) { bestDist = dist; bestIdx = i }
             }
-            _blockEditorSelectedIndex.value = if (bestIdx >= 0 && bestDist < tol) bestIdx else -1
+            val hit = if (bestIdx >= 0 && bestDist < tol) bestIdx else -1
+            // 统一入口：selection 与 _blockEditorSelectedIndex 同步，顺带清掉旧的变换会话
+            setBlockEditorSelection(hit)
             return
         }
         _blockEditorCurrent.value = when (_currentTool.value) {
@@ -2950,7 +3077,8 @@ class DrawingViewModel(
                             val segments = splitFreehand(p.points, point, rSq, isClosed = p.isClosed)
                             for (seg in segments) {
                                 if (seg.size >= 2) toAdd.add(p.copy(points = seg, isClosed = false,
-                                    sharpCorners = remapSharpCorners(p.points, p.sharpCorners, seg)))
+                                    sharpCorners = remapSharpCorners(p.points, p.sharpCorners, seg) +
+                                        cutEndMarkers(seg, p.points.first(), p.points.last(), p.isClosed)))
                             }
                         }
                     }
@@ -2969,7 +3097,7 @@ class DrawingViewModel(
             _blockEditorRedoHistory.clear()
             for (idx in toRemove.sortedDescending()) _blockEditorPrimitives.removeAt(idx)
             _blockEditorPrimitives.addAll(toAdd)
-            _blockEditorSelectedIndex.value = -1
+            clearBlockEditorSelection()
             _canBlockEditorUndo.value = true; _canBlockEditorRedo.value = false
         }
     }
@@ -3042,18 +3170,48 @@ class DrawingViewModel(
             _blockEditorPendingEdit.value = PendingEdit(
                 active = true, primitive = cp, bounds = bounds,
                 rotation = 0f, scaleX = 1f, scaleY = 1f,
-                offsetX = 0f, offsetY = 0f
+                offsetX = 0f, offsetY = 0f,
+                pivotX = (bounds.minX + bounds.maxX) / 2f,
+                pivotY = (bounds.minY + bounds.maxY) / 2f
             )
         }
     }
 
     fun blockEditorUpdatePendingOffset(dx: Float, dy: Float) {
+        // 正交开关打开时按会话锁定水平/垂直轴（与主画布 updatePendingOffset 同口径：pe 会话、forceNewSession 默认 false）
+        val (mDx, mDy) = orthoConstrain(
+            session = _blockEditorOrthoPe,
+            enabled = _orthoMode.value,
+            canvasScale = _blockEditorViewScale.value,
+            dx = dx, dy = dy
+        )
         val pe = _blockEditorPendingEdit.value
-        _blockEditorPendingEdit.value = pe.copy(offsetX = pe.offsetX + dx, offsetY = pe.offsetY + dy)
+        _blockEditorPendingEdit.value = pe.copy(offsetX = pe.offsetX + mDx, offsetY = pe.offsetY + mDy)
     }
 
     fun blockEditorUpdatePendingRotation(delta: Float) {
         val pe = _blockEditorPendingEdit.value
+        if (_orthoMode.value) {
+            // 正交：旋转吸附 45° 档（余量保留/切换对齐，与主画布 updatePendingRotation 同口径）
+            val cur = pe.rotation
+            val fr = _blockEditorOrthoPeFreeRot
+            if (fr == null || Math.abs(Math.round(fr / 45f) * 45f - cur) > 1f) {
+                _blockEditorOrthoPeFreeRot = cur
+            }
+            val free = (_blockEditorOrthoPeFreeRot ?: cur) + delta
+            _blockEditorOrthoPeFreeRot = free
+            _blockEditorPendingEdit.value = pe.copy(rotation = Math.round(free / 45f) * 45f)
+        } else {
+            _blockEditorOrthoPeFreeRot = null
+            _blockEditorPendingEdit.value = pe.copy(rotation = pe.rotation + delta)
+        }
+    }
+
+    /** 正交步进旋转（块编辑器待确认态）：精确 ±90°，不走 45° 吸附；确认时统一提交。 */
+    fun blockEditorStepRotatePending(delta: Float) {
+        val pe = _blockEditorPendingEdit.value
+        if (!pe.isActive()) return
+        _blockEditorOrthoPeFreeRot = null
         _blockEditorPendingEdit.value = pe.copy(rotation = pe.rotation + delta)
     }
 
@@ -3065,12 +3223,232 @@ class DrawingViewModel(
         )
     }
 
-    /** 块编辑器内直接改写待确认基元（直线端点拖动等）；主画布同名逻辑见 [updatePendingPrimitive]。 */
+    /** 块编辑器里直接改写待确认基元（直线端点拖动等）；主画布同名逻辑见 [updatePendingPrimitive]。 */
     fun blockEditorUpdatePendingPrimitive(primitive: DrawingPrimitive) {
         val pe = _blockEditorPendingEdit.value
         val b = primitive.computeBounds(boundsMeasurePaint)
         val bounds = if (b != null) Bounds(b[0], b[1], b[2], b[3]) else pe.bounds ?: Bounds(0f, 0f, 100f, 100f)
         _blockEditorPendingEdit.value = pe.copy(primitive = primitive, bounds = bounds)
+    }
+
+    /** 块编辑器待确认区间数字：箭线长度。主画布同名函数改的是 _pendingEdit，这里必须读自己的。 */
+    fun blockEditorUpdatePendingArrowSpan(factor: Float) {
+        val pe = _blockEditorPendingEdit.value
+        val p = pe.primitive
+        if (p is DrawingPrimitive.RangeLabelPrimitive) {
+            val updated = p.copy(arrowSpan = (p.arrowSpan * factor).coerceAtLeast(0.2f))
+            val arr = updated.computeBounds(boundsMeasurePaint)
+            val newBounds = if (arr != null) Bounds(arr[0], arr[1], arr[2], arr[3]) else pe.bounds
+            _blockEditorPendingEdit.value = pe.copy(primitive = updated, bounds = newBounds)
+        }
+    }
+
+    /** 块编辑器待确认区间数字：方向反转。不改图纸级 _rangeLabel（那是主画布的）。 */
+    fun blockEditorToggleRangeReversed() {
+        val pe = _blockEditorPendingEdit.value
+        if (pe.isActive() && pe.primitive is DrawingPrimitive.RangeLabelPrimitive) {
+            val p = pe.primitive as DrawingPrimitive.RangeLabelPrimitive
+            _blockEditorPendingEdit.value = pe.copy(primitive = p.copy(reversed = !p.reversed))
+        }
+    }
+
+    /** 块编辑器单选包围盒：与主画布 computeSelectionBounds 同口径，但读块编辑器自己的列表。 */
+    private fun blockEditorSelectionBounds(idx: Int): Bounds? {
+        val p = _blockEditorPrimitives.getOrNull(idx) ?: return null
+        val b = p.computeBounds(boundsMeasurePaint) ?: return null
+        return Bounds(minOf(b[0], b[2]), minOf(b[1], b[3]), maxOf(b[0], b[2]), maxOf(b[1], b[3]))
+    }
+
+    /** 块编辑器选择态：交给 PCO 显示变换框（任意类型都出框；单选直线仍走 LineEndpointOverlay 端点球）。
+     *  块编辑器是单选语义，selectedIndices 恒为 0 或 1 个。 */
+    fun blockEditorSelectionForOverlay(): SelectionState? {
+        val s = _blockEditorSelection.value
+        if (s.selectedIndices.isEmpty()) return null
+        return s
+    }
+
+    // ═══════════════════════════════════════════════════════
+    //  块编辑器选择变换（与主画布同一套算法，会话状态完全隔离）
+    // ═══════════════════════════════════════════════════════
+
+    /** 开启一次块编辑器变换会话（首次操作：快照 + 一条撤销；不触发 autoSave）。 */
+    private fun beginBlockEditorTransformSession(onRectMidpoint: Boolean = false) {
+        if (_blockEditorTransformState != null) return
+        val s = _blockEditorSelection.value
+        val indices = s.selectedIndices
+        if (indices.isEmpty()) return
+        blockEditorPushUndo()
+        val session = snapshotSelectionTransform(indices, _blockEditorPrimitives, s)
+        _blockEditorTransformState = session
+        _blockEditorSelection.value = s.startingAt(session)
+        if (onRectMidpoint) _blockEditorRectMidpointActive = true
+    }
+
+    /** 拖框整体平移（正交开关打开时按会话约束主轴）。 */
+    fun blockEditorMoveSelected(dx: Float, dy: Float) {
+        val indices = _blockEditorSelection.value.selectedIndices
+        if (indices.isEmpty()) return
+        val (mDx, mDy) = orthoConstrain(
+            session = _blockEditorOrthoSel,
+            enabled = _orthoMode.value,
+            canvasScale = _blockEditorViewScale.value,
+            dx = dx, dy = dy,
+            forceNewSession = _blockEditorTransformState == null
+        )
+        beginBlockEditorTransformSession()
+        _blockEditorSelection.value = _blockEditorSelection.value.movedBy(mDx, mDy)
+    }
+
+    /** 角手柄缩放（0.1×~10× 钳制，与主画布同口径）。 */
+    fun blockEditorScaleSelected(sx: Float, sy: Float) {
+        if (_blockEditorSelection.value.selectedIndices.isEmpty()) return
+        beginBlockEditorTransformSession()
+        _blockEditorSelection.value = _blockEditorSelection.value.scaledBy(sx, sy)
+    }
+
+    /** 角手柄自由旋转；顶栏正交打开时吸附 45°。 */
+    fun blockEditorRotateSelected(rotation: Float) {
+        if (_blockEditorSelection.value.selectedIndices.isEmpty()) return
+        beginBlockEditorTransformSession()
+        _blockEditorSelection.value = _blockEditorSelection.value.rotateBy(rotation, _orthoMode.value, _blockEditorOrthoFreeRot)
+    }
+
+    /** 旋转角手柄点按步进：精确 ±90°（不走 45° 吸附余量）；UI 之后调 blockEditorFinalizeTransform()。 */
+    fun blockEditorStepRotateSelected(delta: Float) {
+        if (_blockEditorSelection.value.selectedIndices.isEmpty()) return
+        beginBlockEditorTransformSession()
+        _blockEditorSelection.value = _blockEditorSelection.value.stepRotate(delta, _blockEditorOrthoFreeRot)
+    }
+
+    /** 中点手柄拖拽：矩形/圆拉边（对边/对向顶点固定，可越过翻转），直线拉端点。
+     *  [edgeIndex] 为 PFO 中点索引 [top,bottom,left,right]；[amount] 为世界坐标位移。
+     *  与主画布 midpointDragSelected 同一套算法（锁边/带符号半宽都在 SelectionTransformOps）。 */
+    fun blockEditorMidpointDragSelected(edgeIndex: Int, amount: Float) {
+        val indices = _blockEditorSelection.value.selectedIndices
+        if (indices.isEmpty()) return
+        val firstFrame = _blockEditorTransformState == null
+        beginBlockEditorTransformSession(onRectMidpoint = true)
+        if (firstFrame) {
+            // 首帧：规范化 corners + 锁定被拖边身份（越界翻转修复）
+            lockBlockEditorRectDragTargets(indices, edgeIndex)
+        }
+        for (idx in indices) {
+            when (val p = _blockEditorPrimitives.getOrNull(idx)) {
+                is DrawingPrimitive.RectanglePrimitive -> {
+                    _blockEditorPrimitives[idx] = applyLockedRectDrag(_blockEditorRectDragLock, p, edgeIndex, amount)
+                }
+                is DrawingPrimitive.CirclePrimitive -> {
+                    val np = p.dragEdge(edgeIndex.coerceIn(0, 3), amount)
+                    _blockEditorPrimitives[idx] = np
+                    // 手柄跟随被拖顶点（带符号半径）：拉过圆心时连续穿过、不跳对面
+                    _blockEditorRectDragHandleWorld.value = circleDragHandleWorld(np, edgeIndex)
+                }
+                is DrawingPrimitive.LinePrimitive -> {
+                    val dx = p.endX - p.startX; val dy = p.endY - p.startY
+                    val len = kotlin.math.sqrt(dx * dx + dy * dy)
+                    if (len > 0.001f) {
+                        val ux = dx / len; val uy = dy / len
+                        _blockEditorPrimitives[idx] = if (edgeIndex == 0)
+                            p.copy(startX = p.startX - ux * amount, startY = p.startY - uy * amount)
+                        else
+                            p.copy(endX = p.endX + ux * amount, endY = p.endY + uy * amount)
+                    }
+                }
+                else -> {}
+            }
+        }
+        // 被拖边中点（世界坐标）供 PFO 让被拖手柄跟随；圆已在上面写入，不覆盖
+        val single = indices.singleOrNull()
+        val prim = single?.let { _blockEditorPrimitives.getOrNull(it) }
+        if (prim !is DrawingPrimitive.CirclePrimitive) {
+            _blockEditorRectDragHandleWorld.value = rectDragEdgeHandleWorld(_blockEditorRectDragLock, prim)
+        }
+        // 选框贴合新几何（已在角点/顶点上直接烘焙，重置变换参数）
+        val newBounds = unionLocalBounds(_blockEditorPrimitives, indices)
+            ?: _blockEditorSelection.value.bounds ?: Bounds(0f, 0f, 100f, 100f)
+        _blockEditorSelection.value = _blockEditorSelection.value.copy(
+            bounds = newBounds,
+            selScaleX = 1f, selScaleY = 1f,
+            selOffsetX = 0f, selOffsetY = 0f,
+            isTransforming = true
+        )
+    }
+
+    /** 首帧：规范化 corners + 锁定被拖边身份（块编辑器自己的锁实例）。 */
+    private fun lockBlockEditorRectDragTargets(indices: Set<Int>, pfoEdgeIndex: Int) {
+        val single = indices.singleOrNull()
+        val p = single?.let { _blockEditorPrimitives.getOrNull(it) } as? DrawingPrimitive.RectanglePrimitive
+        val normalized = lockRectDragTargets(_blockEditorRectDragLock, p, pfoEdgeIndex)
+        if (normalized != null && single != null) _blockEditorPrimitives[single] = normalized
+    }
+
+    /** 松手烘焙：一次变换会话只记一条撤销；块编辑器不触发主画布 autoSave。 */
+    fun blockEditorFinalizeTransform() {
+        val ts = _blockEditorTransformState
+        val s = _blockEditorSelection.value
+        val bake = bakeSelectionTransform(ts, s, _blockEditorRectMidpointActive)
+        for ((i, p) in bake.baked) {
+            if (i < _blockEditorPrimitives.size) _blockEditorPrimitives[i] = p
+        }
+        _blockEditorTransformState = null
+        _blockEditorRectMidpointActive = false
+        _blockEditorRectDragLock.clear()
+        _blockEditorRectDragHandleWorld.value = null
+        _blockEditorSelection.value = s.copy(
+            isTransforming = false,
+            initialBounds = null,
+            bounds = bake.bounds,
+            // 保留累积旋转让选框保持朝向；本次没有变换时按图元重算
+            rotation = bake.rotation ?: intrinsicRotationOf(_blockEditorPrimitives, s.selectedIndices),
+            selScaleX = 1f, selScaleY = 1f,
+            selOffsetX = 0f, selOffsetY = 0f
+        )
+    }
+
+    /** 方向键微调：单击一步（世界单位），连续微调 0.7s 内合并为一条撤销；不触发 autoSave。 */
+    fun blockEditorNudgeSelection(dx: Float, dy: Float) {
+        val indices = _blockEditorSelection.value.selectedIndices
+        if (indices.isEmpty()) return
+        if (_blockEditorNudgeGate.shouldPushUndo()) blockEditorPushUndo()
+        for (i in indices) {
+            val p = _blockEditorPrimitives.getOrNull(i) ?: continue
+            _blockEditorPrimitives[i] = p.shiftPrimitive(dx, dy)
+        }
+        _blockEditorSelection.value = _blockEditorSelection.value.copy(
+            bounds = _blockEditorSelection.value.bounds.shiftedBy(dx, dy),
+            initialBounds = null
+        )
+    }
+
+    /** 拖动已确认直线的端点：另一端固定，零长保护沿用主画布口径。 */
+    fun blockEditorMoveSelectedLineEndpoint(isStart: Boolean, x: Float, y: Float) {
+        val idx = _blockEditorSelection.value.selectedIndices.singleOrNull() ?: return
+        val p = _blockEditorPrimitives.getOrNull(idx) as? DrawingPrimitive.LinePrimitive ?: return
+        val minLen = screenLenToWorld(6f, _blockEditorViewScale.value)
+        val np = dragLineEndpoint(p, isStart, x, y, minLen) ?: return
+        if (!blockEditorEndpointUndoPushed) {
+            blockEditorPushUndo(); blockEditorEndpointUndoPushed = true
+        }
+        _blockEditorPrimitives[idx] = np
+        _blockEditorSelection.value = _blockEditorSelection.value.copy(
+            bounds = blockEditorSelectionBounds(idx)
+        )
+    }
+
+    /** 一次拖动结束：端点会话标记复位；有未收尾的变换会话先烘焙。块编辑器不落盘（保存/退出统一处理）。 */
+    fun blockEditorFinishSelectionDrag() {
+        blockEditorEndpointUndoPushed = false
+        if (_blockEditorTransformState != null) {
+            blockEditorFinalizeTransform()
+        }
+    }
+
+    /** 块编辑器撤销快照：与主画布 pushUndo 完全隔离。 */
+    private fun blockEditorPushUndo() {
+        _blockEditorUndoHistory.add(_blockEditorPrimitives.toList())
+        if (_blockEditorUndoHistory.size > MAX_UNDO_HISTORY) _blockEditorUndoHistory.removeAt(0)
+        _blockEditorRedoHistory.clear()
+        _canBlockEditorUndo.value = true; _canBlockEditorRedo.value = false
     }
 
     fun blockEditorConfirmPendingEdit() {
@@ -3081,6 +3459,9 @@ class DrawingViewModel(
         _blockEditorRedoHistory.clear()
         _blockEditorPrimitives.add(pe.primitive!!.applyTransform(pe))
         _blockEditorPendingEdit.value = PendingEdit()
+        clearBlockEditorSelection()
+        // 正交待确认会话复位（与主画布 confirmPendingEdit 同口径：待确认结束，防与后续手势串扰）
+        _blockEditorOrthoPe.axis = -1; _blockEditorOrthoPe.accX = 0f; _blockEditorOrthoPe.accY = 0f
         _canBlockEditorUndo.value = true; _canBlockEditorRedo.value = false
     }
 
@@ -3088,12 +3469,16 @@ class DrawingViewModel(
         if (_currentTool.value == ToolType.ERASER) { _eraserTouchPoint.value = null; exitTemporaryEraser(); return }
         _blockEditorCurrent.value = null
         _blockEditorPendingEdit.value = PendingEdit()
+        clearBlockEditorSelection()
+        // 取消待确认同样复位正交平移会话（与主画布 cancelPendingEdit 同口径）
+        _blockEditorOrthoPe.axis = -1; _blockEditorOrthoPe.accX = 0f; _blockEditorOrthoPe.accY = 0f
     }
 
     fun blockEditorUndo() {
         if (_blockEditorUndoHistory.isEmpty()) return
         _blockEditorCurrent.value = null
         _blockEditorPendingEdit.value = PendingEdit()
+        clearBlockEditorSelection()
         _blockEditorRedoHistory.add(_blockEditorPrimitives.toList())
         _blockEditorPrimitives.clear()
         _blockEditorPrimitives.addAll(_blockEditorUndoHistory.removeLast())
@@ -3105,6 +3490,7 @@ class DrawingViewModel(
         if (_blockEditorRedoHistory.isEmpty()) return
         _blockEditorCurrent.value = null
         _blockEditorPendingEdit.value = PendingEdit()
+        clearBlockEditorSelection()
         _blockEditorUndoHistory.add(_blockEditorPrimitives.toList())
         if (_blockEditorUndoHistory.size > MAX_UNDO_HISTORY) _blockEditorUndoHistory.removeAt(0)
         _blockEditorPrimitives.clear()
@@ -3448,6 +3834,7 @@ class DrawingViewModel(
     }
 
     fun exportDxf(context: Context, uri: Uri): Boolean {
+        _lastExportWarnings.value = 0
         return try {
             // 临时目录：DXF 与参考图片同目录生成（IMAGE 实体是相对文件名引用）
             val tmpDir = File(context.cacheDir, "dxf_out_${System.currentTimeMillis()}").apply { mkdirs() }
@@ -3485,6 +3872,7 @@ class DrawingViewModel(
                 }
             }
             tmpDir.deleteRecursively()
+            _lastExportWarnings.value = res.warningCount
             true
         } catch (e: Exception) {
             android.util.Log.e("DxfExport", "Export failed", e)
@@ -3525,6 +3913,10 @@ class DrawingViewModel(
                 }
                 is DrawingPrimitive.RangeLabelPrimitive -> eraseRangeLabel(p, worldPoint, rSq, toRemove)
                 is DrawingPrimitive.BlockRefPrimitive -> eraseBlockRef(p, worldPoint, rSq, toRemove)
+                is DrawingPrimitive.FillRegionPrimitive -> {
+                    // 填充按「整体」擦除：落在区域内的笔触直接删掉这一块色块
+                    if (p.containsPoint(worldPoint.x, worldPoint.y)) toRemove.add(p)
+                }
             }
         }
 
@@ -3695,7 +4087,8 @@ class DrawingViewModel(
                 val segments = splitFreehand(p.points, center, rSq, isClosed = p.isClosed)
                 for (seg in segments) {
                     if (seg.size >= 2) toAdd.add(p.copy(points = seg, isClosed = false,
-                        sharpCorners = remapSharpCorners(p.points, p.sharpCorners, seg)))
+                        sharpCorners = remapSharpCorners(p.points, p.sharpCorners, seg) +
+                            cutEndMarkers(seg, p.points.first(), p.points.last(), p.isClosed)))
                 }
             }
         }
@@ -3707,6 +4100,29 @@ class DrawingViewModel(
         val sharpPts = oldSharp.mapNotNullTo(HashSet<Point2D>()) { oldPoints.getOrNull(it) }
         if (sharpPts.isEmpty()) return emptySet()
         return seg.indices.filterTo(HashSet<Int>()) { seg[it] in sharpPts }
+    }
+
+    /**
+     * 擦除断口标记：段首/段尾只要不是原图元的原生端点，就是橡皮切出来的断口。
+     * 记入 sharpCorners 后渲染用方头直切（Butt）+ 斜接（Miter），
+     * 避免粗线在断口处出现圆头、看起来像被啃成斜角（允许角被擦掉，但切口要直）。
+     */
+    private fun cutEndMarkers(
+        seg: List<Point2D>,
+        origStart: Point2D?,
+        origEnd: Point2D?,
+        origClosed: Boolean
+    ): Set<Int> {
+        if (seg.size < 2) return emptySet()
+        val eps = 0.01f
+        val mark = HashSet<Int>(2)
+        val startNative = !origClosed && origStart != null &&
+            abs(seg.first().x - origStart.x) < eps && abs(seg.first().y - origStart.y) < eps
+        val endNative = !origClosed && origEnd != null &&
+            abs(seg.last().x - origEnd.x) < eps && abs(seg.last().y - origEnd.y) < eps
+        if (!startNative) mark.add(0)
+        if (!endNative) mark.add(seg.lastIndex)
+        return mark
     }
 
     private fun eraseRect(p: DrawingPrimitive.RectanglePrimitive, center: Point2D, rSq: Float,
@@ -3732,7 +4148,7 @@ class DrawingViewModel(
                                 cornerSet.add(k)
                             }
                         }
-                        toAdd.add(DrawingPrimitive.FreehandPath(points = seg, color = p.color, strokeWidth = p.strokeWidth, layerId = p.layerId, lineStyle = p.lineStyle, lineScaleFactor = p.lineScaleFactor, sharpCorners = cornerSet))
+                        toAdd.add(DrawingPrimitive.FreehandPath(points = seg, color = p.color, strokeWidth = p.strokeWidth, layerId = p.layerId, lineStyle = p.lineStyle, lineScaleFactor = p.lineScaleFactor, sharpCorners = cornerSet + cutEndMarkers(seg, null, null, true)))
                     }
                 }
             }
@@ -3747,7 +4163,7 @@ class DrawingViewModel(
             if (_fineEraseEnabled.value) {
                 val segments = splitFreehand(pts, center, rSq, isClosed = true)
                 for (seg in segments) {
-                    if (seg.size >= 2) toAdd.add(DrawingPrimitive.FreehandPath(points = seg, color = p.color, strokeWidth = p.strokeWidth, layerId = p.layerId, lineStyle = p.lineStyle, lineScaleFactor = p.lineScaleFactor))
+                    if (seg.size >= 2) toAdd.add(DrawingPrimitive.FreehandPath(points = seg, color = p.color, strokeWidth = p.strokeWidth, layerId = p.layerId, lineStyle = p.lineStyle, lineScaleFactor = p.lineScaleFactor, sharpCorners = cutEndMarkers(seg, null, null, true)))
                 }
             }
         }
@@ -3761,7 +4177,7 @@ class DrawingViewModel(
             if (_fineEraseEnabled.value) {
                 val segments = splitFreehand(pts, center, rSq, isClosed = false)
                 for (seg in segments) {
-                    if (seg.size >= 2) toAdd.add(DrawingPrimitive.FreehandPath(points = seg, color = p.color, strokeWidth = p.strokeWidth, layerId = p.layerId, lineStyle = p.lineStyle, lineScaleFactor = p.lineScaleFactor))
+                    if (seg.size >= 2) toAdd.add(DrawingPrimitive.FreehandPath(points = seg, color = p.color, strokeWidth = p.strokeWidth, layerId = p.layerId, lineStyle = p.lineStyle, lineScaleFactor = p.lineScaleFactor, sharpCorners = cutEndMarkers(seg, pts.first(), pts.last(), false)))
                 }
             }
         }
@@ -3966,8 +4382,8 @@ class DrawingViewModel(
         _canvasScale.value = p.getFloat(KEY_CANVAS_SCALE, 1f)
         _canvasOffsetX.value = p.getFloat(KEY_CANVAS_OX, 0f)
         _canvasOffsetY.value = p.getFloat(KEY_CANVAS_OY, 0f)
-        _lastTextFontSize = p.getFloat(KEY_TEXT_FS, 40f)
-        _lastNumberFontSize = p.getFloat(KEY_NUM_FS, 30f)
+        _lastTextFontSize = p.getFloat(KEY_TEXT_FS, 40f).coerceIn(1f, FONT_WORLD_MAX_ABS)
+        _lastNumberFontSize = p.getFloat(KEY_NUM_FS, 30f).coerceIn(1f, FONT_WORLD_MAX_ABS)
         val startVal = p.getInt(KEY_NUM_START, 1)
         _numberLabel.value = _numberLabel.value.copy(startFrom = startVal, currentValue = startVal)
         _pendingTextContent.value = p.getString(KEY_PENDING_TEXT, "") ?: ""
@@ -3977,7 +4393,7 @@ class DrawingViewModel(
         _numberLabel.value = _numberLabel.value.copy(horizontalOnly = p.getBoolean(KEY_NUM_HORIZONTAL, true))
         _numberLabel.value = _numberLabel.value.copy(circled = p.getBoolean(KEY_NUM_CIRCLED, false))
         _rangeLabel.value = _rangeLabel.value.copy(arrowSpan = p.getFloat(KEY_RANGE_ARROW_SPAN, 1f),
-            fontSize = p.getFloat(KEY_RANGE_FS, 30f),
+            fontSize = p.getFloat(KEY_RANGE_FS, 30f).coerceIn(1f, FONT_WORLD_MAX_ABS),
             horizontalOnly = p.getBoolean(KEY_RANGE_HORIZONTAL, true),
             reversed = p.getBoolean(KEY_RANGE_REVERSED, false),
             numbersFaceLeft = p.getBoolean(KEY_RANGE_NUMBERS_FACE_LEFT, false))
@@ -3991,7 +4407,7 @@ class DrawingViewModel(
         _numArrayLabel.value = NumArrayLabel(
             startValue = p.getInt(KEY_NARR_START, 1),
             endValue = p.getInt(KEY_NARR_END, 5),
-            fontSize = p.getFloat(KEY_NARR_FS, 30f),
+            fontSize = p.getFloat(KEY_NARR_FS, 30f).coerceIn(1f, FONT_WORLD_MAX_ABS),
             gap = p.getFloat(KEY_NARR_GAP, 100f),
             rotationDeg = p.getFloat(KEY_NARR_ROTATION, if (p.getBoolean(KEY_NARR_VERTICAL, false)) 90f else 0f),
             circled = p.getBoolean(KEY_NARR_CIRCLED, false))

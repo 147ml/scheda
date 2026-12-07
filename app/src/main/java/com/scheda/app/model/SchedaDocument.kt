@@ -136,6 +136,9 @@ data class SerializablePrimitive(
     val blockDefId: String? = null,
     val scale: Float? = null,
     val snapPointIndex: Int? = null,
+    // Block ref 镜像翻转（旧文件缺此键 → null → 读回 false）
+    val flipX: Boolean? = null,
+    val flipY: Boolean? = null,
 
     // Range label
     val reversed: Boolean? = null,
@@ -157,7 +160,10 @@ data class SerializablePrimitive(
     val lineScaleFactor: Float? = null,
 
     // FreehandPath sharp corners
-    val sharpCorners: List<Int>? = null
+    val sharpCorners: List<Int>? = null,
+
+    // FillRegion 轮廓环：[[[x,y],...], ...]（多环，奇偶规则；第一个通常是外环，其余为孔洞）
+    val contours: List<List<List<Float>>>? = null
 )
 
 data class SerializableLayer(

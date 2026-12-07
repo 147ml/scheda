@@ -25,6 +25,8 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.scheda.app.model.Bounds
+import com.scheda.app.model.CANVAS_SCALE_MAX
+import com.scheda.app.model.CANVAS_SCALE_MIN
 import com.scheda.app.model.DrawingPrimitive
 import com.scheda.app.model.Layer
 import com.scheda.app.model.LineStyle
@@ -85,7 +87,7 @@ fun DxfImportScreen(
         if (!has) return
         val cw = maxOf(maxX - minX, 1f); val ch = maxOf(maxY - minY, 1f)
         val sp = 60f
-        val ns = minOf((w - 2 * sp) / cw, (h - 2 * sp) / ch).coerceIn(0.01f, 50f)
+        val ns = minOf((w - 2 * sp) / cw, (h - 2 * sp) / ch).coerceIn(CANVAS_SCALE_MIN, CANVAS_SCALE_MAX)
         canvasScale = ns
         canvasOffsetX = w / 2f - (minX + maxX) / 2f * ns
         canvasOffsetY = h / 2f - (minY + maxY) / 2f * ns
@@ -207,7 +209,7 @@ fun DxfImportScreen(
                 currentLineStyle = LineStyle(),
                 onCanvasTransform = { z, _, p ->
                     val old = canvasScale
-                    val ns = (old * z).coerceIn(0.01f, 50f)
+                    val ns = (old * z).coerceIn(CANVAS_SCALE_MIN, CANVAS_SCALE_MAX)
                     if (z != 1f) {
                         val ratio = ns / old
                         canvasOffsetX = canvasSz.width / 2f - (canvasSz.width / 2f - canvasOffsetX) * ratio

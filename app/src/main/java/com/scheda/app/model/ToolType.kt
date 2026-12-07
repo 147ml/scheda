@@ -12,7 +12,8 @@ enum class ToolType(val displayName: String) {
     ERASER("橡皮擦"),
     TEXT("文字"),
     RANGE("区间数字"),
-    NUM_ARRAY("数字阵列");
+    NUM_ARRAY("数字阵列"),
+    FILL("填充");
 }
 
 /** 当前选择的子模式 */

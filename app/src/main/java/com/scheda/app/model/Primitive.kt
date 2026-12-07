@@ -772,7 +772,7 @@ sealed class DrawingPrimitive(
             val t = transform(x, y)
             val newRotation = (rotation + pe.rotation) % (2f * kotlin.math.PI.toFloat())
             val avgScale = sqrt(abs(sx * sy))
-            val newFontSize = (fontSize * avgScale).coerceIn(30f, 600f)
+            val newFontSize = (fontSize * avgScale).coerceIn(1f, FONT_WORLD_MAX_ABS)
             return copy(x = t.x, y = t.y, rotation = newRotation, fontSize = newFontSize)
         }
         override fun withColor(color: Color): DrawingPrimitive = copy(color = color)
@@ -862,7 +862,7 @@ sealed class DrawingPrimitive(
             val t = transform(x, y)
             val newRotation = (rotation + pe.rotation) % (2f * kotlin.math.PI.toFloat())
             val avgScale = sqrt(abs(sx * sy))
-            val newFontSize = (fontSize * avgScale).coerceIn(30f, 600f)
+            val newFontSize = (fontSize * avgScale).coerceIn(1f, FONT_WORLD_MAX_ABS)
             return copy(x = t.x, y = t.y, rotation = newRotation, fontSize = newFontSize)
         }
         override fun withColor(color: Color): DrawingPrimitive = copy(color = color)
@@ -953,7 +953,7 @@ sealed class DrawingPrimitive(
             val newRotation = (rotation + pe.rotation) % (2f * kotlin.math.PI.toFloat())
             val avgScale = sqrt(abs(sx * sy))
             val isUniform = abs(sx - sy) < 0.01f
-            val newFontSize = if (isUniform) (fontSize * avgScale).coerceIn(20f, 600f) else fontSize
+            val newFontSize = if (isUniform) (fontSize * avgScale).coerceIn(1f, FONT_WORLD_MAX_ABS) else fontSize
             val newArrowSpan = ((arrowSpan / fontSize) * newFontSize).coerceAtLeast(0.2f)
             return copy(x = t.x, y = t.y, rotation = newRotation, fontSize = newFontSize, arrowSpan = newArrowSpan)
         }
@@ -985,7 +985,12 @@ sealed class DrawingPrimitive(
         override val layerId: Int = 1,
         override val lineStyle: LineStyle = LineStyle(),
         val snapPointIndex: Int = -1,
-        override val lineScaleFactor: Float = 1f
+        override val lineScaleFactor: Float = 1f,
+        // 镜像翻转：flipX=绕竖直轴镜像（内容水平翻转），flipY=绕水平轴镜像（内容垂直翻转）。
+        // 应用顺序在最内层——渲染 = anchor ∘ R(rotation) ∘ S(scale) ∘ F(flip) ∘ T(-形心)，
+        // 包围盒/DXF 同公式（blockMapPoint），只翻内容不动锚点语义（形心仍落锚点）。
+        val flipX: Boolean = false,
+        val flipY: Boolean = false
     ) : DrawingPrimitive(color, strokeWidth, layerId, lineStyle, lineScaleFactor) {
 
         override val intrinsicRotation: Float get() = rotation
@@ -1033,9 +1038,121 @@ sealed class DrawingPrimitive(
         override val typeName: String get() = "图块"
         override fun shiftPrimitive(dx: Float, dy: Float): DrawingPrimitive = copy(x = x + dx, y = y + dy)
         override fun deepCopy(): DrawingPrimitive = copy()
+        // 块镜像 = 整体镜像的精确分解（J·R(θ) = R(-θ)·J，J=反射矩阵）：
+        // 锚点绕镜像轴翻转 + 旋转取反 + 内容翻转位切换。内容翻转是必须的——
+        // 只翻锚点时内容朝向不变，出来的是"平移"不是"镜像"；形心经翻转仍落锚点。
         override fun mirrorPrimitive(cx: Float, cy: Float, flipY: Boolean): DrawingPrimitive =
-            if (flipY) copy(y = cy * 2 - y) else copy(x = cx * 2 - x, y = y)
+            if (flipY) copy(y = cy * 2 - y, rotation = -rotation, flipY = !this.flipY)
+            else copy(x = cx * 2 - x, rotation = -rotation, flipX = !this.flipX)
         override fun dxfEntityCount(): Int = 0
+        override fun dxfHandleCount(): Int = 1
+    }
+
+    /**
+     * 填充区域：点击空白处由「闭合图形布尔运算」算出的实心色块。
+     *
+     * 存展开后的轮廓点列（不引用源图形，源图形移动后填充不跟随），
+     * [contours] 按奇偶规则解释——第一个通常是外环，后续是孔洞（如 A−B 挖空 B）。
+     * 本身是普通图元：可选中、移动、复制、删除、改色、换图层。
+     */
+    data class FillRegionPrimitive(
+        val contours: List<List<Point2D>>,
+        override val color: Color,
+        override val strokeWidth: Float = 0f,
+        override val layerId: Int = 1,
+        override val lineStyle: LineStyle = LineStyle(),
+        override val lineScaleFactor: Float = 1f
+    ) : DrawingPrimitive(color, strokeWidth, layerId, lineStyle, lineScaleFactor) {
+
+        /** 奇偶规则判定点是否落在填充区域内（孔洞自动排除） */
+        fun containsPoint(px: Float, py: Float): Boolean {
+            var inside = false
+            for (ring in contours) {
+                if (ring.size < 3) continue
+                var j = ring.size - 1
+                for (i in ring.indices) {
+                    val xi = ring[i].x; val yi = ring[i].y
+                    val xj = ring[j].x; val yj = ring[j].y
+                    if ((yi > py) != (yj > py) && px < (xj - xi) * (py - yi) / (yj - yi) + xi) {
+                        inside = !inside
+                    }
+                    j = i
+                }
+            }
+            return inside
+        }
+
+        override fun computeBounds(measurePaint: Paint?): FloatArray? {
+            var minX = Float.MAX_VALUE; var minY = Float.MAX_VALUE
+            var maxX = -Float.MAX_VALUE; var maxY = -Float.MAX_VALUE
+            var any = false
+            for (ring in contours) for (pt in ring) {
+                any = true
+                if (pt.x < minX) minX = pt.x; if (pt.y < minY) minY = pt.y
+                if (pt.x > maxX) maxX = pt.x; if (pt.y > maxY) maxY = pt.y
+            }
+            return if (any) floatArrayOf(minX, minY, maxX, maxY) else null
+        }
+
+        override fun fenceHitsGeometry(fence: Bounds): Boolean {
+            // 任一环的边与选框相交，或选框落在区域内，或区域完全包住选框
+            for (ring in contours) {
+                if (ring.isEmpty()) continue
+                for (i in ring.indices) {
+                    val a = ring[i]; val b = ring[(i + 1) % ring.size]
+                    if (a.x >= fence.minX && a.x <= fence.maxX && a.y >= fence.minY && a.y <= fence.maxY) return true
+                    val minX = minOf(a.x, b.x); val maxX = maxOf(a.x, b.x)
+                    val minY = minOf(a.y, b.y); val maxY = maxOf(a.y, b.y)
+                    if (maxX >= fence.minX && minX <= fence.maxX && maxY >= fence.minY && minY <= fence.maxY) return true
+                }
+            }
+            return containsPoint(fence.minX, fence.minY)
+        }
+
+        override fun distanceTo(point: Point2D): Float {
+            // 区域内=0（点内部能直接选中），否则到轮廓边的最小距离
+            if (containsPoint(point.x, point.y)) return 0f
+            var best = Float.MAX_VALUE
+            for (ring in contours) {
+                if (ring.size < 2) continue
+                for (i in ring.indices) {
+                    val a = ring[i]; val b = ring[(i + 1) % ring.size]
+                    val d = distToSegment(point, a, b)
+                    if (d < best) best = d
+                }
+            }
+            return best
+        }
+
+        override fun applyTransform(pe: PendingEdit): DrawingPrimitive {
+            val dx = pe.offsetX; val dy = pe.offsetY
+            val sx = pe.scaleX; val sy = pe.scaleY
+            val cosR = cos(pe.rotation.toDouble()).toFloat(); val sinR = sin(pe.rotation.toDouble()).toFloat()
+            val bounds = pe.bounds
+            val cx0 = bounds?.let { (it.minX + it.maxX) / 2f } ?: 0f
+            val cy0 = bounds?.let { (it.minY + it.maxY) / 2f } ?: 0f
+            fun transform(wx: Float, wy: Float): Point2D {
+                val x = (wx - cx0) * sx; val y = (wy - cy0) * sy
+                return Point2D(x * cosR - y * sinR + cx0 + dx, x * sinR + y * cosR + cy0 + dy)
+            }
+            if (dx == 0f && dy == 0f && pe.rotation == 0f && sx == 1f && sy == 1f) return this
+            return copy(contours = contours.map { ring -> ring.map { transform(it.x, it.y) } })
+        }
+
+        override fun withColor(color: Color): DrawingPrimitive = copy(color = color)
+        override fun withLayerId(id: Int): DrawingPrimitive = copy(layerId = id)
+        override fun withLineScaleFactor(factor: Float): DrawingPrimitive = copy(lineScaleFactor = factor)
+
+        override val typeName: String get() = "填充"
+        override fun shiftPrimitive(dx: Float, dy: Float): DrawingPrimitive =
+            copy(contours = contours.map { ring -> ring.map { Point2D(it.x + dx, it.y + dy) } })
+        override fun deepCopy(): DrawingPrimitive = copy()
+        override fun mirrorPrimitive(cx: Float, cy: Float, flipY: Boolean): DrawingPrimitive =
+            copy(contours = contours.map { ring ->
+                ring.map { if (flipY) Point2D(it.x, cy * 2 - it.y) else Point2D(cx * 2 - it.x, it.y) }
+            })
+        /** 一个 HATCH 实体装下全部环 */
+        override fun dxfEntityCount(): Int = 1
         override fun dxfHandleCount(): Int = 1
     }
 }
