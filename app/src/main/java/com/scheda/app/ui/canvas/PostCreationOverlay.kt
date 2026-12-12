@@ -597,15 +597,23 @@ fun PostCreationOverlay(
 private const val PREVIEW_MIN_STROKE_PX = 1.5f
 
 /**
- * 把「屏幕 1.5px」折算成本绘制趟的画布单位下限，供 drawPathWithStyle 的 minWidth 用。
+ * 预览层（待确认/选择态）线条的屏幕线宽 px——本层坐标已手工换到屏幕空间（worldToScreen）。
  *
- * drawPathWithStyle 的最终线宽 = max(strokeWidth * strokeScale, minWidth)，单位与 strokeScale 一致。
- * 本层的 strokeScale 已含 canvasScale，所以等价换算为 PREVIEW_MIN_STROKE_PX / (strokeScale * canvasScale)。
+ * 这是预览线宽的**唯一公式**：光晕分支、本体 drawPathWithStyle 的 minWidth、单测全部
+ * 调用它，公式只有一份，改一处即全部同步（杜绝第二份公式漂移）。
+ *
+ * [strokeScale] 是本层线宽比例（globalLineScale × lineScaleFactor），[canvasScale] 是
+ * 视图缩放；世界线宽 × 比例 × 缩放 = 屏幕 px，下限恒为 PREVIEW_MIN_STROKE_PX。
+ *
+ * 2026-12-09 修：旧实现把下限写成 PREVIEW_MIN_STROKE_PX / (strokeScale * canvasScale)，
+ * 把已经是屏幕 px 的下限又除了一次 canvasScale，大图 0.0003 时放大到 5000px，
+ * 选中拖动时线条本体被撑成巨粗、与光晕和各处 1.5px 不一致。
  */
-private fun previewMinWidthWorld(strokeScale: Float, canvasScale: Float): Float {
-    val denom = strokeScale * canvasScale
-    return if (denom > 1e-6f) PREVIEW_MIN_STROKE_PX / denom else PATH_MIN_STROKE_WIDTH
-}
+internal fun previewStrokeWidthPx(
+    strokeWidth: Float,
+    strokeScale: Float,
+    canvasScale: Float,
+): Float = maxOf(strokeWidth * strokeScale * canvasScale, PREVIEW_MIN_STROKE_PX)
 
 private fun DrawScope.drawPrimitiveAt(
     primitive: DrawingPrimitive, edit: PendingEdit, canvasScale: Float, canvasOffsetX: Float, canvasOffsetY: Float,
@@ -668,16 +676,17 @@ private fun DrawScope.drawPrimitiveAt(
                 val modelPts = screenPts.map { Point2D(it.x, it.y) }
                 val path = smoothPathFromPoints(modelPts, primitive.isClosed, primitive.sharpCorners)
                 if (glow) {
-                    val w = maxOf(primitive.strokeWidth * strokeScale * canvasScale, PREVIEW_MIN_STROKE_PX) + 2f * gInf
+                    val w = previewStrokeWidthPx(primitive.strokeWidth, strokeScale, canvasScale) + 2f * gInf
                     drawPath(path, glowColor, style = Stroke(w, cap = StrokeCap.Round, join = StrokeJoin.Round))
                 } else {
                     drawPathWithStyle(
                         path = path,
                         color = primitive.color.copy(alpha = alpha),
-                        strokeWidth = primitive.strokeWidth,
+                        strokeWidth = previewStrokeWidthPx(primitive.strokeWidth, strokeScale, canvasScale),
                         lineStyle = primitive.lineStyle,
-                        strokeScale = strokeScale * canvasScale,
-                        minWidth = previewMinWidthWorld(strokeScale, canvasScale)
+                        strokeScale = 1f,
+                        dashScale = strokeScale * canvasScale,
+                        minWidth = 0f
                     )
                     if (primitive.lineStyle.type == LineType.LIGHTNING && primitive.points.size >= 2) {
                         drawLightningOnPolyline(modelPts, primitive.isClosed, primitive.color.copy(alpha = alpha), strokeScale * canvasScale)
@@ -723,7 +732,7 @@ private fun DrawScope.drawPrimitiveAt(
                 lineTo(cornersScreen[3].x, cornersScreen[3].y)
                 close()
             }
-            val sw = maxOf(primitive.strokeWidth * strokeScale * canvasScale, PREVIEW_MIN_STROKE_PX)
+            val sw = previewStrokeWidthPx(primitive.strokeWidth, strokeScale, canvasScale)
             if (glow) {
                 // 光晕趟：连续描边即可（不做虚线/闪电效果）
                 drawPath(path, strokeColor, style = Stroke(sw + 2f * gInf, cap = StrokeCap.Round, join = StrokeJoin.Round))
@@ -732,10 +741,11 @@ private fun DrawScope.drawPrimitiveAt(
                 drawPathWithStyle(
                     path = path,
                     color = primitive.color.copy(alpha = alpha),
-                    strokeWidth = primitive.strokeWidth,
+                    strokeWidth = previewStrokeWidthPx(primitive.strokeWidth, strokeScale, canvasScale),
                     lineStyle = primitive.lineStyle,
-                    strokeScale = strokeScale * canvasScale,
-                    minWidth = previewMinWidthWorld(strokeScale, canvasScale)
+                    strokeScale = 1f,
+                    dashScale = strokeScale * canvasScale,
+                    minWidth = 0f
                 )
                 if (primitive.lineStyle.type == LineType.LIGHTNING) {
                     val xs = strokeScale * canvasScale
@@ -754,7 +764,7 @@ private fun DrawScope.drawPrimitiveAt(
             val drawRy = primitive.radiusY * abs(sy) * canvasScale
             val totalRot = primitive.rotation + edit.rotation  // full rotation around own center
             val cosT = cos(totalRot); val sinT = sin(totalRot)
-            val sw = maxOf(primitive.strokeWidth * strokeScale * canvasScale, PREVIEW_MIN_STROKE_PX)
+            val sw = previewStrokeWidthPx(primitive.strokeWidth, strokeScale, canvasScale)
             // 统一采样成折线路径：addOval 无法带旋转，而虚线(PathEffect)与闪电(X 标记)
             // 都需要“沿路径度量”的语义，采样后才能与画布最终渲染一致
             val steps = 96
@@ -775,10 +785,11 @@ private fun DrawScope.drawPrimitiveAt(
                 drawPathWithStyle(
                     path = path,
                     color = primitive.color.copy(alpha = alpha),
-                    strokeWidth = primitive.strokeWidth,
+                    strokeWidth = previewStrokeWidthPx(primitive.strokeWidth, strokeScale, canvasScale),
                     lineStyle = primitive.lineStyle,
-                    strokeScale = strokeScale * canvasScale,
-                    minWidth = previewMinWidthWorld(strokeScale, canvasScale)
+                    strokeScale = 1f,
+                    dashScale = strokeScale * canvasScale,
+                    minWidth = 0f
                 )
                 if (primitive.lineStyle.type == LineType.LIGHTNING) {
                     // 与 DrawingCanvas.drawCirclePrimitive 同源：按周长等分，最少 8 个 X
@@ -799,7 +810,7 @@ private fun DrawScope.drawPrimitiveAt(
             }
         }
         is DrawingPrimitive.LinePrimitive -> {
-            val sw = maxOf(primitive.strokeWidth * strokeScale * canvasScale, PREVIEW_MIN_STROKE_PX)
+            val sw = previewStrokeWidthPx(primitive.strokeWidth, strokeScale, canvasScale)
             if (glow) {
                 // 光晕趟：连续描边即可（不做虚线/闪电效果）
                 lineWSP(primitive.startX, primitive.startY, primitive.endX, primitive.endY,
@@ -816,10 +827,11 @@ private fun DrawScope.drawPrimitiveAt(
                 drawPathWithStyle(
                     path = path,
                     color = primitive.color.copy(alpha = alpha),
-                    strokeWidth = primitive.strokeWidth,
+                    strokeWidth = previewStrokeWidthPx(primitive.strokeWidth, strokeScale, canvasScale),
                     lineStyle = primitive.lineStyle,
-                    strokeScale = strokeScale * canvasScale,
-                    minWidth = previewMinWidthWorld(strokeScale, canvasScale)
+                    strokeScale = 1f,
+                    dashScale = strokeScale * canvasScale,
+                    minWidth = 0f
                 )
                 if (primitive.lineStyle.type == LineType.LIGHTNING) {
                     // X 标记必须用屏幕坐标（此前传的是世界坐标，标记被画到别处，只剩一条实线）
@@ -882,7 +894,7 @@ private fun DrawScope.drawPrimitiveAt(
                 val circlePaint = Paint().apply {
                     color = strokeColor.toArgb()
                     style = Paint.Style.STROKE
-                    strokeWidth = maxOf(primitive.strokeWidth * strokeScale * canvasScale, PREVIEW_MIN_STROKE_PX) + 2f * gInf
+                    strokeWidth = previewStrokeWidthPx(primitive.strokeWidth, strokeScale, canvasScale) + 2f * gInf
                     isAntiAlias = true
                 }
                 if (kotlin.math.abs(totalRot) < 0.01f) {

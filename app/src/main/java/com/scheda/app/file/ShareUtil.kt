@@ -168,7 +168,7 @@ class ShareUtil(
     private fun sendDxf(file: File) {
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
         // MIME 用通用二进制：application/dxf 不在 Android MIME 表里，接收方（微信/文件管理/互传）
-        // 会按 MIME 反推扩展名 → 查不到就写出一个没有后缀的文件（2026-11-11 客户 3.5.5 实测）。
+        // 会按 MIME 反推扩展名 → 查不到就写出一个没有后缀的文件（实测）。
         // 同时把文件名塞进 ClipData 标签和 EXTRA_TITLE，让接收方无论走哪条路都能拿到 ".dxf"。
         val send = Intent(Intent.ACTION_SEND).apply {
             type = "application/octet-stream"

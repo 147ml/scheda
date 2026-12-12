@@ -56,7 +56,7 @@
             android:initOrder="100" />
 
         <provider
-            android:name="androidx.core.content.FileProvider"
+            android:name=".file.SchedaFileProvider"
             android:authorities="${applicationId}.fileprovider"
             android:exported="false"
             android:grantUriPermissions="true">

@@ -457,6 +457,7 @@ class DrawingViewModel(
     )
 
     private fun restoreSnapshot(s: UndoSnapshot) {
+        // 归一化已在「读文件那一刻」完成（打开图纸 + 撤销存档解包），这里直接恢复，不再扫全表
         _primitives.clear(); _primitives.addAll(s.primitives)
         _layers.clear(); _layers.addAll(s.layers)
         _blockDefs.clear(); _blockDefs.addAll(s.blockDefs)
@@ -561,7 +562,11 @@ class DrawingViewModel(
     /** 解包增量格式：池条目只转换一次，恢复出的快照与内存语义一致（共享实例） */
     private fun unpackUndoHistory(h: com.scheda.app.model.SerializableUndoHistory): List<UndoSnapshot> {
         // 基元转换可能失败（未知类型），保留 null 占位使索引不偏移，引用处再跳过
-        val primPool: List<DrawingPrimitive?> = h.primitivePool.map { serializer.serializableToPrimitive(it) }
+        // 归一化在这里做（读文件那一刻）：池条目全历史共享，转换一次即可，
+        // 撤销/重做恢复时不再扫全表，存档池里也不会同时存文字版和数字版两份
+        val primPool: List<DrawingPrimitive?> = h.primitivePool.map {
+            serializer.serializableToPrimitive(it)?.let { p -> NumberOps.normalize(p) }
+        }
         val layerPool = h.layerPool.map { serializer.serializableToLayer(it) }
         val blockDefPool = h.blockDefPool.map { serializer.serializableToBlockDef(it) }
         // 池条目不携带位图数据（增量格式）：按 id 从 imageData（已删除的图）或文档 images（现存图）回填
@@ -592,7 +597,8 @@ class DrawingViewModel(
     }
 
     private fun serializableToUndoSnapshot(s: com.scheda.app.model.SerializableUndoSnapshot) = UndoSnapshot(
-        primitives = s.primitives.mapNotNull { serializer.serializableToPrimitive(it) },
+        // 旧版全量格式同样在读文件那一刻归一化（与增量池格式口径一致）
+        primitives = s.primitives.mapNotNull { serializer.serializableToPrimitive(it)?.let { p -> NumberOps.normalize(p) } },
         layers = s.layers.map { serializer.serializableToLayer(it) },
         blockDefs = s.blockDefs.map { serializer.serializableToBlockDef(it) },
         canvasOffsetX = s.canvasOffsetX,
@@ -2740,14 +2746,25 @@ class DrawingViewModel(
         autoSave()
     }
 
-    fun updateSelectedNumberValue(value: Int) {
+    /**
+     * 编辑选中数字（数字图元的编辑弹窗共用入口）：
+     * 整数（含负数，数字图元允许为负）按数字更新；含其他字符（字母、小数、前导零编号等）时
+     * 自动转成文字图元，内容原样保留——与「文字改内容时自动转数字」（updateSelectedTextContent）对称。
+     * 这里用带符号判定：数字图元本身可以是负数（±1 能减到 0 以下），
+     * 若用无符号规则，确认一个负数会被误转成文字、丢掉 ±1。
+     */
+    fun updateSelectedNumberOrText(raw: String) {
         val indices = _selection.value.selectedIndices; if (indices.isEmpty()) return
         pushUndo()
+        val v = NumberOps.parseSignedInt(raw)
         for (i in indices.sortedDescending()) {
             val p = _primitives[i]
-            if (p is DrawingPrimitive.NumberLabelPrimitive) _primitives[i] = p.copy(value = value)
+            if (p is DrawingPrimitive.NumberLabelPrimitive) {
+                _primitives[i] = if (v != null) p.copy(value = v)
+                    else NumberOps.toTextPrimitive(p)?.copy(text = raw.trim()) ?: p
+            }
         }
-        // 数值位数变化（9→10、-1→1）会改文字宽度，选择框必须同步重算
+        // 数值位数变化（9→10、-1→1）或转成文字后宽度会变，选择框必须同步重算
         _selection.value = _selection.value.copy(
             bounds = computeSelectionBounds(indices),
             rotation = computeSelectionRotation(indices)
@@ -2888,7 +2905,7 @@ class DrawingViewModel(
             pushUndo()
             val beforeSize = _primitives.size
             // 导入内容落到当前活动层（活动层必为可见层），避免 layerId 悬空导致不可见/不可擦除
-            for (p in prims) _primitives.add(p.shiftPrimitive(dx, dy).withLayerId(_activeLayerId.value))
+            for (p in prims) _primitives.add(NumberOps.normalize(p.shiftPrimitive(dx, dy).withLayerId(_activeLayerId.value)))
             val newIndices = (beforeSize until _primitives.size).toSet()
             _selection.value = SelectionState(
                 selectedIndices = newIndices,
@@ -3661,6 +3678,12 @@ class DrawingViewModel(
     private val saveExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
         Thread(r, "scheda-save").also { it.isDaemon = true }
     }
+    // 快照线程与写盘线程分离（2026-12-09）：buildDocument 读的是 ViewModel 活状态，
+    // 必须在切换文档前完成；写盘只消费不可变快照，可以慢慢来。
+    // 若共用 saveExecutor，上一张大图的写盘会挡在本次快照前面，"等快照"退化成"等整盘写完"。
+    private val captureExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "scheda-capture").also { it.isDaemon = true }
+    }
     private val pendingSave = java.util.concurrent.atomic.AtomicReference<Pair<java.io.File, com.scheda.app.model.SchedaDocument>?>(null)
     private val saveRunning = java.util.concurrent.atomic.AtomicBoolean(false)
 
@@ -3680,11 +3703,30 @@ class DrawingViewModel(
         saveExecutor.execute {
             do {
                 val job = pendingSave.getAndSet(null) ?: break
-                storageManager.saveToFile(job.first, job.second)
+                writeDocument(job.first, job.second)
             } while (true)
             saveRunning.set(false)
             // 收尾竞态：置回标记的瞬间可能又有新任务进来，补一次入队
             if (pendingSave.get() != null) enqueuePendingSave()
+        }
+    }
+
+    /**
+     * 写盘并保证失败可见（2026-12-09）：失败重试一次，仍失败弹长效提示。
+     * 保存失败不能静默——磁盘满/权限被收回时，用户会误以为已经保存，一关就丢。
+     */
+    private fun writeDocument(file: java.io.File, doc: com.scheda.app.model.SchedaDocument) {
+        val ok = try { storageManager.saveToFile(file, doc) } catch (_: Throwable) { false }
+        if (ok) return
+        val retried = try { storageManager.saveToFile(file, doc) } catch (_: Throwable) { false }
+        if (retried) return
+        android.util.Log.e("DrawingViewModel", "保存失败: ${file.absolutePath}")
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            android.widget.Toast.makeText(
+                appContext,
+                "保存失败：${file.name}\n请检查存储空间是否已满或权限是否被收回",
+                android.widget.Toast.LENGTH_LONG
+            ).show()
         }
     }
 
@@ -3705,11 +3747,18 @@ class DrawingViewModel(
         _sliderSaveJob?.cancel()
         val f = _documentFile ?: return
         // 2026-10-14：不再在主线程等待写盘（退出卡顿根治）。写盘为原子替换（.part+rename），
-        // 文件任一时刻都是完整版本；"切换文档/操作文件"前由 PendingWrites 等待本任务完成，
-        // 防止后台构建读到切换后的状态写错文件。
-        PendingWrites.track(saveExecutor.submit {
-            storageManager.saveToFile(f, buildDocument())
-        })
+        // 文件任一时刻都是完整版本。
+        // 2026-12-09：拆成「快照 → 写盘」两段。buildDocument 在 captureExecutor 上执行，
+        // 完成后数据即不可变；写盘只消费快照，可以在 saveExecutor 上继续跑。
+        // 打开/新建图纸只需等快照完成，不再等大图整盘写完；快照必须用独立单线程，
+        // 否则会被上一张图的写盘排队挡住（见 captureExecutor 注释）。
+        val snapshot = captureExecutor.submit(java.util.concurrent.Callable { buildDocument() })
+        val write = saveExecutor.submit {
+            // 极端情况下快照取不到（被取消等）就跳过写盘
+            val doc = try { snapshot.get() } catch (_: Throwable) { return@submit }
+            writeDocument(f, doc)
+        }
+        PendingWrites.track(f.absolutePath, snapshot, write)
     }
 
     fun getDocumentFile(): java.io.File? = _documentFile
@@ -3718,7 +3767,7 @@ class DrawingViewModel(
     fun loadExistingDocument(doc: com.scheda.app.model.SchedaDocument, file: java.io.File) {
         val data = serializer.fromDocument(doc)
         _primitives.clear()
-        for (p in data.primitives) _primitives.add(p)
+        for (p in NumberOps.normalizeAll(data.primitives)) _primitives.add(p)
         _layers.clear(); for (l in data.layers) _layers.add(l)
         _blockDefs.clear(); for (b in data.blockDefs) _blockDefs.add(b)
         _images.clear(); for (i in data.images) _images.add(i)
@@ -3734,10 +3783,27 @@ class DrawingViewModel(
         restoreUndoHistory(doc.undoHistory, doc.undoHistoryV2)  // 恢复随文件保存的撤销存档
     }
 
+    /**
+     * 打开图纸前清空画布数据。
+     *
+     * 打开图纸是异步的（读文件 + 反序列化），切屏瞬间新数据还没到；如果不在切屏前清空，
+     * 加载期间画布会继续渲染上一张图的图元，出现先显示旧图、约 1 秒后才刷成新图的现象。
+     * 这里只清图元/图片/文档名等"画布可见数据"；图层、块定义、画布缩放偏移不做处理，
+     * 由随后的 loadExistingData 整体覆盖，避免清空后出现中间态。
+     */
+    fun clearForDocumentSwitch() {
+        _primitives.clear()
+        _images.clear()
+        imageBitmaps.clear()
+        _documentName.value = ""
+        _documentFile = null
+        resetPerDocumentState()
+    }
+
     /** 从已转换的 DocumentData 加载（用于后台线程预转换后主线程应用） */
     fun loadExistingData(data: DocumentData, file: java.io.File) {
         _primitives.clear()
-        for (p in data.primitives) _primitives.add(p)
+        for (p in NumberOps.normalizeAll(data.primitives)) _primitives.add(p)
         _layers.clear(); for (l in data.layers) _layers.add(l)
         _blockDefs.clear(); for (b in data.blockDefs) _blockDefs.add(b)
         _images.clear(); for (i in data.images) _images.add(i)

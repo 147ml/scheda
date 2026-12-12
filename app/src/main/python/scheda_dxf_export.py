@@ -119,7 +119,7 @@ def _write_polyline_path(msp, pts, closed, sharp, dxf_attribs):
     画布 smoothPathFromPoints 的规则是「段 i→i+1 任一端是尖角就画直线，
     否则按 Catmull-Rom 平滑」，这里照搬同一套规则，保证 DXF 与屏幕一致：
     连续直段写 LWPOLYLINE（精确顶点、可闭合），连续平滑段写 SPLINE。
-    旧版一律 add_spline 会把矩形/门扇的直边鼓成弧线（2026-11-11 实锤）。
+    旧版一律 add_spline 会把矩形/门扇的直边鼓成弧线（实测）。
     """
     n = len(pts)
     edge_count = n if closed else n - 1
@@ -254,7 +254,7 @@ def _write_primitive(msp, p, doc, name_map):
     if aci != 7:
         dxf_attribs['color'] = aci
     # 线宽（370，1/100 mm）：Kotlin 侧 strokeWidth 单位就是 mm，吸附到 CAD 标准档。
-    # 旧版从不写 370，CAD 里所有线都退回默认线宽（2026-11-11 实锤丢线宽）。
+    # 旧版从不写 370，CAD 里所有线都退回默认线宽（实测丢线宽）。
     _lw = _snap_lineweight(p.get('strokeWidth'))
     if _lw is not None:
         dxf_attribs['lineweight'] = _lw
@@ -328,6 +328,11 @@ def _write_primitive(msp, p, doc, name_map):
         x = p.get('x', p.get('startX', 0))
         y = p.get('y', p.get('startY', 0))
         rot = p.get('rotation', 0.0)
+        # 字号/位置口径（CAD 实测确认，勿按「画布看起来是 1.3 倍」去改）：
+        # 画布 textSize = fontSize × 1.3 是字体 em 大小（含行距留白），DXF TEXT height 是实际字高——
+        # 写 1 倍 fontSize 视觉上正好匹配。3.11.10 曾改成 height = fs*1.3 并去掉下面的 adj，
+        # CAD 里实测字太大，已 revert。
+        # adj = 0.12 × 字数 × 字号 的右移是 3.11.9 实测正确口径，刻意保留，不要删。
         adj = to_f32(len(text) * fs) * 0.12
         msp.add_text(
             text,
@@ -355,6 +360,7 @@ def _write_primitive(msp, p, doc, name_map):
         lines = text.rstrip('\n').split('\n')
         line_h = fs * 1.3
         for i, ln in enumerate(lines):
+            # 同 number：height 用 1 倍字号、保留 adj 右移——3.11.9 实测口径，1.3 倍已试过被否
             adj = to_f32(len(ln) * fs) * 0.12
             ox = -i * line_h * sin_r
             oy = i * line_h * cos_r

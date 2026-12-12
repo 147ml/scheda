@@ -37,8 +37,12 @@ import com.scheda.app.ui.canvas.drawPrimitive
  */
 object ShareImageRenderer {
 
-    /** 画布底色，与 DrawingCanvas 的 `Color(0xFFF0F0F0)` 保持一致。 */
-    private const val CANVAS_BG = 0xFFF0F0F0.toInt()
+    /**
+     * 画布底色：**纯白**（设计约定 2026-12-10：导出图进文档/打印，背景必须是纯白）。
+     * 屏幕画布 DrawingCanvas 仍是 0xFFF0F0F0 浅灰——导出与屏幕**刻意不同色**，
+     * 不要再"对齐画布色"改回去；F0F0F0 放进纯白文档能看出色差。
+     */
+    private const val CANVAS_BG = 0xFFFFFFFF.toInt()
 
     /**
      * @param world 选区在**世界坐标**下的矩形（用 ShareFrameGeometry.toWorld 换算）

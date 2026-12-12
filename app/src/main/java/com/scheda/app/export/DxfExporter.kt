@@ -318,7 +318,7 @@ object DxfExporter {
                 base["points"] = p.points.map { listOf(it.x, it.y) }
                 base["isClosed"] = p.isClosed
                 // 尖角索引必须一起交给 Python：画布按它决定"直边 vs 平滑"，
-                // 漏了它矩形/门扇的直边会被写成三次样条、鼓成弧（2026-11-11 实锤）
+                // 漏了它矩形/门扇的直边会被写成三次样条、鼓成弧（实测）
                 base["sharpCorners"] = p.sharpCorners.toList()
             }
             is DrawingPrimitive.RectanglePrimitive -> {

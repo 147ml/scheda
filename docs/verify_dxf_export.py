@@ -3,7 +3,7 @@
 """
 verify_dxf_export.py — DXF 导出逻辑的本地模拟验证脚本（配合 pip 安装的 ezdxf 运行）。
 
-验证范围（对应本次修复的三个问题）：
+验证范围：
   1. 区间数字朝向纯函数（Kotlin RangeLabelLayout）的输出 → 预计算 textLayout 写入 JSON，
      Python 端直接消费，校验 DXF TEXT 旋转角/对齐（组 72/73=MIDDLE_CENTER、第二对齐点组 11）
      符合竖屏/横屏预期，与画布渲染一致。

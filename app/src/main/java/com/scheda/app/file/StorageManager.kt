@@ -37,6 +37,12 @@ class StorageManager(context: Context) {
     private val gson: Gson = GsonBuilder().create()
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
+    // 块库缓存（2026-12-09）：块文件只在保存/删除块时变化，
+    // 每次打开图纸都重读并解析全部 .block 是纯浪费。
+    // 签名 = 块目录路径 + 每个 .block 的 name/size/lastModified；签名不变直接返回缓存副本。
+    @Volatile private var cachedBlocks: List<SerializableBlockDef>? = null
+    @Volatile private var cachedSignature: String? = null
+
     // ═══════════════════════════════════════════════════════
     //  状态
     // ═══════════════════════════════════════════════════════
@@ -253,6 +259,7 @@ class StorageManager(context: Context) {
         val file = File(dir, "${bd.id}.block")
         return try {
             file.writeText(gson.toJson(bd), Charsets.UTF_8)
+            invalidateBlockCache()
             true
         } catch (e: Exception) {
             android.util.Log.e(TAG, "保存块文件失败: ${e.message}")
@@ -263,13 +270,19 @@ class StorageManager(context: Context) {
     fun deleteBlockFile(blockId: String): Boolean {
         val dir = getBlocksDir() ?: return false
         val file = File(dir, "${blockId}.block")
-        return file.exists() && file.delete()
+        val deleted = file.exists() && file.delete()
+        if (deleted) invalidateBlockCache()
+        return deleted
     }
 
     fun loadAllBlockFiles(): List<SerializableBlockDef> {
         val dir = getBlocksDir() ?: return emptyList()
         val files = dir.listFiles { f -> f.isFile && f.name.endsWith(".block") } ?: return emptyList()
-        return files.mapNotNull { f ->
+        val signature = blockSignature(dir, files)
+        val cached = cachedBlocks
+        if (cached != null && signature == cachedSignature) return cached.toList()
+
+        val loaded = files.sortedBy { it.name }.mapNotNull { f ->
             try {
                 gson.fromJson(f.readText(Charsets.UTF_8), SerializableBlockDef::class.java)
             } catch (e: Exception) {
@@ -277,6 +290,24 @@ class StorageManager(context: Context) {
                 null
             }
         }
+        // 先发布内容、再发布签名：并发读者看到新签名时，对应内容一定已经就绪。
+        cachedBlocks = loaded
+        cachedSignature = signature
+        // 返回副本，防止调用方增删元素污染缓存
+        return loaded.toList()
+    }
+
+    /** 块目录签名：目录路径 + 文件名/大小/修改时间，任一块变化都会失配。 */
+    private fun blockSignature(dir: File, files: Array<File>): String = buildString {
+        append(dir.absolutePath)
+        for (f in files.sortedBy { it.name }) {
+            append('|').append(f.name).append(':').append(f.length()).append(':').append(f.lastModified())
+        }
+    }
+
+    private fun invalidateBlockCache() {
+        cachedBlocks = null
+        cachedSignature = null
     }
 
     // ═══════════════════════════════════════════════════════

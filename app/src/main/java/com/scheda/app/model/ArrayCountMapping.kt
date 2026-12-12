@@ -6,7 +6,7 @@ import kotlin.math.max
 /**
  * 阵列数量手柄的「手指位置 → 数量/方向」映射（纯函数，便于单测与仿真对拍）。
  *
- * 口径（2026-11-20 定案，与 ArrayOverlay 原有几何语义一致）：
+ * 口径（与 ArrayOverlay 原有几何语义一致）：
  *  - 正向域（finger > max）：n = 1 + ceil((finger - max) / cell)，起手点恒等；刚出边缘即 2；
  *  - 反向域（finger < flip = min + max(0, base - flipCap)）：n = 1 + ceil((min - finger) / cell)，
  *    d <= 0（大图形提前翻转）时取 2；方向转为 -1；

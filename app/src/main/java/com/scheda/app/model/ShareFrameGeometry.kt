@@ -228,6 +228,34 @@ object ShareFrameGeometry {
     }
 
     /**
+     * 导出分辨率基准：让图纸里"主流最小字"在导出图上有 [targetFontPx] 像素高。
+     *
+     * 只用图纸的**字号集合**算，与当前视角/选区无关（选区只决定导出范围大小）。
+     * 字号口径：字高 = fontSize × 1.3（见 TextPrimitive 绘制），故 ppw = targetFontPx / (baseFont × 1.3)。
+     *
+     * [fontSizes] 传整张图纸所有文字图元的 fontSize（世界单位，>0）。
+     * 稳健分位而非严格最小值：先剔除 < 中位数/10 的离群小字（个别录入异常不该把
+     * 整图分辨率拖到 OOM），再取剩余的 p5 分位作基准；实测样本剔除 1 个 3.66 后基准 622。
+     * 返回 null 表示无有效文字，调用方回退到固定 ppw 口径。
+     */
+    fun fontBasedPxPerWorld(
+        fontSizes: List<Float>,
+        targetFontPx: Float = 24f,
+        lowPercentile: Float = 0.05f,
+    ): Float? {
+        val valid = fontSizes.filter { it.isFinite() && it > 0f }.sorted()
+        if (valid.isEmpty()) return null
+        val median = valid[valid.size / 2]
+        val cutoff = median / 10f
+        val robust = if (cutoff > 0f) valid.filter { it >= cutoff } else valid
+        if (robust.isEmpty()) return null
+        val idx = (robust.size * lowPercentile.coerceIn(0f, 1f)).toInt().coerceIn(0, robust.size - 1)
+        val base = robust[idx]
+        if (base <= 0f) return null
+        return targetFontPx / (base * 1.3f)
+    }
+
+    /**
      * 按选区屏幕尺寸算位图倍数（旧口径，依赖当前缩放；导出不再使用，保留供兼容）。
      */
     fun bitmapSize(rect: Rect, scale: Float, maxSide: Int): Pair<Int, Int>? {

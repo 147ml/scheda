@@ -328,7 +328,11 @@ fun DrawingCanvas(
                 // Current drawing preview
                 currentPrimitive?.let { cp ->
                     if (cp.layerId in visibleLayerIds) {
-                        drawPrimitive(cp, 0.6f, globalLineScale * cp.lineScaleFactor, blockDefs)
+                        // screenScale：正在画的实时预览也要有屏幕线宽兜底（与已提交图元同一下限）。
+                        // 不传的话线宽按世界单位算，大图纸（画布缩到 0.0003~0.05）下只有零点零几像素，
+                        // 比待确认预览和确认后的图元都细得多、且 0.6 半透明看着发虚（2026-12-10 修）。
+                        drawPrimitive(cp, 0.6f, globalLineScale * cp.lineScaleFactor, blockDefs,
+                            screenScale = canvasScale)
                     }
                 }
 
