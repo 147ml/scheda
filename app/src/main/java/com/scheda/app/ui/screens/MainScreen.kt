@@ -674,9 +674,9 @@ private fun BoxScope.GlassTopBar(
                 DropdownMenuRow("图片", Icons.Outlined.Image) {
                     moreExpanded = false; shareSubmenu = false; vm.enterImageManage()
                 }
-                // 「分享」只切到子菜单，主菜单保持展开（两个槽同屏）
+                // 「分享」切换子菜单：点一次打开、再点一次关闭（设计约定）
                 DropdownMenuRow("分享", Icons.Outlined.Share, trailing = Icons.Outlined.ChevronRight) {
-                    shareSubmenu = true
+                    shareSubmenu = !shareSubmenu
                 }
             }
             // 分享子菜单：DXF 文件（原有行为） / 图片（框选导出 PNG）
