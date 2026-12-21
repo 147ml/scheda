@@ -42,14 +42,13 @@ import com.kyant.backdrop.effects.lens
 import com.kyant.backdrop.effects.vibrancy
 import com.kyant.backdrop.highlight.Highlight
 import com.kyant.backdrop.highlight.HighlightStyle
+import com.scheda.app.ui.theme.LocalSchedaColors
 
 /**
  * 统一液态玻璃口径：
- * vibrancy + blur(2dp) + lens(12, 24) + 膜 0x0AFFFFFF。
+ * vibrancy + blur(2dp) + lens(12, 24) + 膜色（取自色板，见 SchedaColors.glassTint）。
  * 改观感只动这几个参数，别在调用点各写一套。
  */
-val GlassTint = Color(0x0AFFFFFF)
-val GlassFallback = Color(0xFF2A2A2A)
 
 /**
  * 边缘光统一口径：
@@ -84,26 +83,33 @@ fun glassToolbarInset(): androidx.compose.ui.unit.Dp {
 fun Modifier.glassSurface(
     backdrop: Backdrop?,
     shape: Shape = RoundedCornerShape(16.dp),
-    tint: Color = GlassTint,
-    fallback: Color = GlassFallback,
+    tint: Color = Color.Unspecified,
+    fallback: Color = Color.Unspecified,
     layerBlock: (androidx.compose.ui.graphics.GraphicsLayerScope.() -> Unit)? = null,
     tintBrush: androidx.compose.ui.graphics.Brush? = null,
-): Modifier = if (backdrop != null) {
-    this.drawBackdrop(
-        backdrop = backdrop,
-        shape = { shape },
-        effects = {
-            vibrancy()
-            blur(2.dp.toPx())
-            lens(12.dp.toPx(), 24.dp.toPx())
-        },
-        highlight = { glassHighlight() },
-        onDrawSurface = { if (tintBrush != null) drawRect(tintBrush) else drawRect(tint) },
-        layerBlock = layerBlock,
-    )
-} else {
-    val base = if (layerBlock != null) this.graphicsLayer(layerBlock) else this
-    base.background(fallback, shape)
+): Modifier {
+    // 不传膜色 / 回退色时跟色板：深色下是 20% 白雾面膜 + 卡片色回退底。
+    // 浮在白纸画布上的面（工具栏 / 状态栏 / 顶栏）另传 glassTintPaper，那里要近乎不透明的深色膜。
+    val colors = LocalSchedaColors.current
+    val film = if (tint == Color.Unspecified) colors.glassTint else tint
+    val solid = if (fallback == Color.Unspecified) colors.glassFallback else fallback
+    return if (backdrop != null) {
+        this.drawBackdrop(
+            backdrop = backdrop,
+            shape = { shape },
+            effects = {
+                vibrancy()
+                blur(2.dp.toPx())
+                lens(12.dp.toPx(), 24.dp.toPx())
+            },
+            highlight = { glassHighlight() },
+            onDrawSurface = { if (tintBrush != null) drawRect(tintBrush) else drawRect(film) },
+            layerBlock = layerBlock,
+        )
+    } else {
+        val base = if (layerBlock != null) this.graphicsLayer(layerBlock) else this
+        base.background(solid, shape)
+    }
 }
 
 /**
@@ -152,26 +158,6 @@ fun Modifier.glassLook(
     .clip(shape)
     .background(tint, shape)
     .border(1.dp, borderColor, shape)
-
-/**
- * 玻璃面上的前景色映射：亮玻璃上原来用白色/浅灰的文字图标改深色，保证可读性。
- * glass=false 时原样返回（保持原深底配色）。
- */
-fun glassAdapt(c: Color, glass: Boolean): Color {
-    if (!glass) return c
-    return when (c) {
-        Color.White, Color(0xFFFFFFFF) -> Color(0xFF2A2A2A)
-        Color(0xFFF0F0F0), Color(0xFFD6D6D6) -> Color(0xFF555555)
-        Color(0xFFCCCCCC) -> Color(0xFF555555)
-        Color(0xFFAAAAAA) -> Color(0xFF777777)
-        Color(0xFF64B5F6) -> Color(0xFF1565C0)
-        Color(0xFF4B9CD3) -> Color(0xFF0D6EA8)
-        Color(0xFFFF6B6B) -> Color(0xFFD32F2F)
-        Color(0xFFD34B4B) -> Color(0xFFC62828)
-        Color(0xFF4CAF50) -> Color(0xFF2E7D32)
-        else -> c
-    }
-}
 
 // ───────────────────────── 彩虹描边（选中标记） ─────────────────────────
 

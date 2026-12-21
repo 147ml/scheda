@@ -88,4 +88,18 @@ class LineAxisLockTest {
         assertEquals(15f, p[0], eps)
         assertEquals(5f, p[1], eps)
     }
+
+    /** 大图缩到最小画布缩放（0.0003）时按真实缩放折算，仍沿用旧 0.01 下限会慢 33 倍 */
+    @Test
+    fun tinyCanvasScaleProjectsWithTrueScale() {
+        val axis = LineAxisLock.axisUnit(0f, 10f, 0f, 110f)
+        val p = LineAxisLock.project(
+            baseX = 0f, baseY = 10f,
+            axisX = axis[0], axisY = axis[1],
+            accScreenX = 0f, accScreenY = 3f,
+            canvasScale = 0.0003f
+        )
+        assertEquals(0f, p[0], eps)
+        assertEquals(10010f, p[1], 0.5f)
+    }
 }

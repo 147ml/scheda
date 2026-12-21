@@ -38,7 +38,9 @@ import com.scheda.app.model.BlockDef
 import com.scheda.app.model.DrawingPrimitive
 import com.scheda.app.model.LineStyle
 import com.scheda.app.model.LineType
+import com.scheda.app.model.NumberLabelLayout
 import com.scheda.app.model.Point2D
+import com.scheda.app.ui.theme.LocalSchedaColors
 
 /**
  * Array preview overlay with ghost elements and draggable handles for spacing and count.
@@ -76,6 +78,7 @@ fun ArrayOverlay(
     blockDefs: List<BlockDef> = emptyList(),
     modifier: Modifier = Modifier
 ) {
+    val darkCanvas = LocalSchedaColors.current.dark
     if (rows <= 0 || cols <= 0) return
     val density = LocalDensity.current
     val handleSize = 36.dp
@@ -127,7 +130,8 @@ fun ArrayOverlay(
     Box(modifier = modifier.fillMaxSize()) {
         // Ghost preview canvas
         Canvas(modifier = Modifier.fillMaxSize()) {
-            val ghostColor = Color(0x804B9CD3)
+            // 深色画布下固定半透明蓝太暗，换成更亮的浅蓝；浅色保持原色
+            val ghostColor = if (darkCanvas) Color(0xAA90CAF9) else Color(0x804B9CD3)
             val ghostAlpha = 0.35f
             // Draw ghost primitives for each array position
             for (r in 0 until rows) {
@@ -224,16 +228,32 @@ fun ArrayOverlay(
                             }
                             is DrawingPrimitive.NumberLabelPrimitive -> {
                                 val sc = worldToScreen(prim.x + dx, prim.y + dy)
+                                val fsRaw = prim.fontSize * canvasScale
+                                val fs = NumberLabelLayout.visibleFontSize(fsRaw, prim.circled, 1f)
                                 val p = Paint().apply {
                                     typeface = Typeface.DEFAULT_BOLD; isAntiAlias = true
                                     textAlign = Paint.Align.CENTER
-                                    textSize = prim.fontSize * canvasScale
+                                    textSize = fs * NumberLabelLayout.TEXT_SIZE_FACTOR
                                     color = ghostColor.toArgb()
                                 }
                                 val nc = drawContext.canvas.nativeCanvas
                                 nc.save(); nc.translate(sc.x, sc.y)
                                 nc.rotate(prim.rotation * 180f / kotlin.math.PI.toFloat())
-                                nc.drawText(prim.value.toString(), 0f, p.fontMetrics.descent * 0.3f, p)
+                                if (prim.circled) {
+                                    // 与主画布一致：外圈圆心对齐文字视觉中心，圈线按屏幕像素兜底并限制相对半径
+                                    val textWidth = p.measureText(prim.value.toString())
+                                    val radius = NumberLabelLayout.ringRadius(textWidth, fs)
+                                    val circlePaint = Paint().apply {
+                                        color = ghostColor.toArgb()
+                                        style = Paint.Style.STROKE
+                                        strokeWidth = NumberLabelLayout.ringStrokeWidthPx(
+                                            maxOf(prim.strokeWidth * globalLineScale, 1f), radius
+                                        )
+                                        isAntiAlias = true
+                                    }
+                                    nc.drawCircle(0f, -fs * NumberLabelLayout.RING_CENTER_OFFSET, radius, circlePaint)
+                                }
+                                nc.drawText(prim.value.toString(), 0f, fs * NumberLabelLayout.TEXT_BASELINE_OFFSET, p)
                                 nc.restore()
                             }
                             is DrawingPrimitive.RangeLabelPrimitive -> {
@@ -272,8 +292,10 @@ fun ArrayOverlay(
                                         alpha = ghostAlpha,
                                         refStrokeWidth = prim.strokeWidth,
                                         strokeFloorScale = 1f / absS,
+                                        screenScale = abs(prim.scale * canvasScale),
                                         flipX = prim.flipX,
-                                        flipY = prim.flipY
+                                        flipY = prim.flipY,
+                                        dark = darkCanvas
                                     )
                                 } else {
                                     // 定义缺失：小叉占位（原行为）
@@ -289,7 +311,6 @@ fun ArrayOverlay(
 
             // Handle visuals — 三角指向手柄：蓝填充 + 白描边 + 投影，
             // 方向跟随阵列朝向（反向阵列时三角自动镜像）；数量手柄内部带加号
-            val handleBlue = Color(0xFF4B9CD3)
             val triH = with(density) { 13.dp.toPx() }   // 三角形半长（尖端方向）
             val triW = with(density) { 11.dp.toPx() }   // 三角形半宽（底边方向）
 
@@ -304,11 +325,14 @@ fun ArrayOverlay(
                     close()
                 }
                 drawPath(build(1.5f), Color(0x33000000))  // 投影
-                // 彩色玻璃：尖端高光 → 底边实色（透明度压低压实，保证可读）
+                // 彩色玻璃：尖端高光 → 底边实色（透明度压低压实，保证可读）；
+                // 深色画布下白膜会显白，换成深蓝→亮蓝实色渐变，保持手柄是深色且白加号清晰
                 drawPath(build(0f), androidx.compose.ui.graphics.Brush.linearGradient(
-                    colors = listOf(Color(0xE6FFFFFF), Color(0xF24B9CD3)),
+                    colors = if (darkCanvas) listOf(Color(0xFF1976D2), Color(0xFF0D47A1))
+                             else listOf(Color(0xE6FFFFFF), Color(0xF24B9CD3)),
                     start = Offset(tipX, tipY), end = Offset(bx, by)))
-                drawPath(build(0f), Color(0x99FFFFFF), style = Stroke(width = 1.5f, join = StrokeJoin.Round))
+                drawPath(build(0f), if (darkCanvas) Color(0xCCFFFFFF) else Color(0x99FFFFFF),
+                    style = Stroke(width = 1.5f, join = StrokeJoin.Round))
                 if (plus) {
                     // 质心处画白色小加号
                     val cxp = (tipX + 2 * bx) / 3f; val cyp = (tipY + 2 * by) / 3f

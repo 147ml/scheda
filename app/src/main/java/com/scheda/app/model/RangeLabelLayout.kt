@@ -47,33 +47,129 @@ object RangeLabelLayout {
     /** 90°（弧度），横屏旋转偏移量（仅供生成新图元时使用，渲染路径不再消费）。 */
     val PI_HALF: Float = (PI / 2).toFloat()
 
-    /** 区间箭线的屏幕最小可见宽度（px）：缩小到 1px 以下时线条会消失。 */
+    /**
+     * 默认字号（[REFERENCE_FONT_SCREEN_PX] = 30px）下区间箭线的屏幕最小可见宽度（px）。
+     * 字号被缩到更小时下限随可见字号收窄（见 [strokeFloorScreenPx]），避免箭线相对数字变粗；
+     * 放大时仍以本值封顶（放大后的原始线宽由缩放本身变粗，不需要下限再抬）。
+     */
     const val MIN_ARROW_STROKE_PX = 2f
-    /** 箭头两翼的屏幕最小可见长度（px）：太短时箭头退化成一个点。 */
+    /**
+     * 默认字号（30px）下箭头两翼的屏幕最小可见长度（px）。
+     * 旧实现把它当固定值套在所有缩放下：字号下限 11px 时翼长仍是 10px，
+     * 翼长几乎追平数字、翼尖（×√2 后 14px）甚至比数字还长。现改为随可见字号收窄（见 [wingFloorScreenPx]）。
+     */
     const val MIN_ARROW_WING_PX = 10f
     /** 两端数字的屏幕最小可见字号（px）：大画布缩小时仍要能读数。 */
     const val MIN_ARROW_FONT_PX = 11f
+    /** 翼长/线宽屏幕下限的参考字号（px），对应 [DrawingPrimitive.RangeLabelPrimitive.fontSize] 默认 30。 */
+    const val REFERENCE_FONT_SCREEN_PX = 30f
+    /** 极小时箭线仍保留的屏幕最小线宽（px）：低于 1px 会发虚消失。 */
+    const val MIN_VISIBLE_STROKE_PX = 1f
+
+    private fun safeScale(screenScale: Float): Float =
+        if (screenScale.isFinite() && screenScale > 0f) screenScale else 1f
 
     /**
      * 把世界单位尺寸按屏幕像素下限兜底。
      * 用 max 而不是阈值切换：缩放跨过临界点时不会断崖跳变，正常缩放完全不改原值。
      */
     fun visibleSize(worldSize: Float, screenScale: Float, minScreenPx: Float): Float {
-        val s = if (screenScale.isFinite() && screenScale > 0f) screenScale else 1f
+        val s = safeScale(screenScale)
         return maxOf(worldSize, minScreenPx / s)
     }
 
-    /** 箭线宽度：世界值 `base * strokeScale`，缩得太细时抬到屏幕 [MIN_ARROW_STROKE_PX]。 */
-    fun visibleStrokeWidth(baseWorld: Float, strokeScale: Float, screenScale: Float): Float =
-        visibleSize(baseWorld * strokeScale, screenScale, MIN_ARROW_STROKE_PX)
+    /** 可见字号（屏幕 px）= max(世界字号 × 缩放, [MIN_ARROW_FONT_PX])。 */
+    fun visibleFontScreenPx(worldFontSize: Float, screenScale: Float): Float =
+        visibleSize(worldFontSize, screenScale, MIN_ARROW_FONT_PX) * safeScale(screenScale)
 
-    /** 箭头翼长：缩得太短时抬到屏幕 [MIN_ARROW_WING_PX]。 */
+    /**
+     * 字号撞到屏幕下限时的整体放大系数 k（>= 1）。
+     *
+     * 正常/放大缩放（世界字号 × 缩放 ≥ [MIN_ARROW_FONT_PX]）时 k = 1，渲染原样；
+     * 字号被抬到最小屏幕字号时 k > 1，箭线半长与文字锚点必须同乘 k，
+     * 让整个区间标注（数字 + 箭线 + 箭头）保持原始比例，而不是只放大数字、箭头留在原世界尺寸。
+     */
+    fun visibilityScale(worldFontSize: Float, screenScale: Float): Float {
+        val s = safeScale(screenScale)
+        val world = if (worldFontSize.isFinite() && worldFontSize > 0f) worldFontSize else return 1f
+        val screen = world * s
+        if (!screen.isFinite() || screen <= 0f) return 1f
+        return maxOf(1f, MIN_ARROW_FONT_PX / screen)
+    }
+
+    /**
+     * 箭头翼长的屏幕下限（px）：旧实现固定 10px，与字号下限 11px 几乎等长；
+     * 现在按可见字号占默认字号的比例收窄，并仍以旧 10px 封顶：
+     * - 可见字号 ≥ 30px（正常/放大）：仍为 10px，视觉不变；
+     * - 可见字号 11px（缩小触底）：约 3.67px，与 11px 数字保持默认 10/30 ≈ 1/3 的翼/字比。
+     */
+    fun wingFloorScreenPx(visibleFontScreenPx: Float): Float {
+        val f = if (visibleFontScreenPx.isFinite() && visibleFontScreenPx > 0f) visibleFontScreenPx else 0f
+        return minOf(MIN_ARROW_WING_PX, f * MIN_ARROW_WING_PX / REFERENCE_FONT_SCREEN_PX)
+    }
+
+    /**
+     * 箭线线宽的屏幕下限（px）：按可见字号占默认字号的比例收窄，夹在 [MIN_VISIBLE_STROKE_PX]
+     * 与旧 [MIN_ARROW_STROKE_PX] 之间。可见字号 ≥ 30px 时仍为 2px（正常/放大视觉不变），
+     * 11px 时约 1px，避免 2px 线宽相对 11px 数字显得又粗又笨。
+     */
+    fun strokeFloorScreenPx(visibleFontScreenPx: Float): Float {
+        val f = if (visibleFontScreenPx.isFinite() && visibleFontScreenPx > 0f) visibleFontScreenPx else 0f
+        val proportional = f * MIN_ARROW_STROKE_PX / REFERENCE_FONT_SCREEN_PX
+        return maxOf(MIN_VISIBLE_STROKE_PX, minOf(MIN_ARROW_STROKE_PX, proportional))
+    }
+
+    /**
+     * 箭线宽度（当前坐标系单位）：世界值 `base * strokeScale`，
+     * 下限由可见字号决定（[strokeFloorScreenPx]），随字号同比收窄。
+     * [visibleFontWorld] 为当前坐标系下的可见字号（已经过 [visibleFontSize] 兜底）。
+     */
+    fun visibleStrokeWidth(
+        baseWorld: Float,
+        strokeScale: Float,
+        visibleFontWorld: Float,
+        screenScale: Float
+    ): Float {
+        val s = safeScale(screenScale)
+        return maxOf(baseWorld * strokeScale, strokeFloorScreenPx(visibleFontWorld * s) / s)
+    }
+
+    /**
+     * 兼容旧调用口径（未显式传可见字号，按默认 30 字号估算下限）；
+     * 渲染路径请用带 [visibleFontWorld] 的重载，才能让下限跟随实际字号收窄。
+     */
+    fun visibleStrokeWidth(baseWorld: Float, strokeScale: Float, screenScale: Float): Float =
+        visibleStrokeWidth(
+            baseWorld, strokeScale,
+            visibleFontSize(REFERENCE_FONT_SCREEN_PX, screenScale), screenScale
+        )
+
+    /**
+     * 箭头翼长（当前坐标系单位）：原始翼长（世界值）与随可见字号收窄的屏幕下限取大。
+     * [visibleFontWorld] 为当前坐标系下的可见字号（已经过 [visibleFontSize] 兜底）。
+     */
+    fun visibleWingLength(worldWing: Float, visibleFontWorld: Float, screenScale: Float): Float {
+        val s = safeScale(screenScale)
+        return maxOf(worldWing, wingFloorScreenPx(visibleFontWorld * s) / s)
+    }
+
+    /** 兼容旧调用口径（未显式传可见字号，按默认 30 字号估算下限）。 */
     fun visibleWingLength(worldWing: Float, screenScale: Float): Float =
-        visibleSize(worldWing, screenScale, MIN_ARROW_WING_PX)
+        visibleWingLength(
+            worldWing,
+            visibleFontSize(REFERENCE_FONT_SCREEN_PX, screenScale), screenScale
+        )
 
     /** 区间数字字号：缩得太小时抬到屏幕 [MIN_ARROW_FONT_PX]。 */
     fun visibleFontSize(worldFontSize: Float, screenScale: Float): Float =
         visibleSize(worldFontSize, screenScale, MIN_ARROW_FONT_PX)
+
+    /**
+     * 箭头半长（当前坐标系单位）：字号撞屏幕下限时与字号同乘 [visibilityScale]，
+     * 保证箭线/文字锚点与数字保持原始比例（正常/放大缩放 k = 1 原样）。
+     */
+    fun visibleArrowHalfLength(arrowSpan: Float, worldFontSize: Float, screenScale: Float): Float =
+        arrowHalfLength(arrowSpan) * visibilityScale(worldFontSize, screenScale)
 
     /** 两端数字绘制角：false = 朝下（正向，0），true = 朝左（+90°，屏幕顺时针）。 */
     fun numberAngleFor(numbersFaceLeft: Boolean): Float = if (numbersFaceLeft) PI_HALF else 0f
@@ -108,6 +204,9 @@ object RangeLabelLayout {
      * @param arrowSpan      箭线跨度倍率。
      * @param reversed       是否反向（起始/结束端互换、箭头朝起始端）。
      * @param numberAngle    两端数字绘制角（弧度，屏幕顺时针为正）；0 = 朝下/正向，π/2 = 朝左。
+     * @param halfLength     箭线半长（当前坐标系单位）；默认由 [arrowHalfLength] 从 [arrowSpan] 推出
+     *                       （DXF 导出走默认值，世界几何不变）。画布/预览在字号触发屏幕下限时
+     *                       传入按 [visibilityScale] 放大后的半长，文字锚点随箭线同比外移。
      */
     fun compute(
         storedRotation: Float,
@@ -116,9 +215,10 @@ object RangeLabelLayout {
         fontSize: Float,
         arrowSpan: Float,
         reversed: Boolean = false,
-        numberAngle: Float = 0f
+        numberAngle: Float = 0f,
+        halfLength: Float = arrowHalfLength(arrowSpan)
     ): RangeLabelLayoutInfo {
-        val half = arrowHalfLength(arrowSpan)
+        val half = halfLength
         val d = half + fontSize
         val arrowA = arrowAngle(storedRotation)
         val textA = numberAngle

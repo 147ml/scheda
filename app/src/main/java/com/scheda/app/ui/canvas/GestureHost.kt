@@ -18,7 +18,9 @@ import com.scheda.app.model.PendingEdit
 import com.scheda.app.model.Point2D
 import com.scheda.app.model.ReferenceImage
 import com.scheda.app.model.SelectionState
+import com.scheda.app.model.StretchOps
 import com.scheda.app.model.ToolType
+import com.scheda.app.model.TrimExtendPreview
 import com.kyant.backdrop.backdrops.LayerBackdrop
 import com.kyant.backdrop.backdrops.layerBackdrop
 
@@ -49,6 +51,8 @@ fun GestureHost(
     currentLineStyle: LineStyle,
     selectedIndices: Set<Int> = emptySet(),
     isTransforming: Boolean = false,
+    trimExtendPreview: TrimExtendPreview? = null,
+    stretchTargets: List<StretchOps.Target> = emptyList(),
     globalLineScale: Float = 1f,
     blockDefs: List<BlockDef> = emptyList(),
     images: List<ReferenceImage> = emptyList(),
@@ -80,6 +84,8 @@ fun GestureHost(
     // ── Selection params ──
     selection: SelectionState? = null,
     onMoveSelected: (Float, Float) -> Unit = { _, _ -> },
+    /** 选择框体点击（屏幕坐标）：块编辑器用于在框内继续点选/切换图元 */
+    onSelectionBodyTap: ((Offset) -> Unit)? = null,
     onRotateSelected: (Float) -> Unit = {},
     onScaleSelected: (Float, Float) -> Unit = { _, _ -> },
     onRectMidpointDrag: ((index: Int, r: Float) -> Unit)? = null,
@@ -126,6 +132,8 @@ fun GestureHost(
                 currentLineStyle = currentLineStyle,
                 selectedIndices = selectedIndices,
                 isTransforming = isTransforming,
+                trimExtendPreview = trimExtendPreview,
+                stretchTargets = stretchTargets,
                 globalLineScale = globalLineScale,
                 blockDefs = blockDefs,
                 images = images,
@@ -162,6 +170,7 @@ fun GestureHost(
             currentFontSize = currentFontSize,
             selection = selection,
             onMoveSelected = onMoveSelected,
+            onSelectionBodyTap = onSelectionBodyTap,
             onRotateSelected = onRotateSelected,
             onScaleSelected = onScaleSelected,
             onRectMidpointDrag = onRectMidpointDrag,

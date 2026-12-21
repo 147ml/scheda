@@ -8,6 +8,7 @@ import android.provider.DocumentsContract
 import android.provider.Settings
 import com.google.gson.Gson
 import com.google.gson.GsonBuilder
+import com.google.gson.stream.JsonReader
 import com.scheda.app.model.SchedaDocument
 import com.scheda.app.model.SerializableBlockDef
 import java.io.File
@@ -22,6 +23,8 @@ import java.io.OutputStreamWriter
  */
 class StorageManager(context: Context) {
     val context: Context = context.applicationContext
+    /** 打开用二进制快照缓存（App 私有 filesDir/opencache，不进用户图纸目录）。 */
+    val openCache: OpenCacheStore = OpenCacheStore(File(this.context.filesDir, "opencache"))
 
     companion object {
         private const val PREFS_NAME = "scheda_storage"
@@ -148,21 +151,39 @@ class StorageManager(context: Context) {
     fun loadDocument(name: String): SchedaDocument? {
         val r = getRoot() ?: return null
         val file = findFile(r, name) ?: return null
+        return loadDocument(file)
+    }
+
+    /** 直接从 File 加载文档（打开路径：跳过撤销历史字段，历史由后台单独补读）。 */
+    fun loadDocument(file: File): SchedaDocument? {
         return try {
-            gson.fromJson(file.readText(Charsets.UTF_8), SchedaDocument::class.java)
+            file.bufferedReader(Charsets.UTF_8).use { reader ->
+                DocumentJsonParser.parseDocument(gson, JsonReader(reader))
+            }
         } catch (e: Exception) {
             android.util.Log.e(TAG, "加载文件失败: ${e.message}")
             null
         }
     }
 
-    /** 直接从 File 加载文档 */
-    fun loadDocument(file: File): SchedaDocument? {
+    /** 后台补读撤销历史（只解析 undoHistory / undoHistoryV2，其余字段跳过）。 */
+    fun loadUndoHistory(file: File): UndoHistoryLoadResult {
         return try {
-            gson.fromJson(file.readText(Charsets.UTF_8), SchedaDocument::class.java)
+            file.bufferedReader(Charsets.UTF_8).use { reader ->
+                UndoHistoryLoadResult.Loaded(DocumentJsonParser.parseUndoHistory(gson, JsonReader(reader)))
+            }
         } catch (e: Exception) {
-            android.util.Log.e(TAG, "加载文件失败: ${e.message}")
-            null
+            android.util.Log.e(TAG, "补读撤销历史失败: ${e.message}")
+            UndoHistoryLoadResult.Failed(e.message)
+        }
+    }
+
+    /** 启动时清理已删除/改名源文件的孤儿快照缓存。 */
+    fun cleanupOpenCache() {
+        try {
+            openCache.cleanupOrphans()
+        } catch (e: Exception) {
+            android.util.Log.e(TAG, "清理打开缓存失败: ${e.message}")
         }
     }
 
@@ -210,7 +231,9 @@ class StorageManager(context: Context) {
     fun deleteFile(name: String): Boolean {
         val r = getRoot() ?: return false
         val file = findFile(r, name) ?: return false
-        return file.delete()
+        val deleted = file.delete()
+        if (deleted) openCache.invalidateForPath(file.absoluteFile.absolutePath)
+        return deleted
     }
 
     /** 创建子文件夹 */

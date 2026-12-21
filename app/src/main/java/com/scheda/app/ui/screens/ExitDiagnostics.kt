@@ -33,6 +33,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
+import com.scheda.app.ui.theme.schedaDialogContainer
+import com.scheda.app.ui.theme.schedaDialogTitleColor
+import com.scheda.app.ui.theme.schedaDialogTextColor
+import com.scheda.app.ui.theme.schedaTextButtonColors
 import com.scheda.app.diagnostics.CrashRecorder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -65,6 +69,7 @@ fun ExitDiagnostics() {
     entries?.let { list ->
         AlertDialog(
             onDismissRequest = { entries = null },
+            containerColor = schedaDialogContainer(), titleContentColor = schedaDialogTitleColor(), textContentColor = schedaDialogTextColor(),
             title = { Text("上次异常记录（请截图反馈）", fontSize = 16.sp, fontWeight = FontWeight.Bold) },
             text = {
                 Column {
@@ -85,7 +90,7 @@ fun ExitDiagnostics() {
                                 TextButton(onClick = {
                                     if (file != null) shareCrashFile(ctx, file)
                                     else e.traceUri?.let { shareUri(ctx, it) }
-                                }) { Text(label, fontSize = 12.sp) }
+                                }, colors = schedaTextButtonColors()) { Text(label, fontSize = 12.sp) }
                             }
                         }
                     }
@@ -97,7 +102,7 @@ fun ExitDiagnostics() {
                     }
                 }
             },
-            confirmButton = { TextButton(onClick = { entries = null }) { Text("知道了") } }
+            confirmButton = { TextButton(onClick = { entries = null }, colors = schedaTextButtonColors()) { Text("知道了") } }
         )
     }
 }

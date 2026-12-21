@@ -430,6 +430,9 @@ internal const val FONT_SCREEN_MAX_PX = 600f
  */
 internal const val FONT_WORLD_MAX_ABS = 2_000_000f
 
+/** 世界字号绝对下限（与 [FONT_WORLD_MAX_ABS] 成对，ViewModel 写入时同口径 clamp）。 */
+internal const val FONT_WORLD_MIN_ABS = 1f
+
 /**
  * 屏幕高度意义上的合理字号区间（世界单位），**只作新建图元的安全网**，不是滑块交互范围。
  *
@@ -457,6 +460,67 @@ internal fun fontRangeAround(anchor: Float): ClosedFloatingPointRange<Float> {
     // 下限保护：字号为 0/极小（畸形文件）时不至于得到 0 宽区间
     val a = if (anchor.isFinite() && anchor > 1e-3f) anchor else 1f
     return (a / 10f)..(a * 10f)
+}
+
+/**
+ * 世界字号收口到 [FONT_WORLD_MIN_ABS]..[FONT_WORLD_MAX_ABS]。
+ *
+ * 与 ViewModel 写入时的 `coerceIn(1f, FONT_WORLD_MAX_ABS)` 同口径，供纯逻辑层与 UI 共用：
+ * NaN/过小归一到下限 1，超过上限（含 +Inf）归一到 2,000,000，其余原样返回。
+ */
+internal fun clampFontWorldSize(fontSize: Float): Float {
+    if (fontSize.isNaN()) return FONT_WORLD_MIN_ABS
+    return fontSize.coerceIn(FONT_WORLD_MIN_ABS, FONT_WORLD_MAX_ABS)
+}
+
+/**
+ * 字号滑块的取值范围：与 [blockScaleRangeAround] 同口径——先收口锚点，再把相对区间收口到
+ * 世界字号合法区间 [FONT_WORLD_MIN_ABS]..[FONT_WORLD_MAX_ABS]。
+ *
+ * [fontRangeAround] 本身不做绝对收口：锚点 > 20 万时上限（锚点×10）会超过 200 万，
+ * 滑轨对应区间会被写入侧 clamp 压死（拖到死区、显示与写入值不一致）；锚点 < 10 时下限 < 1 同理。
+ * 普通锚点（10..200000）收口后与原 [fontRangeAround] 完全一致。
+ */
+internal fun fontSliderRangeAround(anchor: Float): ClosedFloatingPointRange<Float> {
+    val a = clampFontWorldSize(anchor)
+    val raw = fontRangeAround(a)
+    return maxOf(FONT_WORLD_MIN_ABS, raw.start)..minOf(FONT_WORLD_MAX_ABS, raw.endInclusive)
+}
+
+/**
+ * 对数滑块：值 → 0..1 的位置（[CompactSlider] `logarithmic = true` 的 fraction 口径）。
+ *
+ * 公式 log10(value/lo) / log10(hi/lo)；范围非法（非有限、lo ≤ 0、hi ≤ lo）或值非法
+ * （非有限，含 NaN）安全返回 0，结果再 coerce 到 0..1。
+ */
+internal fun logSliderFraction(value: Float, range: ClosedFloatingPointRange<Float>): Float {
+    val lo = range.start
+    val hi = range.endInclusive
+    if (!lo.isFinite() || !hi.isFinite() || lo <= 0f || hi <= lo) return 0f
+    if (!value.isFinite()) return 0f
+    val span = kotlin.math.log10((hi / lo).toDouble())
+    if (!span.isFinite() || span <= 0.0) return 0f
+    val v = value.coerceIn(lo, hi)
+    val num = kotlin.math.log10((v / lo).toDouble())
+    val out = (num / span).toFloat()
+    return if (out.isFinite()) out.coerceIn(0f, 1f) else 0f
+}
+
+/**
+ * 对数滑块：[logSliderFraction] 的逆运算（fraction → 值）。
+ *
+ * 公式 lo × 10^(fraction × log10(hi/lo))，结果 coerceIn(lo, hi)；
+ * 范围非法时返回 lo，fraction 非法（NaN/±Inf）按 0 处理。
+ */
+internal fun logSliderValue(fraction: Float, range: ClosedFloatingPointRange<Float>): Float {
+    val lo = range.start
+    val hi = range.endInclusive
+    if (!lo.isFinite() || !hi.isFinite() || lo <= 0f || hi <= lo) return lo
+    val f = if (fraction.isFinite()) fraction.coerceIn(0f, 1f) else 0f
+    val span = kotlin.math.log10((hi / lo).toDouble())
+    if (!span.isFinite() || span <= 0.0) return lo
+    val v = (lo * Math.pow(10.0, f * span)).toFloat()
+    return if (v.isFinite()) v.coerceIn(lo, hi) else hi
 }
 
 /** 把「基准字号 × 缩放比例」收进相对区间——待确认/选中元素的实时预览用。 */

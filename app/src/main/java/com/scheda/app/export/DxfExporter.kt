@@ -269,6 +269,8 @@ object DxfExporter {
                     rotation = p.rotation + rot
                 )
             }
+            is DrawingPrimitive.FillRegionPrimitive ->
+                p.copy(contours = p.contours.map { ring -> ring.map { m.apply(it.x, it.y) } })
             else -> p
         }
     }

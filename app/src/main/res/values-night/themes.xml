@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 系统深色模式下的窗口底色：冷启动到 Compose 接管之前先用深色，避免先白一下再变深。
+         手动模式与系统相反时仍以这里为准闪一下，进界面后由 SchedaTheme 接管。 -->
+    <style name="Theme.Scheda" parent="android:Theme.Material.NoActionBar">
+        <item name="android:statusBarColor">#121212</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowBackground">#121212</item>
+    </style>
+</resources>

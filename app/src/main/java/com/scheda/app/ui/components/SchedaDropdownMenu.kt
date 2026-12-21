@@ -70,6 +70,7 @@ import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import com.kyant.backdrop.Backdrop
+import com.scheda.app.ui.theme.LocalSchedaColors
 import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 
@@ -204,6 +205,7 @@ private fun GlassMenuCard(
     val current = shown ?: return
     if (!ts.currentState && !ts.targetState) return
 
+    val c = LocalSchedaColors.current
     var menuSize by remember { mutableStateOf(IntSize.Zero) }
     var measuredOwner by remember { mutableStateOf<Any?>(null) }
     // 锚点持有 LayoutCoordinates 活引用，每次打开菜单时实时换算窗口矩形。
@@ -280,11 +282,11 @@ private fun GlassMenuCard(
             .glassSurface(
                 backdrop = backdrop,
                 shape = menuShape,
-                tint = Color(0x59FFFFFF),
+                tint = c.glassTintMenu,
                 fallback = current.fallbackColor,
                 layerBlock = layerBlock,
             )
-            .border(1.dp, Color(0x80FFFFFF), menuShape)
+            .border(1.dp, c.glassBorder, menuShape)
     ) {
         Column(current.contentModifier.fillMaxWidth(), content = current.content)
     }
@@ -323,15 +325,18 @@ fun BoxScope.SchedaDropdownMenu(
     onDismissRequest: () -> Unit,
     modifier: Modifier = Modifier,
     minWidth: Dp = 120.dp,
-    containerColor: Color = Color(0xF7FFFFFF),
+    /** 没捕获源时的回退底；不传跟色板 */
+    containerColor: Color = Color.Unspecified,
     shadowElevation: Dp = 4.dp,
     /** 右上角菜单传 true，让菜单右缘与“更多”按钮右缘对齐。 */
     alignEnd: Boolean = false,
     slot: GlassMenuSlot = GlassMenuSlot.PRIMARY,
     content: @Composable ColumnScope.() -> Unit
 ) {
+    val c = LocalSchedaColors.current
     val anchorCoords = remember { mutableStateOf<LayoutCoordinates?>(null) }
     val owner = remember { Any() }
+    val fallbackColor = if (containerColor == Color.Unspecified) c.surfaceMenu else containerColor
     // 闭包过期防护：内容/回调每帧取最新值，spec 本体只建一次
     val contentState = rememberUpdatedState(content)
     val dismissState = rememberUpdatedState(onDismissRequest)
@@ -342,12 +347,12 @@ fun BoxScope.SchedaDropdownMenu(
             .onGloballyPositioned { c -> anchorCoords.value = c }
     )
 
-    val spec = remember(owner) {
+    val spec = remember(owner, fallbackColor) {
         GlassMenuSpec(
             owner = owner,
             anchorCoords = anchorCoords,
             minWidth = minWidth,
-            fallbackColor = containerColor,
+            fallbackColor = fallbackColor,
             shadowElevation = shadowElevation,
             alignEnd = alignEnd,
             onDismissRequest = { dismissState.value() },

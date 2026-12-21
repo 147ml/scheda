@@ -39,10 +39,16 @@ import com.scheda.app.model.Layer
 import com.scheda.app.model.LineStyle
 import com.scheda.app.model.LineType
 import com.scheda.app.model.PendingEdit
+import com.scheda.app.model.NumberLabelLayout
 import com.scheda.app.model.Point2D
+import com.scheda.app.model.catmullRomControlPoints
 import com.scheda.app.model.RangeLabelLayout
 import com.scheda.app.model.ReferenceImage
+import com.scheda.app.model.StretchOps
 import com.scheda.app.model.ToolType
+import com.scheda.app.model.TrimExtendMode
+import com.scheda.app.model.TrimExtendPreview
+import com.scheda.app.ui.theme.LocalSchedaColors
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
@@ -79,6 +85,8 @@ fun DrawingCanvas(
     currentLineStyle: LineStyle,
     selectedIndices: Set<Int> = emptySet(),
     isTransforming: Boolean = false,
+    trimExtendPreview: TrimExtendPreview? = null,
+    stretchTargets: List<StretchOps.Target> = emptyList(),
     globalLineScale: Float = 1f,
     blockDefs: List<BlockDef> = emptyList(),
     images: List<ReferenceImage> = emptyList(),
@@ -97,6 +105,8 @@ fun DrawingCanvas(
     onTouchCancel: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val palette = LocalSchedaColors.current
+    val darkCanvas = palette.dark
     val scaleState = rememberUpdatedState(canvasScale)
     val offXState = rememberUpdatedState(canvasOffsetX)
     val offYState = rememberUpdatedState(canvasOffsetY)
@@ -135,7 +145,7 @@ fun DrawingCanvas(
             modifier = Modifier
                 .fillMaxSize()
                 .clipToBounds()
-                .background(Color(0xFFF0F0F0))
+                .background(palette.canvasBg)
                 .pointerInput(Unit) {
                     awaitPointerEventScope {
                         var isDrawing = false
@@ -273,7 +283,11 @@ fun DrawingCanvas(
                 val wt = -canvasOffsetY / canvasScale
                 val wr = wl + size.width / canvasScale
                 val wb = wt + size.height / canvasScale
-                drawGrid(canvasScale, wl, wt, wr, wb)
+                drawGrid(
+                    canvasScale, wl, wt, wr, wb,
+                    minorColor = palette.canvasGridMinor,
+                    majorColor = palette.canvasGridMajor
+                )
 
                 // 参考图片：网格之上、所有基元之下（恒最底层，不参与图层排序；
                 // 所属图层隐藏则跳过）。native drawBitmap + RectF 浮点目标避免取整抖动
@@ -322,7 +336,14 @@ fun DrawingCanvas(
                     if (origIdx in selectedIndices) {
                         drawSelectionGlow(primitive, canvasScale, compoundScale, blockDefs)
                     }
-                    drawPrimitive(primitive, 1f, compoundScale, blockDefs, screenScale = canvasScale)
+                    drawPrimitive(primitive, 1f, compoundScale, blockDefs,
+                        screenScale = canvasScale, dark = darkCanvas)
+                }
+
+                // S（拉伸）命令态：被框中顶点/局部的持续高亮（暖橙色光晕，画在本体之上）。
+                // 只遍历 stretchTargets 这几个图元，不扫描全画布；位置从当前 primitives 派生，拖动时自然跟随。
+                if (stretchTargets.isNotEmpty()) {
+                    drawStretchHighlight(StretchOps.highlight(primitives, stretchTargets), canvasScale)
                 }
 
                 // Current drawing preview
@@ -332,7 +353,7 @@ fun DrawingCanvas(
                         // 不传的话线宽按世界单位算，大图纸（画布缩到 0.0003~0.05）下只有零点零几像素，
                         // 比待确认预览和确认后的图元都细得多、且 0.6 半透明看着发虚（2026-12-10 修）。
                         drawPrimitive(cp, 0.6f, globalLineScale * cp.lineScaleFactor, blockDefs,
-                            screenScale = canvasScale)
+                            screenScale = canvasScale, dark = darkCanvas)
                     }
                 }
 
@@ -342,6 +363,26 @@ fun DrawingCanvas(
                     val r = eraserRadius.coerceAtLeast(5f)
                     drawCircle(Color(0x15FF4444), r, Offset(ep.x, ep.y))
                     drawCircle(Color(0x30FF4444), r, Offset(ep.x, ep.y), style = Stroke(width = 2f))
+                }
+
+                // TR/EX 命令态预览（世界坐标，线宽/虚线间距按屏幕像素折算成世界单位）：
+                //  TR = 红虚线（将被剪掉的那一段）；EX = 绿虚线（从原端点到边界的延长线）+ 落点圈
+                trimExtendPreview?.let { pv ->
+                    val isExtend = pv.mode == TrimExtendMode.EXTEND
+                    val col = if (isExtend) {
+                        if (darkCanvas) Color(0xFF66BB6A) else Color(0xFF2E7D32)
+                    } else {
+                        if (darkCanvas) Color(0xFFEF5350) else Color(0xFFD32F2F)
+                    }
+                    drawLine(
+                        color = col,
+                        start = Offset(pv.x1, pv.y1),
+                        end = Offset(pv.x2, pv.y2),
+                        strokeWidth = 2.5f / canvasScale,
+                        pathEffect = PathEffect.dashPathEffect(
+                            floatArrayOf(10f / canvasScale, 7f / canvasScale), 0f)
+                    )
+                    drawCircle(color = col, radius = 4f / canvasScale, center = Offset(pv.x2, pv.y2))
                 }
             }
         }
@@ -370,7 +411,9 @@ internal fun DrawScope.drawPrimitive(
     // 画布实际缩放（主画布传 canvasScale，块内传块变换后的等效缩放）。
     // 用于极小缩放下把线宽下限抬到「屏幕至少 1px」——CAD 原图线宽 0.25 世界单位，
     // 缩到 0.0003 时只有 0.00008px，整张图的线条都会消失（只剩文字）。
-    screenScale: Float = 1f
+    screenScale: Float = 1f,
+    // 深色画布：渲染时把深色图元提亮（只改显示；浅色模式 false 原样）
+    dark: Boolean = false
 ) {
     val floor = if (strokeFloorScale.isFinite() && strokeFloorScale > 0f) strokeFloorScale else 1f
     // 线宽在屏幕上的最小可见宽度。各绘制分支的最终线宽是
@@ -384,16 +427,18 @@ internal fun DrawScope.drawPrimitive(
         (MIN_SCREEN_STROKE_PX / screenScale) / PATH_MIN_STROKE_WIDTH
     else 0f
     val minFloor = maxOf(floor, screenFloor)
+    // 图元颜色的深色提亮只在屏幕绘制入口统一算一次，下面各分支共用（不碰存储色）
+    val renderColor = canvasRenderColor(primitive.color, dark)
     when (primitive) {
-        is DrawingPrimitive.FreehandPath -> drawFreehandPath(primitive, alpha, strokeScale, dashScale, minFloor)
-        is DrawingPrimitive.RectanglePrimitive -> drawRectanglePrimitive(primitive, alpha, strokeScale, dashScale, minFloor)
-        is DrawingPrimitive.CirclePrimitive -> drawCirclePrimitive(primitive, alpha, strokeScale, dashScale, minFloor)
-        is DrawingPrimitive.LinePrimitive -> drawLinePrimitive(primitive, alpha, strokeScale, dashScale, minFloor)
-        is DrawingPrimitive.NumberLabelPrimitive -> drawNumberLabel(primitive, alpha, strokeScale, minFloor)
-        is DrawingPrimitive.TextPrimitive -> drawTextPrimitive(primitive, alpha, strokeScale)
-        is DrawingPrimitive.RangeLabelPrimitive -> drawRangeLabel(primitive, alpha, strokeScale, screenScale)
-        is DrawingPrimitive.BlockRefPrimitive -> drawBlockRef(primitive, alpha, strokeScale, blockDefs, dashScale, minFloor)
-        is DrawingPrimitive.FillRegionPrimitive -> drawFillRegion(primitive, alpha)
+        is DrawingPrimitive.FreehandPath -> drawFreehandPath(primitive, renderColor, alpha, strokeScale, dashScale, minFloor)
+        is DrawingPrimitive.RectanglePrimitive -> drawRectanglePrimitive(primitive, renderColor, alpha, strokeScale, dashScale, minFloor)
+        is DrawingPrimitive.CirclePrimitive -> drawCirclePrimitive(primitive, renderColor, alpha, strokeScale, dashScale, minFloor)
+        is DrawingPrimitive.LinePrimitive -> drawLinePrimitive(primitive, renderColor, alpha, strokeScale, dashScale, minFloor)
+        is DrawingPrimitive.NumberLabelPrimitive -> drawNumberLabel(primitive, renderColor, alpha, strokeScale, screenScale)
+        is DrawingPrimitive.TextPrimitive -> drawTextPrimitive(primitive, renderColor, alpha, strokeScale)
+        is DrawingPrimitive.RangeLabelPrimitive -> drawRangeLabel(primitive, renderColor, alpha, strokeScale, screenScale)
+        is DrawingPrimitive.BlockRefPrimitive -> drawBlockRef(primitive, renderColor, alpha, strokeScale, blockDefs, dashScale, floor, screenScale, dark)
+        is DrawingPrimitive.FillRegionPrimitive -> drawFillRegion(primitive, renderColor, alpha)
     }
 }
 
@@ -404,7 +449,7 @@ private const val MIN_SCREEN_STROKE_PX = 1.5f
  * 填充区域：多环按奇偶规则合成一条路径一次性实心绘制。
  * 无描边——边界靠底下源图形的线条（填充刻意画在源图形下层，避免不透明色块盖线）。
  */
-private fun DrawScope.drawFillRegion(p: DrawingPrimitive.FillRegionPrimitive, alpha: Float) {
+private fun DrawScope.drawFillRegion(p: DrawingPrimitive.FillRegionPrimitive, color: Color, alpha: Float) {
     if (p.contours.isEmpty()) return
     val path = Path().apply {
         fillType = PathFillType.EvenOdd
@@ -415,7 +460,7 @@ private fun DrawScope.drawFillRegion(p: DrawingPrimitive.FillRegionPrimitive, al
             close()
         }
     }
-    drawPath(path, p.color.copy(alpha = p.color.alpha * alpha))
+    drawPath(path, color.copy(alpha = color.alpha * alpha))
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -424,6 +469,7 @@ private fun DrawScope.drawFillRegion(p: DrawingPrimitive.FillRegionPrimitive, al
 
 private fun DrawScope.drawFreehandPath(
     p: DrawingPrimitive.FreehandPath,
+    color: Color,
     alpha: Float,
     strokeScale: Float = 1f,
     dashScale: Float = strokeScale,
@@ -437,7 +483,7 @@ private fun DrawScope.drawFreehandPath(
     val cutStyled = buttStart || buttEnd
     drawPathWithStyle(
         path = path,
-        color = p.color.copy(alpha = alpha),
+        color = color.copy(alpha = alpha),
         strokeWidth = p.strokeWidth,
         lineStyle = p.lineStyle,
         strokeScale = strokeScale,
@@ -449,7 +495,7 @@ private fun DrawScope.drawFreehandPath(
     if (cutStyled) {
         // Butt 是整条路径统一的，会把原生端点也切方 → 这里把不该切的端点补回圆头
         val w = maxOf(p.strokeWidth * strokeScale, PATH_MIN_STROKE_WIDTH * strokeFloorScale)
-        val c = p.color.copy(alpha = alpha)
+        val c = color.copy(alpha = alpha)
         if (!buttStart) {
             drawCircle(color = c, radius = w / 2f,
                 center = Offset(p.points.first().x, p.points.first().y))
@@ -462,7 +508,7 @@ private fun DrawScope.drawFreehandPath(
 
     // 闪电线型：按原始采样点的整段路径总长均匀分布X标记（不逐段调用，避免5px间距碎片化）
     if (p.lineStyle.type == LineType.LIGHTNING) {
-        drawLightningOnPolyline(p.points, p.isClosed, p.color.copy(alpha = alpha), strokeScale)
+        drawLightningOnPolyline(p.points, p.isClosed, color.copy(alpha = alpha), strokeScale)
     }
 }
 
@@ -508,10 +554,12 @@ internal fun DrawScope.drawLightningOnPolyline(
 
 /** Catmull-Rom to cubic Bezier: build a smooth path through sampled points.
  *  @param sharpCorners indices of points that should remain sharp (straight lines instead of curves).
+ *  控制点由 catmullRomControlPoints 给出：点距悬殊处不会像教科书式 Catmull-Rom 那样在短段上过冲出尖刺。
  */
 internal fun smoothPathFromPoints(points: List<Point2D>, isClosed: Boolean, sharpCorners: Set<Int> = emptySet()): Path {
     val n = points.size
     if (n < 2) return Path()
+    val cp = FloatArray(4)
     return Path().apply {
         moveTo(points[0].x, points[0].y)
         if (n == 2) {
@@ -533,11 +581,8 @@ internal fun smoothPathFromPoints(points: List<Point2D>, isClosed: Boolean, shar
                 val p1 = points[i]
                 val p2 = points[dest]
                 val p3 = points[(i + 2) % n]
-                val cp1x = p1.x + (p2.x - p0.x) / 6f
-                val cp1y = p1.y + (p2.y - p0.y) / 6f
-                val cp2x = p2.x - (p3.x - p1.x) / 6f
-                val cp2y = p2.y - (p3.y - p1.y) / 6f
-                cubicTo(cp1x, cp1y, cp2x, cp2y, p2.x, p2.y)
+                catmullRomControlPoints(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y, cp)
+                cubicTo(cp[0], cp[1], cp[2], cp[3], p2.x, p2.y)
             }
         } else {
             lineTo(points[1].x, points[1].y)
@@ -551,11 +596,8 @@ internal fun smoothPathFromPoints(points: List<Point2D>, isClosed: Boolean, shar
                 val p1 = points[i]
                 val p2 = points[i + 1]
                 val p3 = points[i + 2]
-                val cp1x = p1.x + (p2.x - p0.x) / 6f
-                val cp1y = p1.y + (p2.y - p0.y) / 6f
-                val cp2x = p2.x - (p3.x - p1.x) / 6f
-                val cp2y = p2.y - (p3.y - p1.y) / 6f
-                cubicTo(cp1x, cp1y, cp2x, cp2y, p2.x, p2.y)
+                catmullRomControlPoints(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y, cp)
+                cubicTo(cp[0], cp[1], cp[2], cp[3], p2.x, p2.y)
             }
             lineTo(points[n - 1].x, points[n - 1].y)
         }
@@ -568,6 +610,7 @@ internal fun smoothPathFromPoints(points: List<Point2D>, isClosed: Boolean, shar
 
 private fun DrawScope.drawRectanglePrimitive(
     p: DrawingPrimitive.RectanglePrimitive,
+    color: Color,
     alpha: Float,
     strokeScale: Float = 1f,
     dashScale: Float = strokeScale,
@@ -609,7 +652,7 @@ private fun DrawScope.drawRectanglePrimitive(
     }
     drawPathWithStyle(
         path = rectPath,
-        color = p.color.copy(alpha = alpha),
+        color = color.copy(alpha = alpha),
         strokeWidth = p.strokeWidth,
         lineStyle = p.lineStyle,
         strokeScale = strokeScale,
@@ -632,7 +675,7 @@ private fun DrawScope.drawRectanglePrimitive(
             rot(left, bottom) to rot(left, top)
         )
         for ((a, b) in edges) {
-            drawLightningXMarks(a, b, p.color.copy(alpha = alpha), strokeScale)
+            drawLightningXMarks(a, b, color.copy(alpha = alpha), strokeScale)
         }
     }
 }
@@ -643,6 +686,7 @@ private fun DrawScope.drawRectanglePrimitive(
 
 private fun DrawScope.drawCirclePrimitive(
     p: DrawingPrimitive.CirclePrimitive,
+    color: Color,
     alpha: Float,
     strokeScale: Float = 1f,
     dashScale: Float = strokeScale,
@@ -656,7 +700,7 @@ private fun DrawScope.drawCirclePrimitive(
         addOval(Rect(p.centerX - rx, p.centerY - ry, p.centerX + rx, p.centerY + ry))
     }
     val paint = android.graphics.Paint().apply {
-        color = p.color.copy(alpha = alpha).toArgb()
+        this.color = color.copy(alpha = alpha).toArgb()
         style = android.graphics.Paint.Style.STROKE
         strokeWidth = p.strokeWidth * strokeScale
         isAntiAlias = true
@@ -664,7 +708,7 @@ private fun DrawScope.drawCirclePrimitive(
     if (kotlin.math.abs(p.rotation) < 0.001f) {
         drawPathWithStyle(
             path = path,
-            color = p.color.copy(alpha = alpha),
+            color = color.copy(alpha = alpha),
             strokeWidth = p.strokeWidth,
             lineStyle = p.lineStyle,
             strokeScale = strokeScale,
@@ -693,7 +737,7 @@ private fun DrawScope.drawCirclePrimitive(
             val py = p.centerY + lx * sinR + ly * cosR
             val ltx = -rx * sin(angle); val lty = ry * cos(angle)
             val tx2 = ltx * cosR - lty * sinR; val ty2 = ltx * sinR + lty * cosR
-            drawXMarkOnSegment(Offset(px, py), Offset(tx2, ty2), p.color.copy(alpha = alpha), strokeScale)
+            drawXMarkOnSegment(Offset(px, py), Offset(tx2, ty2), color.copy(alpha = alpha), strokeScale)
         }
     }
 }
@@ -704,6 +748,7 @@ private fun DrawScope.drawCirclePrimitive(
 
 private fun DrawScope.drawLinePrimitive(
     p: DrawingPrimitive.LinePrimitive,
+    color: Color,
     alpha: Float,
     strokeScale: Float = 1f,
     dashScale: Float = strokeScale,
@@ -718,7 +763,7 @@ private fun DrawScope.drawLinePrimitive(
     }
     drawPathWithStyle(
         path = linePath,
-        color = p.color.copy(alpha = alpha),
+        color = color.copy(alpha = alpha),
         strokeWidth = p.strokeWidth,
         lineStyle = p.lineStyle,
         strokeScale = strokeScale,
@@ -728,7 +773,7 @@ private fun DrawScope.drawLinePrimitive(
 
     // Lightning X marks along the line
     if (p.lineStyle.type == LineType.LIGHTNING) {
-        drawLightningXMarks(start, end, p.color.copy(alpha = alpha), strokeScale)
+        drawLightningXMarks(start, end, color.copy(alpha = alpha), strokeScale)
     }
 }
 
@@ -738,20 +783,26 @@ private fun DrawScope.drawLinePrimitive(
 
 private fun DrawScope.drawNumberLabel(
     p: DrawingPrimitive.NumberLabelPrimitive,
+    color: Color,
     alpha: Float,
     strokeScale: Float = 1f,
-    strokeFloorScale: Float = 1f
+    screenScale: Float = 1f
 ) {
     val text = p.value.toString()
-    val hc = p.color.copy(alpha = alpha).toArgb()
+    val hc = color.copy(alpha = alpha).toArgb()
+    // 带圈数字在屏幕过小时抬到最小可见字号（圈/数字不缩成看不清的小点）；非带圈保持原字号
+    val fs = NumberLabelLayout.visibleFontSize(p.fontSize, p.circled, screenScale)
     val paint = Paint()
     paint.color = hc
     // 数字大小只由字号决定，不受线型比例影响
-    paint.textSize = p.fontSize * 1.3f
     paint.typeface = Typeface.DEFAULT_BOLD
     paint.isAntiAlias = true
     paint.textAlign = Paint.Align.CENTER
-    val textWidth = paint.measureText(text)
+    // 先在原始字号下测宽再按可见字号等比放大：避免极小缩放兜底时用超大 textSize 做测量
+    val origFs = if (p.fontSize.isFinite() && p.fontSize > 0f) p.fontSize else 1f
+    paint.textSize = origFs * NumberLabelLayout.TEXT_SIZE_FACTOR
+    val textWidth = paint.measureText(text) * (fs / origFs)
+    paint.textSize = fs * NumberLabelLayout.TEXT_SIZE_FACTOR
 
     drawContext.canvas.nativeCanvas.apply {
         val cx = p.x
@@ -759,12 +810,15 @@ private fun DrawScope.drawNumberLabel(
 
         if (p.circled) {
             // 外圈：圆心对齐文字视觉中心（baseline 上方约 0.35*textSize）
-            val radius = (maxOf(textWidth / 2f, p.fontSize * 0.65f)) * 1.15f
-            val cy0 = cy - p.fontSize * 0.055f
+            val radius = NumberLabelLayout.ringRadius(textWidth, fs)
+            val cy0 = cy - fs * NumberLabelLayout.RING_CENTER_OFFSET
             val circlePaint = Paint().apply {
-                color = hc
+                this.color = hc
                 style = Paint.Style.STROKE
-                strokeWidth = maxOf(p.strokeWidth * strokeScale, 1.5f * strokeFloorScale)
+                // 圈线宽：屏幕最小像素兜底 + 圈半径占比封顶，任意缩放下不失控
+                strokeWidth = NumberLabelLayout.ringStrokeWidth(
+                    p.strokeWidth * strokeScale, radius, true, screenScale
+                )
                 isAntiAlias = true
             }
             if (p.rotation == 0f) {
@@ -778,11 +832,11 @@ private fun DrawScope.drawNumberLabel(
         }
 
         if (p.rotation == 0f) {
-            drawText(text, cx, cy + p.fontSize * 0.4f, paint)
+            drawText(text, cx, cy + fs * NumberLabelLayout.TEXT_BASELINE_OFFSET, paint)
         } else {
             save()
             rotate(p.rotation * 180f / PI.toFloat(), cx, cy)
-            drawText(text, cx, cy + p.fontSize * 0.4f, paint)
+            drawText(text, cx, cy + fs * NumberLabelLayout.TEXT_BASELINE_OFFSET, paint)
             restore()
         }
     }
@@ -794,13 +848,14 @@ private fun DrawScope.drawNumberLabel(
 
 private fun DrawScope.drawTextPrimitive(
     p: DrawingPrimitive.TextPrimitive,
+    color: Color,
     alpha: Float,
     strokeScale: Float = 1f
 ) {
     if (p.text.isBlank()) return
-    val hc = p.color.copy(alpha = alpha).toArgb()
+    val hc = color.copy(alpha = alpha).toArgb()
     val paint = Paint().apply {
-        color = hc
+        this.color = hc
         // 文字大小只由字号决定，不受线型比例影响
         textSize = p.fontSize * 1.3f
         typeface = Typeface.DEFAULT_BOLD
@@ -830,22 +885,25 @@ private fun DrawScope.drawTextPrimitive(
 
 private fun DrawScope.drawRangeLabel(
     p: DrawingPrimitive.RangeLabelPrimitive,
+    color: Color,
     alpha: Float,
     strokeScale: Float = 1f,
     screenScale: Float = 1f
 ) {
     // 区间数字大小只由字号决定，不受线型比例影响（箭头线宽仍随线宽比例）。
-    // 大画布缩小时字号/箭线/箭头会跌破 1px 消失，这里按屏幕像素兜底（与预览层同源）。
+    // 大画布缩小时字号/箭线/箭头会跌破 1px 消失，这里按屏幕像素兜底（与预览层同源）：
+    //   字号触底时箭线半长与文字锚点按同一系数同比放大，翼长/线宽下限随可见字号收窄，
+    //   整个标注保持原始比例（不再让固定的 10px 翼长几乎追平 11px 的最小字号）。
     val fs = RangeLabelLayout.visibleFontSize(p.fontSize, screenScale)
-    val hc = p.color.copy(alpha = alpha).toArgb()
+    val half = RangeLabelLayout.visibleArrowHalfLength(p.arrowSpan, p.fontSize, screenScale)
+    val hc = color.copy(alpha = alpha).toArgb()
     val paint = Paint().apply {
-        color = hc; textSize = fs; isAntiAlias = true; textAlign = Paint.Align.CENTER
+        this.color = hc; textSize = fs; isAntiAlias = true; textAlign = Paint.Align.CENTER
         typeface = Typeface.DEFAULT_BOLD
     }
     val nc = drawContext.canvas.nativeCanvas
     val layout = RangeLabelLayout.compute(p.rotation, p.x, p.y, fs, p.arrowSpan, p.reversed,
-        numberAngle = RangeLabelLayout.numberAngleFor(p.numbersFaceLeft))
-    val half = RangeLabelLayout.arrowHalfLength(p.arrowSpan)
+        numberAngle = RangeLabelLayout.numberAngleFor(p.numbersFaceLeft), halfLength = half)
 
     // 区间线（箭头）：局部 (-half,0)→(+half,0) 绕中心按 arrowAngle 旋转（与纯函数同旋转公式）
     val cosA = kotlin.math.cos(layout.arrowAngle); val sinA = kotlin.math.sin(layout.arrowAngle)
@@ -853,14 +911,14 @@ private fun DrawScope.drawRangeLabel(
     val ax2x = p.x + half * cosA; val ax2y = p.y + half * sinA
 
     val ap = Paint().apply {
-        color = hc
-        strokeWidth = RangeLabelLayout.visibleStrokeWidth(2f, strokeScale, screenScale)
+        this.color = hc
+        strokeWidth = RangeLabelLayout.visibleStrokeWidth(2f, strokeScale, fs, screenScale)
         isAntiAlias = true
     }
     nc.drawLine(ax1x, ax1y, ax2x, ax2y, ap)
 
     // 箭头：非反向在结束端（+half），反向在起始端（-half）；翼公式统一走 RangeLabelLayout
-    val hs = RangeLabelLayout.visibleWingLength(maxOf(4f, fs * 0.3f), screenScale)
+    val hs = RangeLabelLayout.visibleWingLength(maxOf(4f, fs * 0.3f), fs, screenScale)
     val tipX = if (p.reversed) ax1x else ax2x
     val tipY = if (p.reversed) ax1y else ax2y
     val (wing1, wing2) = RangeLabelLayout.arrowheadWingOffsets(layout.arrowAngle, p.reversed)
@@ -892,11 +950,14 @@ private fun DrawScope.drawRangeLabel(
 
 private fun DrawScope.drawBlockRef(
     p: DrawingPrimitive.BlockRefPrimitive,
+    color: Color,
     alpha: Float,
     strokeScale: Float = 1f,
     blockDefs: List<BlockDef> = emptyList(),
     dashScale: Float = strokeScale,
-    strokeFloorScale: Float = 1f
+    strokeFloorScale: Float = 1f,
+    screenScale: Float = 1f,
+    dark: Boolean = false
 ) {
     val bd = blockDefs.find { it.id == p.blockDefId }
     if (bd != null && bd.primitives.isNotEmpty()) {
@@ -919,8 +980,11 @@ private fun DrawScope.drawBlockRef(
             refStrokeWidth = p.strokeWidth,
             // 线宽下限换算到块局部坐标系；嵌套块逐层累乘
             strokeFloorScale = strokeFloorScale / absScale,
+            // 等效屏幕缩放：块内局部单位 → 屏幕像素的换算系数（canvasScale × 块缩放链）
+            screenScale = screenScale * absScale,
             flipX = p.flipX,
-            flipY = p.flipY
+            flipY = p.flipY,
+            dark = dark
         )
     } else {
         // 块定义缺失：占位方块（与预览共用同一 helper）
@@ -929,7 +993,7 @@ private fun DrawScope.drawBlockRef(
             halfSize = 30f * p.scale * strokeScale,
             strokeScale = strokeScale,
             strokeWidth = p.strokeWidth,
-            color = p.color.copy(alpha = alpha),
+            color = color.copy(alpha = alpha),
             rotationRad = p.rotation,
             lineStyle = p.lineStyle
         )
@@ -1015,6 +1079,49 @@ internal val SELECTION_GLOW_COLOR = Color(0xFF90CAF9)
 /** 光晕趟数：（单边外扩屏幕 px, 透明度），由内向外逐趟变淡变宽 */
 internal val SELECTION_GLOW_PASSES = listOf(3f to 0.50f, 8f to 0.28f, 14f to 0.15f)
 
+// ═══════════════════════════════════════════════════════════
+//  S（拉伸）高亮：暖橙色局部发光（顶点光点 + 选中相邻边），画在图元本体之上
+// ═══════════════════════════════════════════════════════════
+
+/** 拉伸高亮颜色：暖橙，与选中淡蓝光晕明显区分；浅灰画布与深色主题下都醒目 */
+internal val STRETCH_HIGHLIGHT_COLOR = Color(0xFFFF9800)
+private val STRETCH_HIGHLIGHT_CORE = Color(0xFFE65100)
+private val STRETCH_HIGHLIGHT_CENTER = Color(0xFFFFF8E1)
+/** 顶点光晕：（屏幕半径 px, 透明度），由外向内逐趟变亮 */
+private val STRETCH_VERTEX_GLOW = listOf(16f to 0.14f, 10f to 0.26f, 6f to 0.48f)
+/** 局部边光晕：（单边外扩屏幕 px, 透明度），由内向外逐趟变淡变宽 */
+private val STRETCH_EDGE_GLOW = listOf(2f to 0.42f, 6f to 0.24f, 11f to 0.11f)
+
+private fun DrawScope.drawStretchHighlight(hl: StretchOps.Highlight, canvasScale: Float) {
+    val cs = if (canvasScale > 0.001f) canvasScale else 1f
+    for ((a, b) in hl.edges) {
+        val start = Offset(a.x, a.y)
+        val end = Offset(b.x, b.y)
+        for ((inflatePx, alpha) in STRETCH_EDGE_GLOW) {
+            drawLine(
+                color = STRETCH_HIGHLIGHT_COLOR.copy(alpha = alpha),
+                start = start, end = end,
+                strokeWidth = (2f + 2f * inflatePx) / cs,
+                cap = StrokeCap.Round
+            )
+        }
+        drawLine(
+            color = STRETCH_HIGHLIGHT_CORE.copy(alpha = 0.92f),
+            start = start, end = end,
+            strokeWidth = 2f / cs,
+            cap = StrokeCap.Round
+        )
+    }
+    for (pt in hl.vertices) {
+        val center = Offset(pt.x, pt.y)
+        for ((rPx, alpha) in STRETCH_VERTEX_GLOW) {
+            drawCircle(STRETCH_HIGHLIGHT_COLOR.copy(alpha = alpha), rPx / cs, center)
+        }
+        drawCircle(STRETCH_HIGHLIGHT_CORE, 4.2f / cs, center)
+        drawCircle(STRETCH_HIGHLIGHT_CENTER, 1.8f / cs, center)
+    }
+}
+
 /** 世界坐标空间光晕入口：canvasScale 用于把屏幕 px 外扩量换算成世界单位 */
 private fun DrawScope.drawSelectionGlow(
     p: DrawingPrimitive,
@@ -1022,9 +1129,13 @@ private fun DrawScope.drawSelectionGlow(
     strokeScale: Float,
     blockDefs: List<BlockDef>
 ) {
-    val cs = if (canvasScale > 0.001f) canvasScale else 1f
+    // 0.0003 也是合法视图缩放（CANVAS_SCALE_MIN）：不能退化成 1，否则光晕外扩量被当世界单位，屏幕上看不见
+    val cs = if (canvasScale.isFinite() && canvasScale > 0f) canvasScale else 1f
     for ((inflatePx, alpha) in SELECTION_GLOW_PASSES) {
-        drawSelectionGlowPass(p, inflatePx / cs, SELECTION_GLOW_COLOR.copy(alpha = alpha), strokeScale, blockDefs)
+        drawSelectionGlowPass(
+            p, inflatePx / cs, SELECTION_GLOW_COLOR.copy(alpha = alpha), strokeScale, blockDefs,
+            strokeFloorScale = 1f, screenScale = cs
+        )
     }
 }
 
@@ -1037,7 +1148,9 @@ internal fun DrawScope.drawSelectionGlowPass(
     strokeScale: Float,
     blockDefs: List<BlockDef>,
     // 线宽下限系数：块内容光晕传 1/块缩放，否则块放大后光晕底宽被 1.5f 下限抬粗
-    strokeFloorScale: Float = 1f
+    strokeFloorScale: Float = 1f,
+    // 当前坐标系的等效屏幕缩放（世界 → 屏幕；光晕里的带圈数字与本体同口径缩放）
+    screenScale: Float = 1f
 ) {
     val nc = drawContext.canvas.nativeCanvas
     when (p) {
@@ -1111,16 +1224,21 @@ internal fun DrawScope.drawSelectionGlowPass(
         }
         is DrawingPrimitive.NumberLabelPrimitive -> {
             // 文字光晕：FILL_AND_STROKE 把字形轮廓均匀加粗，本体画在上层后只露一圈边
+            val fs = NumberLabelLayout.visibleFontSize(p.fontSize, p.circled, screenScale)
             val paint = Paint().apply {
-                color = gc.toArgb(); textSize = p.fontSize * 1.3f
+                color = gc.toArgb(); textSize = fs * NumberLabelLayout.TEXT_SIZE_FACTOR
                 typeface = Typeface.DEFAULT_BOLD; isAntiAlias = true; textAlign = Paint.Align.CENTER
-                style = Paint.Style.FILL_AND_STROKE; strokeWidth = 2f * inflate
             }
             if (p.circled) {
                 val textWidth = paint.measureText(p.value.toString())
-                val radius = (maxOf(textWidth / 2f, p.fontSize * 0.65f)) * 1.15f
-                val cy0 = p.y - p.fontSize * 0.055f
-                val cw = maxOf(p.strokeWidth * strokeScale, 1.5f * strokeFloorScale) + 2f * inflate
+                val radius = NumberLabelLayout.ringRadius(textWidth, fs)
+                val cy0 = p.y - fs * NumberLabelLayout.RING_CENTER_OFFSET
+                // 极小缩放兜底字号后光晕外扩量按圈半径封顶，避免变成大蓝盘盖住圈内数字
+                val glowInflate = NumberLabelLayout.boundedGlowInflate(inflate, radius)
+                paint.style = Paint.Style.FILL_AND_STROKE; paint.strokeWidth = 2f * glowInflate
+                val cw = NumberLabelLayout.ringStrokeWidth(
+                    p.strokeWidth * strokeScale, radius, true, screenScale
+                ) + 2f * glowInflate
                 val cp = Paint().apply {
                     color = gc.toArgb(); style = Paint.Style.STROKE; strokeWidth = cw; isAntiAlias = true
                 }
@@ -1130,12 +1248,14 @@ internal fun DrawScope.drawSelectionGlowPass(
                     nc.save(); nc.rotate(p.rotation * 180f / PI.toFloat(), p.x, p.y)
                     nc.drawCircle(p.x, cy0, radius, cp); nc.restore()
                 }
+            } else {
+                paint.style = Paint.Style.FILL_AND_STROKE; paint.strokeWidth = 2f * inflate
             }
             if (p.rotation == 0f) {
-                nc.drawText(p.value.toString(), p.x, p.y + p.fontSize * 0.4f, paint)
+                nc.drawText(p.value.toString(), p.x, p.y + fs * NumberLabelLayout.TEXT_BASELINE_OFFSET, paint)
             } else {
                 nc.save(); nc.rotate(p.rotation * 180f / PI.toFloat(), p.x, p.y)
-                nc.drawText(p.value.toString(), p.x, p.y + p.fontSize * 0.4f, paint); nc.restore()
+                nc.drawText(p.value.toString(), p.x, p.y + fs * NumberLabelLayout.TEXT_BASELINE_OFFSET, paint); nc.restore()
             }
         }
         is DrawingPrimitive.TextPrimitive -> {
@@ -1155,17 +1275,17 @@ internal fun DrawScope.drawSelectionGlowPass(
             }
         }
         is DrawingPrimitive.RangeLabelPrimitive -> {
-            // 与 drawRangeLabel 同一几何（含数字朝向 numbersFaceLeft）
-            val fs = p.fontSize
+            // 与 drawRangeLabel 同一几何（含数字朝向 numbersFaceLeft 与屏幕字号下限）
+            val fs = RangeLabelLayout.visibleFontSize(p.fontSize, screenScale)
+            val half = RangeLabelLayout.visibleArrowHalfLength(p.arrowSpan, p.fontSize, screenScale)
             val layout = RangeLabelLayout.compute(p.rotation, p.x, p.y, fs, p.arrowSpan, p.reversed,
-                numberAngle = RangeLabelLayout.numberAngleFor(p.numbersFaceLeft))
-            val half = RangeLabelLayout.arrowHalfLength(p.arrowSpan)
+                numberAngle = RangeLabelLayout.numberAngleFor(p.numbersFaceLeft), halfLength = half)
             val cosA = cos(layout.arrowAngle); val sinA = sin(layout.arrowAngle)
             val ax1x = p.x - half * cosA; val ax1y = p.y - half * sinA
             val ax2x = p.x + half * cosA; val ax2y = p.y + half * sinA
             val w = maxOf(2f * strokeScale, 1.5f * strokeFloorScale) + 2f * inflate
             drawLine(gc, Offset(ax1x, ax1y), Offset(ax2x, ax2y), strokeWidth = w, cap = StrokeCap.Round)
-            val hs = maxOf(4f, fs / strokeScale * 0.3f) * strokeScale
+            val hs = RangeLabelLayout.visibleWingLength(maxOf(4f, fs * 0.3f), fs, screenScale)
             val tipX = if (p.reversed) ax1x else ax2x
             val tipY = if (p.reversed) ax1y else ax2y
             val (wing1, wing2) = RangeLabelLayout.arrowheadWingOffsets(layout.arrowAngle, p.reversed)
@@ -1207,6 +1327,7 @@ internal fun DrawScope.drawSelectionGlowPass(
                     gc = gc,
                     refStrokeWidth = p.strokeWidth,
                     strokeFloorScale = strokeFloorScale / abs(p.scale).coerceAtLeast(1e-4f),
+                    screenScale = screenScale * abs(p.scale),
                     flipX = p.flipX,
                     flipY = p.flipY
                 )
@@ -1286,7 +1407,9 @@ private fun DrawScope.drawGrid(
     left: Float,
     top: Float,
     right: Float,
-    bottom: Float
+    bottom: Float,
+    minorColor: Color = Color(0xFFE0E0E0),
+    majorColor: Color = Color(0xFFD0D0D0)
 ) {
     // 极端缩放下网格会退化成海量细线（曾致 ANR：0.0003 缩放 × 固定 50 间距 = 每帧 21 万条）。
     // 这里按「可见范围最多画多少条」反推最小间距，作为兜底——正常缩放时永远碰不到。
@@ -1295,9 +1418,6 @@ private fun DrawScope.drawGrid(
     val maxSpan = maxOf(spanX, spanY)
     val minSpacing = if (maxSpan > 0f && maxSpan.isFinite()) maxSpan / MAX_GRID_LINES else 0f
     val spacing = maxOf(niceGridSpacing(scale), minSpacing)
-
-    val minorColor = Color(0xFFE0E0E0)
-    val majorColor = Color(0xFFD0D0D0)
 
     val startX = floor(left / spacing).toFloat() * spacing
     val startY = floor(top / spacing).toFloat() * spacing

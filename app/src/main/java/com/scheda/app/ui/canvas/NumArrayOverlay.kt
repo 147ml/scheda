@@ -29,6 +29,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.scheda.app.ui.theme.LocalSchedaColors
 import kotlin.math.atan2
 
 /**
@@ -75,6 +76,8 @@ fun NumArrayOverlay(
     onHandleActiveChanged: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
+    val palette = LocalSchedaColors.current
+    val darkCanvas = palette.dark
     val density = LocalDensity.current
     val handleSize = 36.dp
     val handleRadiusPx = with(density) { handleSize.toPx() / 2f }
@@ -117,10 +120,9 @@ fun NumArrayOverlay(
             Canvas(modifier = Modifier.fillMaxSize()) {
                 // 手柄 → 轴向锚点的引导细线（法向偏移后提示作用点）
                 drawLine(
-                    Color(0x664B9CD3), axisScreen, handleScreen,
+                    if (darkCanvas) Color(0xAA64B5F6) else Color(0x664B9CD3), axisScreen, handleScreen,
                     strokeWidth = with(density) { 1.dp.toPx() }
                 )
-                val handleBlue = Color(0xFF4B9CD3)
                 val triH = with(density) { 13.dp.toPx() }   // 三角形半长（尖端方向）
                 val triW = with(density) { 11.dp.toPx() }   // 三角形半宽（底边方向）
                 val px = -dirVec.y; val py = dirVec.x  // 法向
@@ -134,9 +136,11 @@ fun NumArrayOverlay(
                 }
                 drawPath(build(1.5f), Color(0x33000000))  // 投影
                 drawPath(build(0f), androidx.compose.ui.graphics.Brush.linearGradient(
-                    colors = listOf(Color(0xE6FFFFFF), Color(0xF24B9CD3)),
+                    colors = if (darkCanvas) listOf(Color(0xFF1976D2), Color(0xFF0D47A1))
+                             else listOf(Color(0xE6FFFFFF), Color(0xF24B9CD3)),
                     start = Offset(tipX, tipY), end = Offset(bx, by)))
-                drawPath(build(0f), Color(0x99FFFFFF), style = Stroke(width = 1.5f, join = StrokeJoin.Round))
+                drawPath(build(0f), if (darkCanvas) Color(0xCCFFFFFF) else Color(0x99FFFFFF),
+                    style = Stroke(width = 1.5f, join = StrokeJoin.Round))
             }
 
             // 间距手柄手势：沿排列轴投影拖动 → 间距
@@ -193,8 +197,9 @@ fun NumArrayOverlay(
                 .size(handleSize)
                 .clip(CircleShape)
                 .background(androidx.compose.ui.graphics.Brush.verticalGradient(
-                    listOf(Color(0xD9FFFFFF), Color(0xF24B9CD3))))
-                .border(1.dp, Color(0x99FFFFFF), CircleShape)
+                    if (darkCanvas) listOf(Color(0xFF1976D2), Color(0xFF0D47A1))
+                    else listOf(Color(0xD9FFFFFF), Color(0xF24B9CD3))))
+                .border(1.dp, if (darkCanvas) Color(0xCCFFFFFF) else Color(0x99FFFFFF), CircleShape)
                 .handleInterlock(onHandleActiveChanged)
                 .pointerInput(Unit) {
                     var fingerX = 0f

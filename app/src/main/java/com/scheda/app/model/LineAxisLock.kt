@@ -36,7 +36,7 @@ object LineAxisLock {
         accScreenY: Float,
         canvasScale: Float
     ): FloatArray {
-        val s = canvasScale.coerceAtLeast(0.01f)
+        val s = canvasScale.coerceAtLeast(CANVAS_SCALE_MIN)
         val along = accScreenX * axisX + accScreenY * axisY
         return floatArrayOf(baseX + axisX * along / s, baseY + axisY * along / s)
     }

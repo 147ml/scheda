@@ -33,6 +33,7 @@ import com.kyant.backdrop.effects.blur
 import com.kyant.backdrop.effects.lens
 import com.scheda.app.ui.components.glassHighlight
 import com.scheda.app.ui.components.panelTouchGuard
+import com.scheda.app.ui.theme.LocalSchedaColors
 import com.kyant.backdrop.effects.vibrancy
 import kotlinx.coroutines.delay
 
@@ -81,6 +82,7 @@ private fun NudgeKey(
     stepUnit: Float,
     modifier: Modifier = Modifier
 ) {
+    val palette = LocalSchedaColors.current
     var holding by remember { mutableStateOf(false) }
     val onNudgeState = rememberUpdatedState(onNudge)
     // 步长必须走 rememberUpdatedState：手势协程 pointerInput(Unit) 只在首次组合启动，
@@ -116,7 +118,7 @@ private fun NudgeKey(
             },
             highlight = { glassHighlight() },
             onDrawSurface = {
-                drawRect(Color(0x0AFFFFFF))
+                drawRect(if (palette.dark) palette.glassTintPaper else Color(0x0AFFFFFF))
             }
         )
     } else {
@@ -158,10 +160,12 @@ private fun NudgeKey(
             },
         contentAlignment = Alignment.Center
     ) {
-        // 玻璃底偏亮 → 深色箭头保证可读；回退深灰底 → 白色箭头
+        // 玻璃底：浅色下偏亮用深色箭头；深色下玻璃膜为深色用浅色箭头；回退深灰底始终白色箭头
         Icon(
             icon, desc, Modifier.size(22.dp),
-            tint = if (backdrop != null) Color(0xFF3A3A3A) else Color.White
+            tint = if (backdrop != null) {
+                if (palette.dark) palette.textPrimary else Color(0xFF3A3A3A)
+            } else Color.White
         )
     }
 }

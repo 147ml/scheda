@@ -71,6 +71,8 @@ private inline fun DrawScope.withBlockTransform(
  * @param refStrokeWidth   块引用自身线宽：块整体线宽 = 它（块内各线保持相对比例）
  * @param strokeFloorScale 线宽下限系数（**1/块缩放**）：让 0.1 的 minWidth 在块的局部坐标系里同比缩小，
  *                         否则块放大几十倍后细线会被下限抬粗，屏幕线宽随放大倍数一起膨胀
+ * @param screenScale      等效屏幕缩放（块内局部单位 → 屏幕像素）：画布=canvasScale×块缩放链。
+ *                         供屏幕像素兜底（极小缩放线宽/带圈数字可读性）按正确坐标系数值换算
  */
 internal fun DrawScope.drawBlockContents(
     bd: BlockDef,
@@ -84,7 +86,10 @@ internal fun DrawScope.drawBlockContents(
     refStrokeWidth: Float = 1f,
     strokeFloorScale: Float = 1f,
     flipX: Boolean = false,
-    flipY: Boolean = false
+    flipY: Boolean = false,
+    screenScale: Float = 1f,
+    // 深色画布：块内图元同样在 drawPrimitive 统一提亮显示（浅色 false 原样）
+    dark: Boolean = false
 ) {
     val centroid = blockContentCentroid(bd.primitives) ?: Point2D(0f, 0f)
     // 块整体线宽跟随块引用线宽（插入时=当前画笔线宽）。DXF 导入的块内线宽是 CAD 口径 0.25mm 级，
@@ -99,7 +104,9 @@ internal fun DrawScope.drawBlockContents(
                 strokeScale = contentStrokeScale * prim.lineScaleFactor * lwScale,
                 blockDefs = blockDefs,
                 dashScale = dashScale * prim.lineScaleFactor,
-                strokeFloorScale = strokeFloorScale
+                strokeFloorScale = strokeFloorScale,
+                screenScale = screenScale,
+                dark = dark
             )
         }
     }
@@ -125,7 +132,8 @@ internal fun DrawScope.drawBlockGlow(
     refStrokeWidth: Float = 1f,
     strokeFloorScale: Float = 1f,
     flipX: Boolean = false,
-    flipY: Boolean = false
+    flipY: Boolean = false,
+    screenScale: Float = 1f
 ) {
     val centroid = blockContentCentroid(bd.primitives) ?: Point2D(0f, 0f)
     val lwScale = blockLineWidthScale(bd.primitives, refStrokeWidth)
@@ -134,7 +142,7 @@ internal fun DrawScope.drawBlockGlow(
             drawSelectionGlowPass(
                 prim, inflate, gc,
                 strokeScale * prim.lineScaleFactor * lwScale,
-                blockDefs, strokeFloorScale
+                blockDefs, strokeFloorScale, screenScale
             )
         }
     }

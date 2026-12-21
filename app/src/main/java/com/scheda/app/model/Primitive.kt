@@ -21,7 +21,13 @@ data class Point2D(val x: Float, val y: Float) {
     }
 }
 
-/** 绘图基元 — 所有图形的基类 */
+/**
+ * 绘图基元 — 所有图形的基类。
+ *
+ * 不可变约定（保存浅捕获前提）：各子类都是 data class，属性全部 val、集合只读；
+ * 编辑必须通过 copy() 替换实例，禁止原地修改。SaveCapture 只做浅拷贝引用，
+ * 后台写盘线程直接读取已捕获对象，若引入原地修改会破坏保存快照一致性。
+ */
 sealed class DrawingPrimitive(
     open val color: Color,
     open val strokeWidth: Float,
@@ -115,14 +121,21 @@ sealed class DrawingPrimitive(
             val pad = strokeWidth
             val n = points.size
             if (n >= 3) {
+                val cp = FloatArray(4)
                 for (i in 1 until n - 1) {
                     val p0 = points[i - 1]; val p1 = points[i]
                     val p2 = points[i + 1]
-                    val cp1x = p1.x + (p2.x - p0.x) / 6f
-                    val cp1y = p1.y + (p2.y - p0.y) / 6f
-                    val cp2x = if (i + 2 < n) p2.x - (points[i + 2].x - p1.x) / 6f else p2.x - (p2.x - p1.x) / 3f
-                    val cp2y = if (i + 2 < n) p2.y - (points[i + 2].y - p1.y) / 6f else p2.y - (p2.y - p1.y) / 3f
-                    for (pt in listOf(p0, p1, p2, Point2D(cp1x, cp1y), Point2D(cp2x, cp2y))) {
+                    if (i + 2 < n) {
+                        // 与渲染端同一套控制点：选中框必须包住实际画出来的曲线
+                        catmullRomControlPoints(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, points[i + 2].x, points[i + 2].y, cp)
+                    } else {
+                        // 末段渲染端是直线，沿用末弦三分点作保守包络
+                        cp[0] = p1.x + (p2.x - p0.x) / 6f
+                        cp[1] = p1.y + (p2.y - p0.y) / 6f
+                        cp[2] = p2.x - (p2.x - p1.x) / 3f
+                        cp[3] = p2.y - (p2.y - p1.y) / 3f
+                    }
+                    for (pt in listOf(p0, p1, p2, Point2D(cp[0], cp[1]), Point2D(cp[2], cp[3]))) {
                         if (pt.x < minX) minX = pt.x; if (pt.y < minY) minY = pt.y
                         if (pt.x > maxX) maxX = pt.x; if (pt.y > maxY) maxY = pt.y
                     }

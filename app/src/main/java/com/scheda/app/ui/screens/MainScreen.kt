@@ -19,6 +19,7 @@ import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
+import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.BorderStroke
@@ -58,11 +59,12 @@ import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.res.painterResource
+import com.scheda.app.R
 import com.scheda.app.ui.components.glassHighlight
 import com.scheda.app.ui.components.GlassOverlayEffect
 import com.scheda.app.ui.components.glassSurface
 import com.scheda.app.ui.components.panelTouchGuard
-import com.scheda.app.ui.components.glassAdapt
 import com.scheda.app.ui.components.glassToolbarInset
 import com.scheda.app.ui.components.glassBackdropBlur
 import com.scheda.app.file.PendingWrites
@@ -70,10 +72,14 @@ import com.scheda.app.model.SelectionAction
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.nativeCanvas
@@ -83,6 +89,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -99,6 +106,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -122,6 +130,7 @@ import com.scheda.app.ui.canvas.ArrayOverlay
 import com.scheda.app.ui.canvas.NumArrayOverlay
 import com.scheda.app.ui.canvas.NudgePad
 import com.scheda.app.ui.canvas.ShareFrameOverlay
+import com.scheda.app.ui.canvas.renderColor
 import com.scheda.app.ui.components.OrthoIcon
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import com.kyant.backdrop.drawBackdrop
@@ -143,6 +152,14 @@ import com.scheda.app.ui.components.GlassMenuLayer
 import com.scheda.app.ui.components.GlassMenuSlot
 import com.scheda.app.ui.components.SchedaDropdownMenu
 import com.scheda.app.ui.home.HomeScreen
+import com.scheda.app.ui.theme.LocalSchedaColors
+import com.scheda.app.ui.theme.ThemePrefsStore
+import com.scheda.app.ui.theme.schedaDialogContainer
+import com.scheda.app.ui.theme.schedaDialogTitleColor
+import com.scheda.app.ui.theme.schedaDialogTextColor
+import com.scheda.app.ui.theme.schedaFieldColors
+import com.scheda.app.ui.theme.schedaFieldColorsDefault
+import com.scheda.app.ui.theme.schedaTextButtonColors
 import com.scheda.app.viewmodel.DrawingViewModel
 import com.scheda.app.viewmodel.HomeViewModel
 import java.io.File
@@ -152,10 +169,11 @@ import androidx.compose.foundation.lazy.items
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
-fun MainScreen() {
+fun MainScreen(theme: ThemePrefsStore) {
     // 退出诊断：启动时读取系统记录的上次退出原因并弹窗
     ExitDiagnostics()
     val ctx = LocalContext.current
+    val c = LocalSchedaColors.current
     val sm = remember { StorageManager(ctx) }
     val ser = remember { SchedaSerializer(ctx) }
     val rec = remember { RecoveryManager(ser) }
@@ -163,6 +181,11 @@ fun MainScreen() {
     val rbm = remember { RecycleBinManager(sm) }
     val dvm: DrawingViewModel = viewModel(factory = remember { DrawingViewModelFactory(sm, ser, rec) })
     val hvm: HomeViewModel = viewModel(factory = remember { HomeViewModelFactory(sm, sh, ser, rbm) })
+
+    // 启动时后台清理已删除/改名源文件的孤儿打开缓存
+    LaunchedEffect(sm) {
+        withContext(Dispatchers.IO) { sm.cleanupOpenCache() }
+    }
 
     val setupInit = remember { sm.isInitialized }
     var setup by remember { mutableStateOf(setupInit) }
@@ -220,20 +243,20 @@ fun MainScreen() {
     if (needPerm) {
         Dialog(onDismissRequest = { }) {
             GlassOverlayEffect()
-            Surface(shape = RoundedCornerShape(16.dp), color = Color(0xE0FFFFFF), modifier = Modifier.width(320.dp)) {
+            Surface(shape = RoundedCornerShape(16.dp), color = c.surface, modifier = Modifier.width(320.dp)) {
                 Column(Modifier.padding(24.dp)) {
-                    Icon(Icons.Outlined.Folder, null, Modifier.size(40.dp).align(Alignment.CenterHorizontally), tint = Color(0xFF1565C0))
+                    Icon(Icons.Outlined.Folder, null, Modifier.size(40.dp).align(Alignment.CenterHorizontally), tint = c.accentText)
                     Spacer(Modifier.height(16.dp))
-                    Text("需要文件访问权限", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Color(0xFF2A2A2A),
+                    Text("需要文件访问权限", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = c.textPrimary,
                         modifier = Modifier.align(Alignment.CenterHorizontally))
                     Spacer(Modifier.height(12.dp))
-                    Text("Scheda 需要「所有文件访问」权限\n来读写图纸。", fontSize = 14.sp, color = Color(0xFF666666))
+                    Text("Scheda 需要「所有文件访问」权限\n来读写图纸。", fontSize = 14.sp, color = c.textSecondary)
                     Spacer(Modifier.height(8.dp))
-                    Text("请前往系统设置开启。", fontSize = 14.sp, color = Color(0xFF777777))
+                    Text("请前往系统设置开启。", fontSize = 14.sp, color = c.textTertiary)
                     Spacer(Modifier.height(24.dp))
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                         TextButton(onClick = { needPerm = false; setup = false },
-                            colors = ButtonDefaults.textButtonColors(contentColor = Color(0xFF666666))) { Text("稍后") }
+                            colors = ButtonDefaults.textButtonColors(contentColor = c.textSecondary)) { Text("稍后") }
                         Spacer(Modifier.width(8.dp))
                         TextButton(onClick = {
                             val intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:com.scheda.app"))
@@ -248,6 +271,34 @@ fun MainScreen() {
 
     var screen by remember { mutableStateOf("home") }
     val scope = rememberCoroutineScope()
+    val openRequestSeq = remember { java.util.concurrent.atomic.AtomicLong(0L) }
+    // 打开/新建期间：openInProgress 用于重复点击防护；延迟 150ms 显示遮罩，避免快速热恢复闪烁
+    var openInProgress by remember { mutableStateOf(false) }
+    var openBusyText by remember { mutableStateOf("正在打开图纸…") }
+    var showOpenOverlay by remember { mutableStateOf(false) }
+    val openEpoch = remember { java.util.concurrent.atomic.AtomicLong(0L) }
+    LaunchedEffect(openInProgress, openBusyText) {
+        if (openInProgress) {
+            delay(150)
+            if (openInProgress) showOpenOverlay = true
+        } else {
+            showOpenOverlay = false
+        }
+    }
+    // 首页后台保存提示（轻量轮询，不阻塞 UI）
+    val savePending by produceState(initialValue = false, screen) {
+        while (screen == "home") {
+            value = PendingWrites.hasPendingWrites()
+            delay(120)
+        }
+        value = false
+    }
+    fun cancelOpenBusy() {
+        openRequestSeq.incrementAndGet()
+        openEpoch.incrementAndGet()
+        openInProgress = false
+        showOpenOverlay = false
+    }
     // DXF 导入（导航级状态）
     var dxfImportPrims by remember { mutableStateOf<List<DrawingPrimitive>?>(null) }
     var dxfImportMode by remember { mutableStateOf(DxfImportMode.MAIN) }
@@ -272,44 +323,189 @@ fun MainScreen() {
             var showNewDlg by remember { mutableStateOf(false) }
             var newType by remember { mutableStateOf("drawing") }
             var nf by remember { mutableStateOf("") }
+            // 设置页：从首页顶栏进入；返回键 / 返回箭头回首页（SettingsScreen 自带 BackHandler）
+            var showSettings by remember { mutableStateOf(false) }
 
-            HomeScreen(
+            // 设置页进入/返回动画：与「画图」页同一套转场——新页从右滑入并渐显，旧页向左滑出渐隐；
+            // 返回时反向（从首页左滑回位）。
+            AnimatedContent(
+                targetState = showSettings,
+                transitionSpec = {
+                    if (targetState) {
+                        (fadeIn() + slideInHorizontally { it }) togetherWith
+                        (fadeOut() + slideOutHorizontally { -it })
+                    } else {
+                        (fadeIn() + slideInHorizontally { -it }) togetherWith
+                        (fadeOut() + slideOutHorizontally { it })
+                    }
+                }
+            ) { showSet ->
+            if (showSet) {
+                SettingsScreen(theme = theme, onBack = { showSettings = false })
+            } else HomeScreen(
                 vm = hvm,
                 onOpen = { f, name ->
                     CrashRecorder.note("打开图纸 $name")
-                    scope.launch {
-                        // 先等上一张图的快照（buildDocument）完成，再清空 ViewModel：
-                        // 快照读的是活状态，提前 clear 会让旧文件的保存任务把空文档写进去。
-                        // 写盘不需要等——快照完成后旧文件的数据已不可变，落盘可以在后台继续。
-                        // 30 秒仍超时说明存储/线程异常：宁可让用户重试，也不冒险切换。
-                        if (!PendingWrites.awaitAllSnapshots()) {
-                            Toast.makeText(ctx, "上一张图纸还在保存，请稍后重试", Toast.LENGTH_SHORT).show()
-                            return@launch
-                        }
-                        curFile = f
-                        curName = name
-                        // 打开是异步的，先清空上一张图的画布数据，避免加载期间继续渲染旧图
-                        dvm.clearForDocumentSwitch()
-                        screen = "drawing"
-                        val doc = withContext(Dispatchers.IO) { sm.loadDocument(f) }
-                        if (doc != null) {
-                            val data = withContext(Dispatchers.Default) { ser.fromDocument(doc) }
-                            withContext(Dispatchers.Main) {
+                    // 重复点击防护：打开/新建流程进行中时忽略新的打开请求
+                    if (!openInProgress) {
+                        val requestId = openRequestSeq.incrementAndGet()
+                        val openToken = openEpoch.incrementAndGet()
+                        openBusyText = "正在打开「$name」…"
+                        openInProgress = true
+                        scope.launch {
+                            try {
+                                // 1) 同图热恢复：目标仍是当前活文档 + 身份/在途保存校验通过 → 直接回画布。
+                                //    不 awaitWritten、不读缓存、不重新 apply、不 cancelHistoryBackfill。
+                                if (dvm.canHotResume(f)) {
+                                    if (openRequestSeq.get() != requestId) return@launch
+                                    // 热恢复入口也递增请求号：作废任何更早的滞留打开协程
+                                    openRequestSeq.incrementAndGet()
+                                    curFile = f
+                                    curName = name
+                                    if (dvm.lastSaveFailed) {
+                                        Toast.makeText(
+                                            ctx,
+                                            "上次保存失败，已恢复内存中的最新内容；退出时会重试保存",
+                                            Toast.LENGTH_LONG
+                                        ).show()
+                                    }
+                                    screen = "drawing"
+                                    return@launch
+                                }
+                                // 2) 等上一张图的保存快照（现在是主线程同步浅捕获，正常已瞬时完成）
+                                when (PendingWrites.awaitAllSnapshots()) {
+                                    PendingWrites.SnapshotResult.TIMEOUT -> {
+                                        Toast.makeText(ctx, "上一张图纸还在保存，请稍后重试", Toast.LENGTH_SHORT).show()
+                                        return@launch
+                                    }
+                                    PendingWrites.SnapshotResult.FAILED -> {
+                                        Toast.makeText(ctx, "上一张图纸保存失败，请稍后重试打开", Toast.LENGTH_SHORT).show()
+                                        return@launch
+                                    }
+                                    PendingWrites.SnapshotResult.SUCCESS -> {}
+                                }
+                                if (openRequestSeq.get() != requestId) return@launch
+                                // 3) 同一文件的后台写盘：区分成功/失败/超时；失败提示读的是磁盘旧版本，超时拒绝
+                                when (PendingWrites.awaitWritten(f.absoluteFile.absolutePath, 30_000)) {
+                                    PendingWrites.WaitResult.TIMEOUT -> {
+                                        Toast.makeText(ctx, "上一张图纸还在保存，请稍后重试", Toast.LENGTH_SHORT).show()
+                                        return@launch
+                                    }
+                                    PendingWrites.WaitResult.FAILED -> {
+                                        Toast.makeText(ctx, "上次保存失败，将打开磁盘上的旧版本", Toast.LENGTH_LONG).show()
+                                    }
+                                    PendingWrites.WaitResult.SUCCESS,
+                                    PendingWrites.WaitResult.NONE -> {}
+                                }
+                                if (openRequestSeq.get() != requestId) return@launch
+                                // 4) 内存最近一张缓存：直接恢复，不读盘不解析文档
+                                val memoryHit = try {
+                                    dvm.tryLoadFromMemoryCache(f)
+                                } catch (t: Throwable) {
+                                    android.util.Log.e("MainScreen", "内存打开缓存恢复失败，回退正常解析", t)
+                                    false
+                                }
+                                if (memoryHit) {
+                                    curFile = f
+                                    curName = name
+                                    screen = "drawing"
+                                    return@launch
+                                }
+                                // 5) 磁盘二进制预热快照：校验通过后先解出数据，再切屏（不出现空画布）
+                                val cached = withContext(Dispatchers.IO) {
+                                    runCatching { sm.openCache.readDisk(f) }.getOrNull()
+                                }
+                                if (openRequestSeq.get() != requestId) return@launch
+                                if (cached != null) {
+                                    val applied = try {
+                                        dvm.loadExistingData(cached, f)
+                                        true
+                                    } catch (t: Throwable) {
+                                        android.util.Log.e("MainScreen", "磁盘打开缓存恢复失败，回退正常解析", t)
+                                        false
+                                    }
+                                    if (applied) {
+                                        curFile = f
+                                        curName = name
+                                        if (cached.primitives.isEmpty()) {
+                                            Toast.makeText(ctx, "空白图纸，无任何元素", Toast.LENGTH_SHORT).show()
+                                        }
+                                        screen = "drawing"
+                                        return@launch
+                                    }
+                                }
+                                // 6) 缓存未命中/失效：先切空画布再正常解析；返回键（onBack）递增请求号可取消加载
+                                if (openRequestSeq.get() != requestId) return@launch
+                                curFile = f
+                                curName = name
+                                dvm.clearForDocumentSwitch()
+                                screen = "drawing"
+                                val doc = try {
+                                    withContext(Dispatchers.IO) { sm.loadDocument(f) }
+                                } catch (t: Throwable) {
+                                    android.util.Log.e("MainScreen", "读取图纸失败: ${f.absolutePath}", t)
+                                    null
+                                }
+                                // 已被取消/被新请求接管：不碰 ViewModel（半状态由 onBack 清理或新请求覆盖）
+                                if (openRequestSeq.get() != requestId) return@launch
+                                if (doc == null) {
+                                    dvm.resetAfterFailedOpen()
+                                    curFile = null
+                                    curName = ""
+                                    Toast.makeText(ctx, "无法打开文件", Toast.LENGTH_SHORT).show()
+                                    screen = "home"
+                                    return@launch
+                                }
+                                val data = try {
+                                    withContext(Dispatchers.Default) { ser.fromDocument(doc) }
+                                } catch (t: Throwable) {
+                                    android.util.Log.e("MainScreen", "转换图纸失败: ${f.absolutePath}", t)
+                                    null
+                                }
+                                if (openRequestSeq.get() != requestId) return@launch
+                                if (data == null) {
+                                    dvm.resetAfterFailedOpen()
+                                    curFile = null
+                                    curName = ""
+                                    Toast.makeText(ctx, "无法打开文件", Toast.LENGTH_SHORT).show()
+                                    screen = "home"
+                                    return@launch
+                                }
                                 if (data.primitives.isEmpty()) {
                                     Toast.makeText(ctx, "空白图纸，无任何元素", Toast.LENGTH_SHORT).show()
                                 }
-                                dvm.loadExistingData(data, f)
-                            }
-                        } else {
-                            withContext(Dispatchers.Main) {
-                                Toast.makeText(ctx, "无法打开文件", Toast.LENGTH_SHORT).show()
-                                screen = "home"
+                                // 正常解析成功后顺手重建磁盘预热快照
+                                val applied = try {
+                                    dvm.loadExistingData(data, f, rebuildDiskCache = true)
+                                    true
+                                } catch (t: Throwable) {
+                                    android.util.Log.e("MainScreen", "应用图纸数据失败: ${f.absolutePath}", t)
+                                    false
+                                }
+                                if (!applied) {
+                                    dvm.resetAfterFailedOpen()
+                                    curFile = null
+                                    curName = ""
+                                    Toast.makeText(ctx, "无法打开文件", Toast.LENGTH_SHORT).show()
+                                    screen = "home"
+                                }
+                            } finally {
+                                // 只有本次打开未被取消/取代时才收尾忙碌态，避免旧协程清掉新打开状态
+                                if (openEpoch.get() == openToken) {
+                                    openInProgress = false
+                                }
                             }
                         }
                     }
                 },
-                onNew = { showNewDlg = true }
+                onNew = {
+                    // 新建入口递增请求号：作废任何仍在等待/加载的旧打开协程，防止其随后覆盖新建文档
+                    cancelOpenBusy()
+                    showNewDlg = true
+                },
+                onSettings = { showSettings = true }
             )
+            }
 
             if (showNewDlg) {
                 val focusReq = remember { FocusRequester() }
@@ -317,29 +513,26 @@ fun MainScreen() {
                 var nfTv by remember { mutableStateOf(TextFieldValue(nf)) }
                 Dialog(onDismissRequest = { showNewDlg = false; nf = "" }) {
             GlassOverlayEffect()
-                    Surface(shape = RoundedCornerShape(16.dp), color = Color(0xE0FFFFFF), modifier = Modifier.width(300.dp)) {
+                    Surface(shape = RoundedCornerShape(16.dp), color = c.surface, modifier = Modifier.width(300.dp)) {
                         Column(Modifier.padding(20.dp)) {
-                            Text("新建", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Color(0xFF2A2A2A))
+                            Text("新建", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = c.textPrimary)
                             Spacer(Modifier.height(12.dp))
                             OutlinedTextField(nfTv, { nfTv = it; nf = it.text }, label = { Text("名称") }, singleLine = true,
                                 modifier = Modifier.fillMaxWidth().focusRequester(focusReq).onFocusChanged { if (it.isFocused) nfTv = nfTv.copy(selection = TextRange(0, nfTv.text.length)) },
-                                colors = OutlinedTextFieldDefaults.colors(
-                                    focusedBorderColor = Color(0xFF64B5F6), unfocusedBorderColor = Color(0xFF666666),
-                                    cursorColor = Color(0xFF2A2A2A), focusedTextColor = Color(0xFF2A2A2A), unfocusedTextColor = Color(0xFF2A2A2A),
-                                    focusedLabelColor = Color(0xFF64B5F6), unfocusedLabelColor = Color(0xFFAAAAAA)))
+                                colors = schedaFieldColors())
                             Spacer(Modifier.height(8.dp))
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 RadioButton(newType == "drawing", { newType = "drawing" },
-                                    colors = RadioButtonDefaults.colors(selectedColor = Color(0xFF64B5F6), unselectedColor = Color(0xFF666666)))
-                                Text(" 画图", fontSize = 12.sp, color = Color(0xFF666666), modifier = Modifier.padding(end = 16.dp))
+                                    colors = RadioButtonDefaults.colors(selectedColor = Color(0xFF64B5F6), unselectedColor = c.outline))
+                                Text(" 画图", fontSize = 12.sp, color = c.textSecondary, modifier = Modifier.padding(end = 16.dp))
                                 RadioButton(newType == "folder", { newType = "folder" },
-                                    colors = RadioButtonDefaults.colors(selectedColor = Color(0xFF64B5F6), unselectedColor = Color(0xFF666666)))
-                                Text(" 文件夹", fontSize = 12.sp, color = Color(0xFF666666))
+                                    colors = RadioButtonDefaults.colors(selectedColor = Color(0xFF64B5F6), unselectedColor = c.outline))
+                                Text(" 文件夹", fontSize = 12.sp, color = c.textSecondary)
                             }
                             Spacer(Modifier.height(12.dp))
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                                 TextButton(onClick = { showNewDlg = false; nf = "" },
-                                    colors = ButtonDefaults.textButtonColors(contentColor = Color(0xFF666666))) { Text("取消") }
+                                    colors = ButtonDefaults.textButtonColors(contentColor = c.textSecondary)) { Text("取消") }
                                 Spacer(Modifier.width(8.dp))
                                 TextButton(onClick = {
                                     if (nf.isNotBlank()) {
@@ -347,27 +540,63 @@ fun MainScreen() {
                                             "drawing" -> {
                                                 val parent = hvm.curDir ?: sm.getRoot()
                                                 if (parent == null) { Toast.makeText(ctx, "无法确定保存位置", Toast.LENGTH_SHORT).show(); return@TextButton }
-                                                val f = sm.createDocumentIn(nf.trim(), parent)
+                                                val newName = nf.trim()
+                                                val f = sm.createDocumentIn(newName, parent)
                                                 if (f != null) {
+                                                    // 新建入口递增请求号并占用打开忙碌通道：作废滞留的旧 onOpen 协程，
+                                                    // 防止其稍后完成时切回旧画布或覆盖新建文档。
+                                                    val requestId = openRequestSeq.incrementAndGet()
+                                                    val openToken = openEpoch.incrementAndGet()
+                                                    openBusyText = "正在新建「$newName」…"
+                                                    openInProgress = true
                                                     scope.launch {
-                                                        // 与打开一致：先等上一张图的快照完成，再切界面/改 ViewModel 状态，
-                                                        // 避免上一张图的 buildDocument 读到新建后的状态
-                                                        if (!PendingWrites.awaitAllSnapshots()) {
-                                                            // 走新建时文件已经落盘：失败要清掉，否则重试会撞「同名图纸已存在」
-                                                            if (f != null) f.delete()
-                                                            Toast.makeText(ctx, "上一张图纸还在保存，请稍后重试", Toast.LENGTH_SHORT).show()
-                                                            return@launch
+                                                        try {
+                                                            // 与打开一致：先等上一张图的保存快照完成（现已瞬时），
+                                                            // 再切界面/写文件/改 ViewModel 状态
+                                                            when (PendingWrites.awaitAllSnapshots()) {
+                                                                PendingWrites.SnapshotResult.TIMEOUT -> {
+                                                                    f.delete()
+                                                                    Toast.makeText(ctx, "上一张图纸还在保存，请稍后重试", Toast.LENGTH_SHORT).show()
+                                                                    return@launch
+                                                                }
+                                                                PendingWrites.SnapshotResult.FAILED -> {
+                                                                    f.delete()
+                                                                    Toast.makeText(ctx, "上一张图纸保存失败，请稍后重试", Toast.LENGTH_SHORT).show()
+                                                                    return@launch
+                                                                }
+                                                                PendingWrites.SnapshotResult.SUCCESS -> {}
+                                                            }
+                                                            if (openRequestSeq.get() != requestId) {
+                                                                f.delete()
+                                                                return@launch
+                                                            }
+                                                            val doc = SchedaDocument(
+                                                                name = newName, primitives = emptyList(),
+                                                                layers = listOf(SerializableLayer(id = 0, name = "图层0")),
+                                                                activeLayerId = 0, blockDefs = emptyList(),
+                                                                canvasScale = 1f, canvasOffsetX = 0f, canvasOffsetY = 0f
+                                                            )
+                                                            val saved = withContext(Dispatchers.IO) {
+                                                                runCatching { sm.saveToFile(f, doc) }.getOrDefault(false)
+                                                            }
+                                                            if (openRequestSeq.get() != requestId) {
+                                                                // 被取消/取代：删掉刚创建的文件，避免留下空占位
+                                                                f.delete()
+                                                                return@launch
+                                                            }
+                                                            if (!saved) {
+                                                                f.delete()
+                                                                Toast.makeText(ctx, "新建图纸失败", Toast.LENGTH_SHORT).show()
+                                                                return@launch
+                                                            }
+                                                            curFile = f; curName = newName
+                                                            screen = "drawing"
+                                                            dvm.loadExistingDocument(doc, f)
+                                                        } finally {
+                                                            if (openEpoch.get() == openToken) {
+                                                                openInProgress = false
+                                                            }
                                                         }
-                                                        curFile = f; curName = nf.trim()
-                                                        screen = "drawing"
-                                                        val doc = SchedaDocument(
-                                                            name = nf.trim(), primitives = emptyList(),
-                                                            layers = listOf(SerializableLayer(id = 0, name = "图层0")),
-                                                            activeLayerId = 0, blockDefs = emptyList(),
-                                                            canvasScale = 1f, canvasOffsetX = 0f, canvasOffsetY = 0f
-                                                        )
-                                                        sm.saveToFile(f, doc)
-                                                        dvm.loadExistingDocument(doc, f)
                                                     }
                                                 } else {
                                                     Toast.makeText(ctx, "同名图纸已存在", Toast.LENGTH_SHORT).show()
@@ -395,8 +624,15 @@ fun MainScreen() {
             vm = dvm,
             sh = sh,
             onBack = {
+                // 退出图纸/回首页：递增请求号，作废任何滞留的打开协程，防止其稍后把界面切回画布。
+                openRequestSeq.incrementAndGet()
+                if (openInProgress) {
+                    // 回退加载期间按返回：取消加载并清掉清空画布后的半状态（不保存空文档）
+                    cancelOpenBusy()
+                    dvm.resetAfterFailedOpen()
+                }
                 dvm.saveSettings()
-                // 同步落盘（内部为流式写入，不在主线程堆整串 JSON）：退出时必须拿到已提交的文件
+                // 浅捕获后后台落盘（不在主线程做序列化/写盘）
                 dvm.saveNow()
                 hvm.refresh()
                 screen = "home"
@@ -448,6 +684,35 @@ fun MainScreen() {
         )
     }
     }
+    // 首页后台保存中的轻量提示（不阻塞操作）
+    if (savePending && screen == "home") {
+        Surface(
+            modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 24.dp),
+            shape = RoundedCornerShape(20.dp),
+            color = c.surface,
+            shadowElevation = 4.dp
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(14.dp),
+                    color = Color(0xFF4B9CD3),
+                    strokeWidth = 2.dp
+                )
+                Spacer(Modifier.width(8.dp))
+                Text("正在后台保存…", fontSize = 12.sp, color = c.textPrimary)
+            }
+        }
+    }
+    if (showOpenOverlay) {
+        OpenProgressOverlay(text = openBusyText)
+    }
+    // 首页等待打开/新建期间按返回键：取消本次请求（不阻塞首页导航）
+    BackHandler(enabled = openInProgress && screen == "home") {
+        cancelOpenBusy()
+    }
     }
 }
 
@@ -455,7 +720,8 @@ fun MainScreen() {
 
 @Composable
 private fun SetupScreen(onSel: () -> Unit) {
-    Surface(Modifier.fillMaxSize(), color = Color(0xFFF5F6F8)) {
+    val c = LocalSchedaColors.current
+    Surface(Modifier.fillMaxSize(), color = c.bg) {
         Column(Modifier.fillMaxSize().padding(48.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center) {
@@ -470,11 +736,11 @@ private fun SetupScreen(onSel: () -> Unit) {
                 }
             }
             Spacer(Modifier.height(24.dp))
-            Text("Scheda", fontSize = 28.sp, fontWeight = FontWeight.Bold, color = Color(0xFF2A2A2A), letterSpacing = 2.sp)
+            Text("Scheda", fontSize = 28.sp, fontWeight = FontWeight.Bold, color = c.textPrimary, letterSpacing = 2.sp)
             Spacer(Modifier.height(8.dp))
-            Text("随手画", fontSize = 16.sp, color = Color(0xFF999999))
+            Text("随手画", fontSize = 16.sp, color = c.textDisabled)
             Spacer(Modifier.height(4.dp))
-            Text("简单、流畅的工程画图工具", fontSize = 13.sp, color = Color(0xFF888888))
+            Text("简单、流畅的工程画图工具", fontSize = 13.sp, color = c.textTertiary)
             Spacer(Modifier.height(48.dp))
             Surface(
                 onClick = onSel,
@@ -491,7 +757,7 @@ private fun SetupScreen(onSel: () -> Unit) {
                 }
             }
             Spacer(Modifier.height(16.dp))
-            Text("需要「所有文件访问」权限来读写图纸", fontSize = 12.sp, color = Color(0xFF888888))
+            Text("需要「所有文件访问」权限来读写图纸", fontSize = 12.sp, color = c.textTertiary)
         }
     }
 }
@@ -506,6 +772,7 @@ private fun BoxScope.TextSearchBar(
     onClose: () -> Unit,
     onPanelTouch: (Boolean) -> Unit
 ) {
+    val c = LocalSchedaColors.current
     val focusReq = remember { FocusRequester() }
     LaunchedEffect(Unit) { delay(80); focusReq.requestFocus() }
     var query by remember { mutableStateOf("") }
@@ -532,39 +799,39 @@ private fun BoxScope.TextSearchBar(
             .fillMaxWidth(0.92f).widthIn(max = 460.dp)
             .panelTouchGuard(onPanelTouch),
         shape = RoundedCornerShape(14.dp),
-        color = Color(0xF2FFFFFF),
+        color = c.card,
         shadowElevation = 6.dp
     ) {
         Row(Modifier.padding(horizontal = 6.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onClose, modifier = Modifier.size(28.dp)) {
-                Icon(Icons.Outlined.Close, "关闭搜索", Modifier.size(18.dp), tint = Color(0xFF777777))
+                Icon(Icons.Outlined.Close, "关闭搜索", Modifier.size(18.dp), tint = c.textTertiary)
             }
             OutlinedTextField(
                 value = query,
                 onValueChange = { query = it },
                 modifier = Modifier.weight(1f).height(48.dp).focusRequester(focusReq),
                 singleLine = true,
-                placeholder = { Text("搜索画布文字 / 数字", fontSize = 12.sp, color = Color(0xFF999999)) },
+                placeholder = { Text("搜索画布文字 / 数字", fontSize = 12.sp, color = c.textDisabled) },
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                 keyboardActions = KeyboardActions(onSearch = { go(1) }),
                 colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = Color(0xFF64B5F6), unfocusedBorderColor = Color(0xFFBBBBBB),
-                    cursorColor = Color(0xFF2A2A2A), focusedTextColor = Color(0xFF2A2A2A),
-                    unfocusedTextColor = Color(0xFF2A2A2A), focusedLabelColor = Color(0xFF64B5F6),
-                    unfocusedLabelColor = Color(0xFFAAAAAA))
+                    focusedBorderColor = Color(0xFF64B5F6), unfocusedBorderColor = if (c.dark) c.outline else Color(0xFFBBBBBB),
+                    cursorColor = c.textPrimary, focusedTextColor = c.textPrimary,
+                    unfocusedTextColor = c.textPrimary, focusedLabelColor = Color(0xFF64B5F6),
+                    unfocusedLabelColor = if (c.dark) c.textDisabled else Color(0xFFAAAAAA))
             )
             Text(
                 if (hits.isEmpty()) "0/0" else "${current + 1}/${hits.size}",
-                fontSize = 11.sp, color = Color(0xFF666666),
+                fontSize = 11.sp, color = c.textSecondary,
                 modifier = Modifier.padding(horizontal = 2.dp)
             )
             IconButton(onClick = { go(-1) }, enabled = hits.isNotEmpty(), modifier = Modifier.size(28.dp)) {
                 Icon(Icons.Outlined.KeyboardArrowUp, "上一个", Modifier.size(18.dp),
-                    tint = if (hits.isNotEmpty()) Color(0xFF2A2A2A) else Color(0xFFBBBBBB))
+                    tint = if (hits.isNotEmpty()) c.textPrimary else c.textFaint)
             }
             IconButton(onClick = { go(1) }, enabled = hits.isNotEmpty(), modifier = Modifier.size(28.dp)) {
                 Icon(Icons.Outlined.KeyboardArrowDown, "下一个", Modifier.size(18.dp),
-                    tint = if (hits.isNotEmpty()) Color(0xFF2A2A2A) else Color(0xFFBBBBBB))
+                    tint = if (hits.isNotEmpty()) c.textPrimary else c.textFaint)
             }
         }
     }
@@ -592,8 +859,10 @@ private fun BoxScope.GlassTopBar(
     onSave: () -> Unit = {},
     onDiscard: () -> Unit = {},
 ) {
+    val c = LocalSchedaColors.current
     val glass = backdrop != null
-    val fg: (Color) -> Color = { c -> glassAdapt(c, glass) }
+    // 玻璃面前景色：浅色下白字压深，深色下玻璃膜本身是深色 → 原样（见 SchedaColors.onGlass）
+    val fg: (Color) -> Color = { col -> if (glass) c.onGlass(col) else col }
     Row(
         modifier = Modifier
             .align(Alignment.TopCenter)
@@ -601,8 +870,8 @@ private fun BoxScope.GlassTopBar(
             .glassSurface(
                 backdrop = backdrop,
                 shape = RoundedCornerShape(bottomStart = 20.dp, bottomEnd = 20.dp),
-                tint = Color(0x3D8CBEFA),
-                fallback = Color(0xFF2A2A2A)
+                tint = c.glassTintTopBar,
+                fallback = c.glassFallback
             )
             .panelTouchGuard(onPanelTouch)
             .statusBarsPadding()
@@ -659,7 +928,6 @@ private fun BoxScope.GlassTopBar(
             SchedaDropdownMenu(
                 expanded = moreExpanded,
                 onDismissRequest = { moreExpanded = false; shareSubmenu = false },
-                containerColor = Color(0xF7FFFFFF),
                 alignEnd = true,
             ) {
                 DropdownMenuRow("导入 DXF", Icons.Outlined.InsertDriveFile) {
@@ -683,7 +951,6 @@ private fun BoxScope.GlassTopBar(
             SchedaDropdownMenu(
                 expanded = moreExpanded && shareSubmenu,
                 onDismissRequest = { moreExpanded = false; shareSubmenu = false },
-                containerColor = Color(0xF7FFFFFF),
                 alignEnd = true,
                 slot = GlassMenuSlot.SECONDARY,
             ) {
@@ -703,10 +970,10 @@ private fun BoxScope.GlassTopBar(
 private fun DropdownMenuRow(
     label: String,
     icon: ImageVector,
-    tint: Color = Color(0xFF2A2A2A),
     trailing: ImageVector? = null,
     onClick: () -> Unit,
 ) {
+    val c = LocalSchedaColors.current
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -717,10 +984,47 @@ private fun DropdownMenuRow(
     ) {
         Icon(icon, contentDescription = null, modifier = Modifier.size(18.dp), tint = Color(0xFF4B9CD3))
         Spacer(Modifier.width(10.dp))
-        Text(label, fontSize = 14.sp, color = tint)
+        Text(label, fontSize = 14.sp, color = c.textPrimary)
         Spacer(Modifier.weight(1f))
         if (trailing != null) {
-            Icon(trailing, contentDescription = null, modifier = Modifier.size(16.dp), tint = Color(0xFF78909C))
+            Icon(trailing, contentDescription = null, modifier = Modifier.size(16.dp), tint = c.textTertiary)
+        }
+    }
+}
+
+/**
+ * 打开/新建期间的非模态遮罩：不透传点击（防重复点击），但不占 Dialog 窗口，
+ * 系统返回键仍能到达首页/画布以取消加载。
+ */
+@Composable
+private fun OpenProgressOverlay(
+    text: String,
+) {
+    val c = LocalSchedaColors.current
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.28f))
+            .pointerInput(Unit) { detectTapGestures { } },
+        contentAlignment = Alignment.Center,
+    ) {
+        Surface(
+            shape = RoundedCornerShape(20.dp),
+            color = c.surface,
+            shadowElevation = 8.dp,
+        ) {
+            Column(
+                modifier = Modifier.padding(horizontal = 24.dp, vertical = 22.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(34.dp),
+                    color = Color(0xFF4B9CD3),
+                    strokeWidth = 3.dp,
+                )
+                Spacer(Modifier.height(14.dp))
+                Text(text, fontSize = 14.sp, color = c.textPrimary)
+            }
         }
     }
 }
@@ -729,42 +1033,46 @@ private fun DropdownMenuRow(
 private fun ShareProgressOverlay(
     visible: Boolean,
     text: String,
-    backdrop: com.kyant.backdrop.Backdrop?,
 ) {
-    AnimatedVisibility(
-        visible = visible,
-        enter = fadeIn(tween(120)) + scaleIn(tween(180), initialScale = 0.92f),
-        exit = fadeOut(tween(120)) + scaleOut(tween(120), targetScale = 0.96f),
-    ) {
-        GlassOverlayEffect()
-        Box(
-            Modifier
-                .fillMaxSize()
-                .background(Color(0x55000000))
-                .pointerInput(Unit) { detectTapGestures { } },
-            contentAlignment = Alignment.Center,
+    val c = LocalSchedaColors.current
+    // 由过渡状态驱动 Dialog 挂载：visible 变 false 后保持窗口直到 exit（fade+scale）播完再卸载，
+    // 首次出现从 false→true 同样播 enter（currentState 反映正在播放的动画，播完才真正卸载）
+    val visibleState = remember { MutableTransitionState(false) }
+    visibleState.targetState = visible
+    if (visibleState.currentState || visibleState.targetState) {
+        Dialog(
+            onDismissRequest = { },
+            properties = DialogProperties(
+                dismissOnBackPress = false,
+                dismissOnClickOutside = false,
+            )
         ) {
-            Box(
-                Modifier
-                    .width(220.dp)
-                    .clip(RoundedCornerShape(20.dp))
-                    .glassSurface(
-                        backdrop = backdrop,
-                        shape = RoundedCornerShape(20.dp),
-                        tint = Color(0xCCFFFFFF),
-                        fallback = Color(0xF2FFFFFF),
-                    )
-                    .padding(horizontal = 24.dp, vertical = 22.dp),
-                contentAlignment = Alignment.Center,
+            GlassOverlayEffect()
+            AnimatedVisibility(
+                visibleState = visibleState,
+                enter = fadeIn(tween(120)) + scaleIn(tween(180), initialScale = 0.92f),
+                exit = fadeOut(tween(120)) + scaleOut(tween(120), targetScale = 0.96f),
             ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(34.dp),
-                        color = Color(0xFF4B9CD3),
-                        strokeWidth = 3.dp,
-                    )
-                    Spacer(Modifier.height(14.dp))
-                    Text(text, fontSize = 14.sp, color = Color(0xFF2A2A2A))
+                // 进度中不可点穿：Dialog 窗口拦截外部触摸；卡片自身再吞掉点击
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = c.surface,
+                    modifier = Modifier
+                        .width(220.dp)
+                        .pointerInput(Unit) { detectTapGestures { } },
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 24.dp, vertical = 22.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(34.dp),
+                            color = Color(0xFF4B9CD3),
+                            strokeWidth = 3.dp,
+                        )
+                        Spacer(Modifier.height(14.dp))
+                        Text(text, fontSize = 14.sp, color = c.textPrimary)
+                    }
                 }
             }
         }
@@ -785,6 +1093,8 @@ private fun DrawingScreen(
     val glassEnabled = true
     val canvasBackdrop = if (glassEnabled) rememberLayerBackdrop() else null
     val ctx = LocalContext.current
+    val c = LocalSchedaColors.current
+    val keyboardController = LocalSoftwareKeyboardController.current
     val density = androidx.compose.ui.platform.LocalDensity.current
     var canvasSz by remember { mutableStateOf(IntSize.Zero) }
     var numDlg by remember { mutableStateOf(false) }
@@ -849,13 +1159,26 @@ private fun DrawingScreen(
         }
     }
 
+    // 画布搜索框关闭动作：收起搜索条、清掉搜索命中选中并收起输入法（搜索条关闭按钮与返回手势共用）
+    val closeTextSearch: () -> Unit = {
+        textSearchDlg = false
+        vm.clearSelection()
+        keyboardController?.hide()
+    }
+
     BackHandler {
         // 分享文件生成中先吞掉返回键，避免后台任务还没结束就退出图纸。
         if (shareInProgress) return@BackHandler
         // 分享图片框选模式：返回键先退出框选，不退出图纸
         if (shareFrame != null) { shareFrame = null; return@BackHandler }
+        // TR/EX 命令态：返回键先退出命令态，不退出图纸
+        if (vm.trimExtendMode != null) { vm.cancelTrimExtend(); return@BackHandler }
+        // S（拉伸）命令态：返回键先退出命令态，不退出图纸
+        if (vm.stretchStage != null) { vm.cancelStretch(); return@BackHandler }
         // 图片管理模式中：返回键先退出管理模式（保存调整），不退出图纸
         if (vm.imageManageActive) { vm.exitImageManage(); return@BackHandler }
+        // 画布搜索框开着：返回键先关闭搜索框（不退出图纸），再按一次才退出画图
+        if (textSearchDlg) { closeTextSearch(); return@BackHandler }
         if (vm.pendingEdit.active) vm.confirmPendingEdit()
         if (vm.numArrayActive) vm.confirmNumArray()
         onBack()
@@ -871,6 +1194,8 @@ private fun DrawingScreen(
                 currentLineStyle = vm.currentLineStyle,
                 selectedIndices = vm.selection.selectedIndices,
                 isTransforming = vm.selection.isTransforming,
+                trimExtendPreview = vm.trimExtendPreview,
+                stretchTargets = vm.stretchHighlightTargets,
                 globalLineScale = vm.globalLineScale,
                 blockDefs = vm.blockDefs,
                 images = vm.images,
@@ -897,7 +1222,9 @@ private fun DrawingScreen(
                 onToggleTextOrientation = { vm.toggleHorizontalText() },
                 onToggleRangeReversed = { vm.toggleRangeReversed() },
                 currentFontSize = vm.getPendingEffectiveFontSize(),
-                selection = if (vm.arrayActive || vm.imageManageActive) null else vm.selection,
+                selection = if (vm.arrayActive || vm.imageManageActive || vm.trimExtendMode != null) null
+                    else if (vm.stretchStage != null) vm.stretchFrame
+                    else vm.selection,
                 onMoveSelected = { dx, dy -> vm.moveSelectedPrimitives(dx, dy) },
                 onRotateSelected = { r -> vm.rotateSelectedPrimitives(r) },
                 onScaleSelected = { sx, sy -> vm.scaleSelectedPrimitives(sx, sy) },
@@ -917,12 +1244,17 @@ private fun DrawingScreen(
             // 选中元素的精准微调（游戏手柄十字布局）：单击一步、长按加速（上限 16×）
             // 分享图片框选期间不显示任何实时工具栏：微调键也在其列（框选已清空选区，这里再兜一层）
             if (vm.selection.selectedIndices.isNotEmpty() && !vm.pendingEdit.active &&
-                !vm.arrayActive && !vm.imageManageActive && shareFrame == null) {
+                !vm.arrayActive && !vm.imageManageActive && vm.trimExtendMode == null &&
+                vm.stretchStage == null && shareFrame == null) {
                 NudgePad(
                     onNudge = { dx, dy -> vm.nudgeSelection(dx, dy) },
                     // 步长按画布缩放折算：任何缩放下单击 = 屏幕 1px（scale=1 时就是 1 世界单位）
                     stepUnit = screenLenToWorld(1f, vm.canvasScale),
-                    modifier = Modifier.align(Alignment.BottomEnd).padding(end = 16.dp, bottom = glassToolbarInset() + 52.dp),
+                    // 选中文字/数字类时主栏上方多出字号独立条（高 36dp + 间距 8dp），微调键跟着抬高避免被压住
+                    modifier = Modifier.align(Alignment.BottomEnd).padding(
+                        end = 16.dp,
+                        bottom = glassToolbarInset() + (if (vm.showSelectedFontBar()) 96.dp else 52.dp)
+                    ),
                     backdrop = canvasBackdrop,
                     onPanelTouch = onPanelTouch
                 )
@@ -1161,6 +1493,8 @@ private fun DrawingScreen(
             vm = vm,
             onBack = {
                 if (vm.pendingEdit.active) vm.confirmPendingEdit()
+                if (vm.trimExtendMode != null) vm.cancelTrimExtend()
+                if (vm.stretchStage != null) vm.cancelStretch()
                 onBack()
             },
             onImportDxf = { dxfPickerTarget = DxfImportMode.MAIN },
@@ -1169,19 +1503,29 @@ private fun DrawingScreen(
             onShare = {
                 if (!shareInProgress) {
                     shareInProgress = true
-                    shareProgressText = "正在准备 DXF 文件…"
+                    shareProgressText = "正在保存并准备 DXF 文件…"
                     shareScope.launch {
                         val startedAt = SystemClock.elapsedRealtime()
                         try {
                             vm.manualSave(ctx)
                             // 分享读的是落盘文件本身：必须等这次写盘完成（含最新编辑），
-                            // 不能只等快照——原子替换只保证文件完整，不保证是最新版本。
+                            // 且必须区分成功/失败/超时，不能把 isDone 当成功（否则会分享旧版本）。
                             val f = vm.getDocumentFile()
                             if (f == null) {
                                 Toast.makeText(ctx, "分享失败：文件未保存", Toast.LENGTH_SHORT).show()
                             } else {
-                                PendingWrites.awaitWritten(f.absolutePath)
-                                withContext(Dispatchers.IO) { sh.shareFile(f) }
+                                when (PendingWrites.awaitWritten(f.absoluteFile.absolutePath, 30_000)) {
+                                    PendingWrites.WaitResult.FAILED -> {
+                                        Toast.makeText(ctx, "保存失败，无法分享最新版本", Toast.LENGTH_LONG).show()
+                                    }
+                                    PendingWrites.WaitResult.TIMEOUT -> {
+                                        Toast.makeText(ctx, "保存超时，请稍后重试分享", Toast.LENGTH_LONG).show()
+                                    }
+                                    PendingWrites.WaitResult.SUCCESS,
+                                    PendingWrites.WaitResult.NONE -> {
+                                        withContext(Dispatchers.IO) { sh.shareFile(f) }
+                                    }
+                                }
                             }
                         } catch (e: Throwable) {
                             android.util.Log.e("DrawingScreen", "share dxf failed", e)
@@ -1213,7 +1557,7 @@ private fun DrawingScreen(
                 vm = vm,
                 viewportW = canvasSz.width.toFloat(),
                 viewportH = canvasSz.height.toFloat(),
-                onClose = { textSearchDlg = false; vm.clearSelection() },
+                onClose = closeTextSearch,
                 onPanelTouch = onPanelTouch
             )
         }
@@ -1232,7 +1576,6 @@ private fun DrawingScreen(
         ShareProgressOverlay(
             visible = shareInProgress,
             text = shareProgressText,
-            backdrop = canvasBackdrop,
         )
     }
 
@@ -1245,30 +1588,27 @@ private fun DrawingScreen(
         var sv by remember { mutableStateOf(TextFieldValue(text = initVal, selection = TextRange(0, initVal.length))) }
         Dialog(onDismissRequest = { numDlg = false }) {
             GlassOverlayEffect()
-            Surface(shape = RoundedCornerShape(16.dp), color = Color(0xE0FFFFFF), modifier = Modifier.width(300.dp)) {
+            Surface(shape = RoundedCornerShape(16.dp), color = c.surface, modifier = Modifier.width(300.dp)) {
                 Column(Modifier.padding(20.dp)) {
-                    Text("标注数字", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Color(0xFF2A2A2A))
+                    Text("标注数字", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = c.textPrimary)
                     Spacer(Modifier.height(12.dp))
                     OutlinedTextField(sv, { sv = it.text.filter { c -> c.isDigit() }.let { s -> TextFieldValue(s, TextRange(s.length)) } },
                         label = { Text("起始值") }, singleLine = true,
                         modifier = Modifier.fillMaxWidth().focusRequester(focusReq).onFocusChanged { if (it.isFocused) sv = sv.copy(selection = TextRange(0, sv.text.length)) },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = Color(0xFF64B5F6), unfocusedBorderColor = Color(0xFF666666),
-                            cursorColor = Color(0xFF2A2A2A), focusedTextColor = Color(0xFF2A2A2A), unfocusedTextColor = Color(0xFF2A2A2A),
-                            focusedLabelColor = Color(0xFF64B5F6), unfocusedLabelColor = Color(0xFFAAAAAA)))
+                        colors = schedaFieldColors())
                     Spacer(Modifier.height(4.dp))
-                    Text("当前: ${vm.numberLabel.currentValue}", fontSize = 14.sp, color = Color(0xFF666666))
+                    Text("当前: ${vm.numberLabel.currentValue}", fontSize = 14.sp, color = c.textSecondary)
                     Spacer(Modifier.height(8.dp))
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Checkbox(!vm.numberLabel.horizontalOnly, { vm.toggleHorizontalText() },
-                            colors = CheckboxDefaults.colors(checkedColor = Color(0xFF1565C0), uncheckedColor = Color(0xFF666666), checkmarkColor = Color(0xFF2A2A2A)))
-                        Text("竖向", fontSize = 12.sp, color = Color(0xFF666666))
+                            colors = CheckboxDefaults.colors(checkedColor = Color(0xFF1565C0), uncheckedColor = c.outline, checkmarkColor = c.textPrimary))
+                        Text("竖向", fontSize = 12.sp, color = c.textSecondary)
                     }
                     Spacer(Modifier.height(12.dp))
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                         TextButton(onClick = { numDlg = false },
-                            colors = ButtonDefaults.textButtonColors(contentColor = Color(0xFF666666))) { Text("取消") }
+                            colors = ButtonDefaults.textButtonColors(contentColor = c.textSecondary)) { Text("取消") }
                         Spacer(Modifier.width(8.dp))
                         TextButton(onClick = {
                             vm.setNumberLabelStart(sv.text.toIntOrNull() ?: 1)
@@ -1294,14 +1634,11 @@ private fun DrawingScreen(
         var evTv by remember { mutableStateOf(TextFieldValue(text = initialEnd, selection = if (isAutoIncremented) TextRange(0, initialEnd.length) else TextRange(initialEnd.length))) }
         Dialog(onDismissRequest = { rangeDlg = false }) {
             GlassOverlayEffect()
-            Surface(shape = RoundedCornerShape(16.dp), color = Color(0xE0FFFFFF), modifier = Modifier.width(300.dp)) {
+            Surface(shape = RoundedCornerShape(16.dp), color = c.surface, modifier = Modifier.width(300.dp)) {
                 Column(Modifier.padding(20.dp)) {
-                    Text("区间数字", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Color(0xFF2A2A2A))
+                    Text("区间数字", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = c.textPrimary)
                     Spacer(Modifier.height(12.dp))
-                    val fieldColors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = Color(0xFF64B5F6), unfocusedBorderColor = Color(0xFF666666),
-                        cursorColor = Color(0xFF2A2A2A), focusedTextColor = Color(0xFF2A2A2A), unfocusedTextColor = Color(0xFF2A2A2A),
-                        focusedLabelColor = Color(0xFF64B5F6), unfocusedLabelColor = Color(0xFFAAAAAA))
+                    val fieldColors = schedaFieldColors()
                     OutlinedTextField(svTv, { svTv = it.text.filter { c -> c.isDigit() }.let { s -> TextFieldValue(s, TextRange(s.length)) } },
                         label = { Text("首数字") }, singleLine = true,
                         modifier = Modifier.fillMaxWidth().focusRequester(focusStart).onFocusChanged { if (it.isFocused) svTv = svTv.copy(selection = TextRange(0, svTv.text.length)) }.pointerInput(svTv.text) { detectTapGestures { svTv = svTv.copy(selection = TextRange(0, svTv.text.length)) } },
@@ -1315,13 +1652,13 @@ private fun DrawingScreen(
                     Spacer(Modifier.height(8.dp))
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Checkbox(!vm.rangeLabel.horizontalOnly, { vm.toggleRangeOrientation() },
-                            colors = CheckboxDefaults.colors(checkedColor = Color(0xFF1565C0), uncheckedColor = Color(0xFF666666), checkmarkColor = Color(0xFF2A2A2A)))
-                        Text("竖向", fontSize = 12.sp, color = Color(0xFF666666))
+                            colors = CheckboxDefaults.colors(checkedColor = Color(0xFF1565C0), uncheckedColor = c.outline, checkmarkColor = c.textPrimary))
+                        Text("竖向", fontSize = 12.sp, color = c.textSecondary)
                     }
                     Spacer(Modifier.height(12.dp))
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                         TextButton(onClick = { rangeDlg = false },
-                            colors = ButtonDefaults.textButtonColors(contentColor = Color(0xFF666666))) { Text("取消") }
+                            colors = ButtonDefaults.textButtonColors(contentColor = c.textSecondary)) { Text("取消") }
                         Spacer(Modifier.width(8.dp))
                         TextButton(onClick = {
                             if (evTv.text.isBlank()) { focusEnd.requestFocus(); return@TextButton }
@@ -1349,14 +1686,11 @@ private fun DrawingScreen(
         var eavTv by remember { mutableStateOf(TextFieldValue(text = initialEnd, selection = TextRange(initialEnd.length))) }
         Dialog(onDismissRequest = { numArrayDlg = false }) {
             GlassOverlayEffect()
-            Surface(shape = RoundedCornerShape(16.dp), color = Color(0xE0FFFFFF), modifier = Modifier.width(300.dp)) {
+            Surface(shape = RoundedCornerShape(16.dp), color = c.surface, modifier = Modifier.width(300.dp)) {
                 Column(Modifier.padding(20.dp)) {
-                    Text("数字阵列", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Color(0xFF2A2A2A))
+                    Text("数字阵列", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = c.textPrimary)
                     Spacer(Modifier.height(12.dp))
-                    val fieldColors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = Color(0xFF64B5F6), unfocusedBorderColor = Color(0xFF666666),
-                        cursorColor = Color(0xFF2A2A2A), focusedTextColor = Color(0xFF2A2A2A), unfocusedTextColor = Color(0xFF2A2A2A),
-                        focusedLabelColor = Color(0xFF64B5F6), unfocusedLabelColor = Color(0xFFAAAAAA))
+                    val fieldColors = schedaFieldColors()
                     OutlinedTextField(savTv, { savTv = it.text.filter { c -> c.isDigit() }.let { s -> TextFieldValue(s, TextRange(s.length)) } },
                         label = { Text("首数字") }, singleLine = true,
                         modifier = Modifier.fillMaxWidth().focusRequester(focusStart).onFocusChanged { if (it.isFocused) savTv = savTv.copy(selection = TextRange(0, savTv.text.length)) }.pointerInput(savTv.text) { detectTapGestures { savTv = savTv.copy(selection = TextRange(0, savTv.text.length)) } },
@@ -1372,13 +1706,13 @@ private fun DrawingScreen(
                         Checkbox(
                             checked = abs(vm.numArrayLabel.rotationDeg % 180f) > 45f,
                             { vm.toggleNumArrayLayout() },
-                            colors = CheckboxDefaults.colors(checkedColor = Color(0xFF1565C0), uncheckedColor = Color(0xFF666666), checkmarkColor = Color(0xFF2A2A2A)))
-                        Text("竖向排列", fontSize = 12.sp, color = Color(0xFF666666))
+                            colors = CheckboxDefaults.colors(checkedColor = Color(0xFF1565C0), uncheckedColor = c.outline, checkmarkColor = c.textPrimary))
+                        Text("竖向排列", fontSize = 12.sp, color = c.textSecondary)
                     }
                     Spacer(Modifier.height(12.dp))
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                         TextButton(onClick = { numArrayDlg = false },
-                            colors = ButtonDefaults.textButtonColors(contentColor = Color(0xFF666666))) { Text("取消") }
+                            colors = ButtonDefaults.textButtonColors(contentColor = c.textSecondary)) { Text("取消") }
                         Spacer(Modifier.width(8.dp))
                         TextButton(onClick = {
                             if (eavTv.text.isBlank()) { focusEnd.requestFocus(); return@TextButton }
@@ -1401,26 +1735,23 @@ private fun DrawingScreen(
         var isVertical by remember { mutableStateOf(!vm.textHorizontalOnly) }
         Dialog(onDismissRequest = { textDlg = false; tcTv = TextFieldValue("") }) {
             GlassOverlayEffect()
-            Surface(shape = RoundedCornerShape(16.dp), color = Color(0xE0FFFFFF), modifier = Modifier.width(300.dp)) {
+            Surface(shape = RoundedCornerShape(16.dp), color = c.surface, modifier = Modifier.width(300.dp)) {
                 Column(Modifier.padding(20.dp)) {
-                    Text("输入文字", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Color(0xFF2A2A2A))
+                    Text("输入文字", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = c.textPrimary)
                     Spacer(Modifier.height(12.dp))
                     OutlinedTextField(tcTv, { tcTv = it }, label = { Text("文本") }, singleLine = false, maxLines = 3,
                         modifier = Modifier.fillMaxWidth().focusRequester(focusReq).onFocusChanged { if (it.isFocused) tcTv = tcTv.copy(selection = TextRange(0, tcTv.text.length)) },
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = Color(0xFF64B5F6), unfocusedBorderColor = Color(0xFF666666),
-                            cursorColor = Color(0xFF2A2A2A), focusedTextColor = Color(0xFF2A2A2A), unfocusedTextColor = Color(0xFF2A2A2A),
-                            focusedLabelColor = Color(0xFF64B5F6), unfocusedLabelColor = Color(0xFFAAAAAA)))
+                        colors = schedaFieldColors())
                     Spacer(Modifier.height(8.dp))
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Checkbox(isVertical, { isVertical = !isVertical },
-                            colors = CheckboxDefaults.colors(checkedColor = Color(0xFF1565C0), uncheckedColor = Color(0xFF666666), checkmarkColor = Color(0xFF2A2A2A)))
-                        Text("竖向", fontSize = 12.sp, color = Color(0xFF666666))
+                            colors = CheckboxDefaults.colors(checkedColor = Color(0xFF1565C0), uncheckedColor = c.outline, checkmarkColor = c.textPrimary))
+                        Text("竖向", fontSize = 12.sp, color = c.textSecondary)
                     }
                     Spacer(Modifier.height(12.dp))
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                         TextButton(onClick = { textDlg = false; tcTv = TextFieldValue("") },
-                            colors = ButtonDefaults.textButtonColors(contentColor = Color(0xFF666666))) { Text("取消") }
+                            colors = ButtonDefaults.textButtonColors(contentColor = c.textSecondary)) { Text("取消") }
                         Spacer(Modifier.width(8.dp))
                         TextButton(onClick = {
                             if (tcTv.text.isNotBlank()) {
@@ -1504,9 +1835,10 @@ private fun DrawingScreen(
 
     if (showClearConfirm) {
         AlertDialog(onDismissRequest = { showClearConfirm = false }, title = { Text("清空画布") },
+            containerColor = schedaDialogContainer(), titleContentColor = schedaDialogTitleColor(), textContentColor = schedaDialogTextColor(),
             text = { Text("确定要删除所有绘制内容吗？") },
-            confirmButton = { TextButton(onClick = { vm.clearAll(); showClearConfirm = false }) { Text("确认", color = Color(0xFFC62828)) } },
-            dismissButton = { TextButton(onClick = { showClearConfirm = false }) { Text("取消") } })
+            confirmButton = { TextButton(onClick = { vm.clearAll(); showClearConfirm = false }) { Text("确认", color = c.danger) } },
+            dismissButton = { TextButton(onClick = { showClearConfirm = false }, colors = schedaTextButtonColors()) { Text("取消") } })
     }
 
     if (vm.showPropertiesDlg) {
@@ -1547,8 +1879,9 @@ private fun ImageManagePanel(
     /** 面板按住状态（画布据此跳过单指操作，避免点图片条空白穿透画图） */
     onPanelTouch: (Boolean) -> Unit = {},
 ) {
+    val c = LocalSchedaColors.current
     val glass = backdrop != null
-    val fg: (Color) -> Color = { c -> glassAdapt(c, glass) }
+    val fg: (Color) -> Color = { col -> if (glass) c.onGlass(col) else col }
     // 长按缩略图 → 单图操作菜单；重命名单独一个输入框
     var menuImageId by remember { mutableStateOf<String?>(null) }
     var renameImageId by remember { mutableStateOf<String?>(null) }
@@ -1556,7 +1889,9 @@ private fun ImageManagePanel(
         modifier = modifier.wrapContentWidth().glassSurface(
             backdrop = backdrop,
             shape = RoundedCornerShape(18.dp),
-            fallback = Color(0xE6222222)
+            // 深色下浮在画布上的面板用近乎不透明的深色膜（与底栏/状态栏同口径），浅色保持原观感
+            tint = if (c.dark) c.glassTintPaper else Color.Unspecified,
+            fallback = if (c.dark) c.glassFallback else Color(0xE6222222)
         ).panelTouchGuard(onPanelTouch)
     ) {
         Row(
@@ -1600,7 +1935,7 @@ private fun ImageManagePanel(
                                 contentScale = ContentScale.Crop
                             )
                         } else {
-                            Box(Modifier.fillMaxSize().clip(RoundedCornerShape(5.dp)).background(if (glass) Color(0x22000000) else Color(0xFF3A3A3A)))
+                            Box(Modifier.fillMaxSize().clip(RoundedCornerShape(5.dp)).background(if (glass) c.glassInset else Color(0xFF3A3A3A)))
                         }
                         // 隐藏态：压暗 + 眼睛关闭角标
                         if (!img.visible) {
@@ -1616,7 +1951,7 @@ private fun ImageManagePanel(
                         Modifier
                             .size(28.dp)
                             .clip(RoundedCornerShape(6.dp))
-                            .background(if (glass) Color(0x22000000) else Color(0xFF3A3A3A))
+                            .background(if (glass) c.glassInset else Color(0xFF3A3A3A))
                             .clickable { onImport() },
                         contentAlignment = Alignment.Center
                     ) {
@@ -1662,7 +1997,7 @@ private fun ImageManagePanel(
                         vm.layers.forEach { layer ->
                             Text(
                                 layer.name, fontSize = 13.sp,
-                                color = if (layer.id == sel.layerId) Color(0xFF1565C0) else Color(0xFF2A2A2A),
+                                color = if (layer.id == sel.layerId) c.accentText else c.textPrimary,
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clickable { layerMenu = false; vm.moveSelectedImageToLayer(layer.id) }
@@ -1693,11 +2028,11 @@ private fun ImageManagePanel(
     if (menuImg != null) {
         AlertDialog(
             onDismissRequest = { menuImageId = null },
-            containerColor = Color(0xFFF7F7F7),
+            containerColor = c.surfaceSolid,
             shape = RoundedCornerShape(16.dp),
             title = {
                 Text(menuImg.name.ifBlank { "图片" }, fontSize = 16.sp,
-                    fontWeight = FontWeight.Bold, color = Color(0xFF222222))
+                    fontWeight = FontWeight.Bold, color = c.textPrimary)
             },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -1717,7 +2052,7 @@ private fun ImageManagePanel(
             },
             confirmButton = {},
             dismissButton = {
-                TextButton(onClick = { menuImageId = null }) { Text("取消", color = Color(0xFF777777)) }
+                TextButton(onClick = { menuImageId = null }) { Text("取消", color = c.textTertiary) }
             }
         )
     }
@@ -1730,24 +2065,21 @@ private fun ImageManagePanel(
         }
         AlertDialog(
             onDismissRequest = { renameImageId = null },
-            containerColor = Color(0xFFF7F7F7),
+            containerColor = c.surfaceSolid,
             shape = RoundedCornerShape(16.dp),
-            title = { Text("重命名图片", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Color(0xFF222222)) },
+            title = { Text("重命名图片", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = c.textPrimary) },
             text = {
                 OutlinedTextField(nameTv, { nameTv = it }, singleLine = true, label = { Text("名称") },
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = Color(0xFF64B5F6), unfocusedBorderColor = Color(0xFF666666),
-                        cursorColor = Color(0xFF2A2A2A), focusedTextColor = Color(0xFF2A2A2A), unfocusedTextColor = Color(0xFF2A2A2A),
-                        focusedLabelColor = Color(0xFF64B5F6), unfocusedLabelColor = Color(0xFFAAAAAA)))
+                    colors = schedaFieldColors())
             },
             confirmButton = {
                 TextButton(onClick = {
                     vm.renameImage(renamingId, nameTv.text)
                     renameImageId = null
-                }) { Text("确定", color = Color(0xFF1565C0), fontWeight = FontWeight.Bold) }
+                }) { Text("确定", color = c.accentText, fontWeight = FontWeight.Bold) }
             },
             dismissButton = {
-                TextButton(onClick = { renameImageId = null }) { Text("取消", color = Color(0xFF777777)) }
+                TextButton(onClick = { renameImageId = null }) { Text("取消", color = c.textTertiary) }
             }
         )
     }
@@ -1756,6 +2088,7 @@ private fun ImageManagePanel(
 /** 图片操作菜单的一行（整行可点） */
 @Composable
 private fun ImageMenuRow(text: String, danger: Boolean = false, onClick: () -> Unit) {
+    val c = LocalSchedaColors.current
     Row(
         Modifier.fillMaxWidth()
             .clip(RoundedCornerShape(8.dp))
@@ -1763,7 +2096,7 @@ private fun ImageMenuRow(text: String, danger: Boolean = false, onClick: () -> U
             .padding(horizontal = 10.dp, vertical = 11.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Text(text, fontSize = 14.sp, color = if (danger) Color(0xFFD32F2F) else Color(0xFF2A2A2A))
+        Text(text, fontSize = 14.sp, color = if (danger) c.danger else c.textPrimary)
     }
 }
 // ─── 图片管理页（按图层分组） ───────────────────────
@@ -1776,6 +2109,7 @@ private fun ImageManagerDialog(
     viewportH: Float,
     onDismiss: () -> Unit
 ) {
+    val c = LocalSchedaColors.current
     // 按图层分组（只列有图的层，层内保持导入顺序）
     val groups = vm.layers.mapNotNull { layer ->
         val list = vm.images.filter { it.layerId == layer.id }
@@ -1788,7 +2122,7 @@ private fun ImageManagerDialog(
         GlassOverlayEffect()
         Surface(
             shape = RoundedCornerShape(18.dp),
-            color = Color(0xF5FFFFFF),
+            color = c.surfaceHigh,
             modifier = Modifier.fillMaxWidth(0.94f).fillMaxHeight(0.78f)
         ) {
             Column(Modifier.fillMaxSize()) {
@@ -1796,12 +2130,12 @@ private fun ImageManagerDialog(
                     Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp, top = 14.dp, bottom = 4.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("图片管理", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Color(0xFF222222))
+                    Text("图片管理", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = c.textPrimary)
                     Spacer(Modifier.width(8.dp))
-                    Text("${vm.images.size} 张", fontSize = 12.sp, color = Color(0xFF999999))
+                    Text("${vm.images.size} 张", fontSize = 12.sp, color = c.textDisabled)
                     Spacer(Modifier.weight(1f))
                     IconButton(onClick = onDismiss, modifier = Modifier.size(32.dp)) {
-                        Icon(Icons.Default.Close, "关闭", Modifier.size(18.dp), tint = Color(0xFF666666))
+                        Icon(Icons.Default.Close, "关闭", Modifier.size(18.dp), tint = c.textSecondary)
                     }
                 }
                 LazyVerticalGrid(
@@ -1814,7 +2148,7 @@ private fun ImageManagerDialog(
                     groups.forEach { (layer, list) ->
                         item(span = { GridItemSpan(3) }) {
                             Text("${layer.name} · ${list.size} 张", fontSize = 12.sp,
-                                color = Color(0xFF999999), modifier = Modifier.padding(top = 6.dp))
+                                color = c.textDisabled, modifier = Modifier.padding(top = 6.dp))
                         }
                         items(list, key = { it.id }) { img ->
                             ImageManagerCell(vm, img, viewportW, viewportH, onDismiss)
@@ -1823,7 +2157,7 @@ private fun ImageManagerDialog(
                     if (orphans.isNotEmpty()) {
                         item(span = { GridItemSpan(3) }) {
                             Text("其他 · ${orphans.size} 张", fontSize = 12.sp,
-                                color = Color(0xFF999999), modifier = Modifier.padding(top = 6.dp))
+                                color = c.textDisabled, modifier = Modifier.padding(top = 6.dp))
                         }
                         items(orphans, key = { it.id }) { img ->
                             ImageManagerCell(vm, img, viewportW, viewportH, onDismiss)
@@ -1844,6 +2178,7 @@ private fun ImageManagerCell(
     viewportH: Float,
     onDismiss: () -> Unit
 ) {
+    val c = LocalSchedaColors.current
     var menuOpen by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf(false) }
     val selected = vm.imgSelectedId == img.id
@@ -1851,10 +2186,10 @@ private fun ImageManagerCell(
         Box(
             Modifier.fillMaxWidth().aspectRatio(1f)
                 .clip(RoundedCornerShape(10.dp))
-                .background(Color(0xFFF0F0F0))
+                .background(c.canvasBg)
                 .border(
                     if (selected) 2.dp else 1.dp,
-                    if (selected) Color(0xFF4B9CD3) else Color(0xFFE0E0E0),
+                    if (selected) Color(0xFF4B9CD3) else c.outlineWeak,
                     RoundedCornerShape(10.dp)
                 )
                 .combinedClickable(
@@ -1896,7 +2231,7 @@ private fun ImageManagerCell(
         Spacer(Modifier.height(4.dp))
         Text(
             img.name.ifBlank { "未命名" },
-            fontSize = 11.sp, color = if (img.visible) Color(0xFF444444) else Color(0xFF999999),
+            fontSize = 11.sp, color = if (img.visible) c.textPrimary else c.textDisabled,
             maxLines = 1, overflow = TextOverflow.Ellipsis,
             modifier = Modifier.fillMaxWidth().clickable { menuOpen = true }.padding(vertical = 2.dp)
         )
@@ -1905,9 +2240,9 @@ private fun ImageManagerCell(
     if (menuOpen) {
         AlertDialog(
             onDismissRequest = { menuOpen = false },
-            containerColor = Color(0xFFF7F7F7),
+            containerColor = c.surfaceSolid,
             shape = RoundedCornerShape(16.dp),
-            title = { Text(img.name.ifBlank { "图片" }, fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Color(0xFF222222)) },
+            title = { Text(img.name.ifBlank { "图片" }, fontSize = 16.sp, fontWeight = FontWeight.Bold, color = c.textPrimary) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     ImageMenuRow("重命名") { menuOpen = false; renaming = true }
@@ -1924,7 +2259,7 @@ private fun ImageManagerCell(
                 }
             },
             confirmButton = {},
-            dismissButton = { TextButton(onClick = { menuOpen = false }) { Text("取消", color = Color(0xFF777777)) } }
+            dismissButton = { TextButton(onClick = { menuOpen = false }) { Text("取消", color = c.textTertiary) } }
         )
     }
 
@@ -1932,22 +2267,19 @@ private fun ImageManagerCell(
         var nameTv by remember(img.id) { mutableStateOf(TextFieldValue(img.name)) }
         AlertDialog(
             onDismissRequest = { renaming = false },
-            containerColor = Color(0xFFF7F7F7),
+            containerColor = c.surfaceSolid,
             shape = RoundedCornerShape(16.dp),
-            title = { Text("重命名图片", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Color(0xFF222222)) },
+            title = { Text("重命名图片", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = c.textPrimary) },
             text = {
                 OutlinedTextField(nameTv, { nameTv = it }, singleLine = true, label = { Text("名称") },
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = Color(0xFF64B5F6), unfocusedBorderColor = Color(0xFF666666),
-                        cursorColor = Color(0xFF2A2A2A), focusedTextColor = Color(0xFF2A2A2A), unfocusedTextColor = Color(0xFF2A2A2A),
-                        focusedLabelColor = Color(0xFF64B5F6), unfocusedLabelColor = Color(0xFFAAAAAA)))
+                    colors = schedaFieldColors())
             },
             confirmButton = {
                 TextButton(onClick = { vm.renameImage(img.id, nameTv.text); renaming = false }) {
-                    Text("确定", color = Color(0xFF1565C0), fontWeight = FontWeight.Bold)
+                    Text("确定", color = c.accentText, fontWeight = FontWeight.Bold)
                 }
             },
-            dismissButton = { TextButton(onClick = { renaming = false }) { Text("取消", color = Color(0xFF777777)) } }
+            dismissButton = { TextButton(onClick = { renaming = false }) { Text("取消", color = c.textTertiary) } }
         )
     }
 }
@@ -1966,11 +2298,34 @@ private fun ImageManagerCell(
 @Composable
 private fun rememberFontAnchor(key: Any?, current: Float): Float {
     val anchor = remember(key) { mutableFloatStateOf(current) }
+    val a = anchor.floatValue
     // 没有选中对象时（按工具默认字号调），锚点跟随工具默认值变化；有选中对象时由 key 决定重置。
-    if (key == null && current != anchor.floatValue && current > 0f) {
-        anchor.floatValue = current
+    // 有 key 时若外部把值改到锚点 ±10 倍之外（手写字号 / 属性面板改大字号），锚点跟到新值，
+    // 否则旧范围会把 slider 压到边缘，轻拖就把新字号拉回旧区间。
+    if (current.isFinite() && current > 0f) {
+        if (key == null) {
+            if (current != a) anchor.floatValue = current
+        } else if (!a.isFinite() || a <= 0f || current > a * 10f || current < a / 10f) {
+            anchor.floatValue = current
+        }
     }
     return anchor.floatValue
+}
+
+/**
+ * 选中集合全部为文字 / 数字 / 区间类时，主画布实时工具栏正上方显示独立的字号条。
+ * 实时工具栏与画布微调键（NudgePad）共用这一个判定，避免条件漂移 / 互相遮挡。
+ */
+private fun DrawingViewModel.showSelectedFontBar(): Boolean {
+    if (currentTool != ToolType.SELECT || arrayActive) return false
+    val indices = selection.selectedIndices
+    if (indices.isEmpty()) return false
+    return indices.all { i ->
+        val pr = primitives.getOrNull(i)
+        pr is DrawingPrimitive.NumberLabelPrimitive ||
+            pr is DrawingPrimitive.TextPrimitive ||
+            pr is DrawingPrimitive.RangeLabelPrimitive
+    }
 }
 
 // ─── Floating Status Bar ──────────────────────────────
@@ -1991,47 +2346,40 @@ private fun BoxScope.FloatingStatusBar(
      *  只显示纯工具状态控件（线宽/标准/正方形/正圆），避免串数据或误删主画布图元。 */
     blockEditor: Boolean = false
 ) {
+    val c = LocalSchedaColors.current
     val tool = viewModel.currentTool
-    // 块编辑器里 SELECT / ANNOTATE / RANGE / NUM_ARRAY / TEXT 分支硬编码读主画布状态，直接显示会串数据
+    // 块编辑器里 SELECT / ANNOTATE / RANGE / NUM_ARRAY / TEXT 分支硬编码读主画布状态，直接显示会串数据；
+    // FILL 分支只读写共享填充色与面板按住状态（不读主画布图元/选区），块编辑器同样需要填充色条
     if (blockEditor && tool !in setOf(ToolType.FREEHAND, ToolType.LINE,
-            ToolType.RECTANGLE, ToolType.CIRCLE, ToolType.ERASER)) return
+            ToolType.RECTANGLE, ToolType.CIRCLE, ToolType.FILL, ToolType.ERASER)) return
     // 工具栏只在有内容时出现：SELECT 无选中/无阵列时整条隐藏（原「选择」标题已删，避免空胶囊）
     if (tool == ToolType.SELECT && !viewModel.arrayActive &&
         viewModel.selection.selectedIndices.isEmpty()) return
-    // 选中全部为文字/数字类 → 显示字号滑块。这是内容最多的状态（8 个按钮 + 滑块 + 筛选 + 取消），
-    // 满宽布局 + 滑块 weight 自适应，保证取消按钮不被挤出屏幕；其余状态保持居中包裹胶囊。
-    val selIndices = viewModel.selection.selectedIndices
-    val allFontEditable = selIndices.isNotEmpty() && selIndices.all { i ->
-        val pr = viewModel.primitives.getOrNull(i)
-        pr is DrawingPrimitive.NumberLabelPrimitive ||
-            pr is DrawingPrimitive.TextPrimitive ||
-            pr is DrawingPrimitive.RangeLabelPrimitive
-    }
-    val showFontSlider = tool == ToolType.SELECT && !viewModel.arrayActive && allFontEditable
-    // 2026-10-14：通透玻璃面（微调键同款）下的前景色适配；无玻璃时保持原深底配色
+    // 选中全部为文字/数字类 → 字号滑块拆成主栏正上方的独立胶囊（主栏恢复居中包裹，不再被滑块撑满）。
+    // 判定与画布微调键共用，保证两者位置同步、不重叠。
+    val showFontSlider = viewModel.showSelectedFontBar()
+    // 2026-10-14：通透玻璃面（微调键同款）下的前景色适配；无玻璃时保持原深底配色。
+    // 深色模式下玻璃膜是深色：白字提亮成主文字色，其余原样（SchedaColors.onDarkGlass）
     val glass = canvasBackdrop != null
-    val adapt: (Color) -> Color = { c ->
-        if (!glass) c else when (c) {
+    val adapt: (Color) -> Color = { col ->
+        if (!glass) col
+        else if (c.dark) c.onDarkGlass(col)
+        else when (col) {
             Color.White, Color(0xFFFFFFFF) -> Color(0xFF3A3A3A)
-            Color(0xFFD6D6D6) -> Color(0xFF666666)
+            Color(0xFFD6D6D6) -> c.textSecondary
             Color(0xFFCCCCCC) -> Color(0xFF555555)
             Color(0xFF64B5F6) -> Color(0xFF1565C0)
             Color(0xFFFF6B6B) -> Color(0xFFD32F2F)
             Color(0xFF4CAF50) -> Color(0xFF2E7D32)
             Color(0xFF4B9CD3) -> Color(0xFF0D6EA8)
             Color(0xFFD34B4B) -> Color(0xFFC62828)
-            else -> c
+            else -> col
         }
     }
     Box(
         modifier = Modifier
             .align(Alignment.BottomCenter)
             .padding(bottom = glassToolbarInset() + 8.dp)
-            // 字号滑块态：满宽 + 滑块自适应，取消按钮固定在末尾不被挤出；其余状态居中包裹
-            .then(
-                if (showFontSlider) Modifier.fillMaxWidth().padding(horizontal = 8.dp)
-                else Modifier.wrapContentWidth()
-            )
             .then(
                 if (canvasBackdrop != null) Modifier.drawBackdrop(
                     backdrop = canvasBackdrop,
@@ -2042,23 +2390,46 @@ private fun BoxScope.FloatingStatusBar(
                         lens(12f.dp.toPx(), 24f.dp.toPx())
                     },
                     highlight = { glassHighlight() },
-                    onDrawSurface = { drawRect(Color(0x0AFFFFFF)) }
+                    onDrawSurface = { drawRect(c.glassTintPaper) }
                 ) else Modifier
-                    .background(Color(0xFF2A2A2A), RoundedCornerShape(16.dp))
+                    .background(c.glassFallback, RoundedCornerShape(16.dp))
             )
             .panelTouchGuard(onPanelTouch)
     ) {
         Row(
             modifier = Modifier
                 .height(36.dp)
-                .then(if (showFontSlider) Modifier.fillMaxWidth() else Modifier)
                 .padding(horizontal = 10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             when (tool) {
                 ToolType.SELECT -> {
-                    // Array mode status bar (overrides normal SELECT controls)
-                    if (viewModel.arrayActive) {
+                    // S（拉伸）命令态提示条：画框 / 拖动
+                    val stretchStage = viewModel.stretchStage
+                    // TR/EX 命令态提示条（替代普通选择操作按钮）：点一下画布上要剪的段 / 要延伸的端
+                    val trimExtendMode = viewModel.trimExtendMode
+                    if (stretchStage != null) {
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            if (stretchStage == StretchStage.WINDOW) "框选要拉伸的部分" else "拖动移动框内的点（可连续拖）",
+                            fontSize = 12.sp, color = adapt(Color.White), maxLines = 1
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        IconButton(onClick = { viewModel.cancelStretch() }, modifier = Modifier.size(22.dp)) {
+                            Icon(Icons.Default.Close, "取消", Modifier.size(14.dp), tint = adapt(Color(0xFFFF6B6B)))
+                        }
+                    } else if (trimExtendMode != null) {
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            if (trimExtendMode == TrimExtendMode.TRIM) "点要剪掉的那一段" else "点要延伸的那一端",
+                            fontSize = 12.sp, color = adapt(Color.White), maxLines = 1
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        IconButton(onClick = { viewModel.cancelTrimExtend() }, modifier = Modifier.size(22.dp)) {
+                            Icon(Icons.Default.Close, "取消", Modifier.size(14.dp), tint = adapt(Color(0xFFFF6B6B)))
+                        }
+                    } else if (viewModel.arrayActive) {
+                        // Array mode status bar (overrides normal SELECT controls)
                         Spacer(Modifier.width(6.dp))
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             val dirX = viewModel.arrayDirX.intValue
@@ -2158,51 +2529,65 @@ private fun BoxScope.FloatingStatusBar(
                         IconButton(onClick = { viewModel.executeSelectionAction(SelectionAction.ARRAY) }, modifier = btnMod) {
                             Icon(Icons.Default.GridOn, "阵列", Modifier.size(14.dp), tint = adapt(Color.White))
                         }
+                        // 合并：选中多个且全部是可参与并集的闭合图形时才出现（矩形/圆或椭圆/闭合手绘/填充区域）
+                        val canMergeShapes = viewModel.selection.selectedIndices.size >= 2 &&
+                            viewModel.selection.selectedIndices.all { i ->
+                                isUnionMergeablePrimitive(viewModel.primitives.getOrNull(i))
+                            }
+                        if (canMergeShapes) {
+                            IconButton(onClick = { viewModel.mergeSelectedShapes() }, modifier = btnMod) {
+                                Icon(painterResource(R.drawable.ic_merge_union), "合并", Modifier.size(14.dp), tint = adapt(Color.White))
+                            }
+                        }
+                        // 炸开：仅当选区非空且全部是块引用时出现（多个块也可；混入任何非块图元不出现）
+                        val canExplodeBlocks = canExplodeBlockRefs(
+                            viewModel.primitives,
+                            viewModel.selection.selectedIndices
+                        )
+                        if (canExplodeBlocks) {
+                            IconButton(onClick = { viewModel.explodeSelectedBlocks() }, modifier = btnMod) {
+                                Text(
+                                    "炸开", fontSize = 10.sp, fontWeight = FontWeight.Bold,
+                                    color = adapt(Color.White), maxLines = 1, softWrap = false
+                                )
+                            }
+                        }
+                        // TR（修剪）/ EX（延伸）：选中的元素里有直线才出现（点按钮后到画布上点位置执行）
+                        val hasLineSelected = viewModel.selection.selectedIndices.any { i ->
+                            viewModel.primitives.getOrNull(i) is DrawingPrimitive.LinePrimitive
+                        }
+                        if (hasLineSelected) {
+                            IconButton(onClick = { viewModel.beginTrimExtend(TrimExtendMode.TRIM) }, modifier = btnMod) {
+                                Text("TR", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = adapt(Color.White))
+                            }
+                            IconButton(onClick = { viewModel.beginTrimExtend(TrimExtendMode.EXTEND) }, modifier = btnMod) {
+                                Text("EX", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = adapt(Color.White))
+                            }
+                        }
+                        // S（拉伸）：选中的元素里有可拉伸对象才出现
+                        val hasStretchableSelected = viewModel.selection.selectedIndices.any { i ->
+                            viewModel.primitives.getOrNull(i)?.let { StretchOps.isStretchable(it) } == true
+                        }
+                        if (hasStretchableSelected) {
+                            IconButton(onClick = { viewModel.beginStretch() }, modifier = btnMod) {
+                                Text("S", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = adapt(Color.White))
+                            }
+                        }
                         // Separator
                         Spacer(Modifier.width(4.dp))
                         Text("${selCount}个", fontSize = 10.sp, color = adapt(Color(0xFFD6D6D6)))
-                        // 选中元素字号：仅当全部选中元素都是文字类时显示（矩形等无此项→整块不出现）；值取最大
-                        if (allFontEditable) {
-                            val selFonts = viewModel.selection.selectedIndices.mapNotNull { i ->
-                                when (val pr = viewModel.primitives.getOrNull(i)) {
-                                    is DrawingPrimitive.NumberLabelPrimitive -> pr.fontSize
-                                    is DrawingPrimitive.TextPrimitive -> pr.fontSize
-                                    is DrawingPrimitive.RangeLabelPrimitive -> pr.fontSize
-                                    else -> null
-                                }
-                            }
-                            val fontValue = selFonts.maxOrNull() ?: 40f
-                            // 锚点在「选中集合」变化时锁存一次，拖动过程中只读不写。
-                            // 若用 fontValue 自身当圆心，范围永远以自己为中心 → thumb 恒居中、档位恒 50，
-                            // 拖动就退化成「点一下 ×10/÷10」的倍率按钮。
-                            val fontAnchor = rememberFontAnchor(viewModel.selection.selectedIndices, fontValue)
-                            val fontRange = fontRangeAround(fontAnchor)
-                            Spacer(Modifier.width(6.dp))
-                            Text("字号", fontSize = 10.sp, color = adapt(Color(0xFFFFFFFF)))
-                            Spacer(Modifier.width(4.dp))
-                            CompactSlider(
-                                value = fontValue,
-                                onValueChange = { v -> viewModel.updateSelectedFontSize(v) },
-                                valueRange = fontRange,
-                                logarithmic = true,
-                                // 自适应：吃掉按钮排完后的剩余宽度（此状态外层已满宽），不再固定 76dp 把取消按钮挤出去
-                                modifier = Modifier.weight(1f).height(32.dp),
-                                thumbSize = 12.dp, trackHeight = 6.dp
-                            )
-                            Spacer(Modifier.width(4.dp))
-                            // 固定宽度 + 居中：数字变化不抖，左右留白均衡（原左对齐导致右侧空一大截）
-                            Text("${fontValue.toInt()}", fontSize = 12.sp, color = adapt(Color(0xFFCCCCCC)),
-                                modifier = Modifier.width(34.dp), textAlign = TextAlign.Center)
-                        }
                         // Type filter popup → checkbox dialog
                         var showFilter by remember { mutableStateOf(false) }
+                        // 类型筛选结果全是数字时进入的第二弹框（按数值范围再筛）
+                        var showNumberFilter by remember { mutableStateOf(false) }
+                        var numberFilterIndices by remember { mutableStateOf<Set<Int>>(emptySet()) }
                         if (showFilter) {
                             val typeCounts = remember { viewModel.getSelectionTypeCounts() }
                             var checkedTypes by remember(typeCounts) { mutableStateOf(typeCounts.keys.toSet()) }
                             AlertDialog(onDismissRequest = { showFilter = false },
                                 title = {
                                     Box(Modifier.fillMaxWidth()) {
-                                        Text("筛选类型", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Color(0xFF222222),
+                                        Text("筛选类型", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = c.textPrimary,
                                             modifier = Modifier.align(Alignment.Center))
                                         // 取消全选（icon-only）：清空全部勾选，可再逐个挑回
                                         IconButton(
@@ -2210,11 +2595,11 @@ private fun BoxScope.FloatingStatusBar(
                                             modifier = Modifier.align(Alignment.CenterEnd).size(28.dp)
                                         ) {
                                             Icon(Icons.Outlined.Deselect, "取消全选", Modifier.size(18.dp),
-                                                tint = if (checkedTypes.isEmpty()) Color(0xFF1565C0) else Color(0xFF777777))
+                                                tint = if (checkedTypes.isEmpty()) c.accentText else c.textTertiary)
                                         }
                                     }
                                 },
-                                containerColor = Color(0xFFF7F7F7),
+                                containerColor = c.surfaceSolid,
                                 shape = RoundedCornerShape(16.dp),
                                 text = {
                                     Column(Modifier.widthIn(min = 230.dp)) {
@@ -2224,8 +2609,8 @@ private fun BoxScope.FloatingStatusBar(
                                                 modifier = Modifier
                                                     .fillMaxWidth()
                                                     .clip(RoundedCornerShape(10.dp))
-                                                    .background(if (checked) Color(0xFF1565C0).copy(alpha = 0.10f) else Color.White)
-                                                    .border(1.dp, if (checked) Color(0xFF1565C0).copy(alpha = 0.4f) else Color(0xFFE0E0E0), RoundedCornerShape(10.dp))
+                                                    .background(if (checked) Color(0xFF1565C0).copy(alpha = 0.10f) else c.cardSolid)
+                                                    .border(1.dp, if (checked) Color(0xFF1565C0).copy(alpha = 0.4f) else c.outlineWeak, RoundedCornerShape(10.dp))
                                                     .clickable {
                                                         checkedTypes = if (checked)
                                                             checkedTypes - typeName else checkedTypes + typeName
@@ -2235,11 +2620,11 @@ private fun BoxScope.FloatingStatusBar(
                                                     modifier = Modifier.size(20.dp),
                                                     colors = CheckboxDefaults.colors(
                                                         checkedColor = Color(0xFF1565C0),
-                                                        uncheckedColor = Color(0xFF777777),
-                                                        checkmarkColor = Color(0xFF2A2A2A)))
+                                                        uncheckedColor = c.outline,
+                                                        checkmarkColor = c.textPrimary))
                                                 Spacer(Modifier.width(10.dp))
-                                                Text(typeName, fontSize = 14.sp, color = Color(0xFF222222), modifier = Modifier.weight(1f))
-                                                Text("${count}个", fontSize = 12.sp, color = Color(0xFF777777))
+                                                Text(typeName, fontSize = 14.sp, color = c.textPrimary, modifier = Modifier.weight(1f))
+                                                Text("${count}个", fontSize = 12.sp, color = c.textTertiary)
                                             }
                                             if (i < typeCounts.size - 1) Spacer(Modifier.height(6.dp))
                                         }
@@ -2254,11 +2639,28 @@ private fun BoxScope.FloatingStatusBar(
                                         if (indices.isEmpty()) viewModel.clearSelection()
                                         else {
                                             viewModel.filterSelectionToIndices(indices)
+                                            // 筛完非空且全是数字：不就此结束，接着弹第二框按数值进一步筛
+                                            if (NumberOps.isAllNumberLabels(viewModel.primitives, indices)) {
+                                                numberFilterIndices = indices.toSet()
+                                                showNumberFilter = true
+                                            }
                                         }
                                         showFilter = false
-                                    }) { Text("应用", color = Color(0xFF1565C0), fontWeight = FontWeight.Bold) }
+                                    }) { Text("应用", color = c.accentText, fontWeight = FontWeight.Bold) }
                                 },
-                                dismissButton = { TextButton(onClick = { showFilter = false }) { Text("取消", color = Color(0xFF777777)) } }
+                                dismissButton = { TextButton(onClick = { showFilter = false }) { Text("取消", color = c.textTertiary) } }
+                            )
+                        }
+                        if (showNumberFilter) {
+                            NumberRangeFilterDialog(
+                                onApply = { filter ->
+                                    val kept = NumberOps.filterNumberIndices(viewModel.primitives, numberFilterIndices, filter)
+                                    showNumberFilter = false
+                                    if (kept.isEmpty()) viewModel.clearSelection()
+                                    else viewModel.filterSelectionToIndices(kept)
+                                },
+                                // 跳过 / 点空白 / 返回：不做数值筛选，保留已应用的类型筛选结果
+                                onSkip = { showNumberFilter = false }
                             )
                         }
                         Box {
@@ -2316,9 +2718,11 @@ private fun BoxScope.FloatingStatusBar(
                     )
                     Spacer(Modifier.width(6.dp))
                     // Font size slider
-                    val currentFs = if (peActive) viewModel.getPendingEffectiveFontSize() else viewModel.numberLabel.fontSize
+                    val currentFs = clampFontWorldSize(
+                        if (peActive) viewModel.getPendingEffectiveFontSize() else viewModel.numberLabel.fontSize
+                    )
                     val fontAnchor = rememberFontAnchor(viewModel.currentTool to peActive, currentFs)
-                    val fontRange = fontRangeAround(fontAnchor)
+                    val fontRange = fontSliderRangeAround(fontAnchor)
                     Text("字号", fontSize = 10.sp, color = adapt(Color(0xFFFFFFFF)))
                     Spacer(Modifier.width(6.dp))
                     CompactSlider(
@@ -2372,9 +2776,11 @@ private fun BoxScope.FloatingStatusBar(
                     )
                     Spacer(Modifier.width(4.dp))
                     // Font size slider
-                    val currentFs = if (peActive && peRange != null) viewModel.getPendingEffectiveFontSize() else viewModel.rangeLabel.fontSize
+                    val currentFs = clampFontWorldSize(
+                        if (peActive && peRange != null) viewModel.getPendingEffectiveFontSize() else viewModel.rangeLabel.fontSize
+                    )
                     val fontAnchor = rememberFontAnchor(viewModel.currentTool to peActive, currentFs)
-                    val fontRange = fontRangeAround(fontAnchor)
+                    val fontRange = fontSliderRangeAround(fontAnchor)
                     Text("字号", fontSize = 12.sp, color = adapt(Color(0xFFFFFFFF)))
                     Spacer(Modifier.width(6.dp))
                     CompactSlider(
@@ -2418,7 +2824,7 @@ private fun BoxScope.FloatingStatusBar(
                     Spacer(Modifier.width(4.dp))
                     // Font size slider（锚点按「是否在阵列编辑中」锁存）
                     val fontAnchor = rememberFontAnchor(viewModel.numArrayActive, na.fontSize)
-                    val fontRange = fontRangeAround(fontAnchor)
+                    val fontRange = fontSliderRangeAround(fontAnchor)
                     Text("字号", fontSize = 12.sp, color = adapt(Color(0xFFFFFFFF)))
                     Spacer(Modifier.width(6.dp))
                     CompactSlider(
@@ -2492,12 +2898,23 @@ private fun BoxScope.FloatingStatusBar(
                 }
                 ToolType.FILL -> {
                     // 填充色色条：12 个常用色无缝均分整条。按下即选当前色块，按住横向拖动实时切换；
-                    // 当前填充色所在色块加描边（颜色不在色条里则不描边）。
+                    // 当前填充色所在色块加选中环（颜色不在色条里则不画环）。
+                    //
+                    // 色值按 OKLCH 统一过一轮（原来直接抄 Material 600，明度从紫 L≈0.45 到黄 L≈0.88 乱跳）：
+                    // · 4 个灰阶走等距明度：L = 0 / 0.42 / 0.72 / 1；
+                    // · 8 个色相同处一条明度带（L≈0.58~0.72），只有黄取 L=0.86 —— 黄色相在这个明度才干净，
+                    //   压到带内会发橄榄绿；彩度一律取 sRGB 色域内上限，色相间隔 ≥ 40°，红/粉、蓝/青不再撞色。
                     val fillPalette = remember {
                         listOf(
-                            Color(0xFF000000), Color(0xFF555555), Color(0xFFAAAAAA), Color(0xFFFFFFFF),
-                            Color(0xFFE53935), Color(0xFFFB8C00), Color(0xFFFDD835), Color(0xFF43A047),
-                            Color(0xFF00ACC1), Color(0xFF1E88E5), Color(0xFF8E24AA), Color(0xFFD81B60)
+                            Color(0xFF000000), Color(0xFF4D4D4D), Color(0xFFA6A6A6), Color(0xFFFFFFFF), // 黑 / 深灰 / 浅灰 / 白
+                            Color(0xFFEA3D38), // 红
+                            Color(0xFFF1840B), // 橙
+                            Color(0xFFF2CF24), // 黄
+                            Color(0xFF3BAC56), // 绿
+                            Color(0xFF00B4BB), // 青
+                            Color(0xFF2A80E2), // 蓝
+                            Color(0xFF9457CE), // 紫
+                            Color(0xFFE05B9E)  // 粉
                         )
                     }
                     // 当前色只在绘制阶段读（走 State，值变化只重绘不重组）；手势闭包只写不读，不存在捕获旧值
@@ -2529,22 +2946,70 @@ private fun BoxScope.FloatingStatusBar(
                     ) {
                         Canvas(Modifier.fillMaxSize()) {
                             val n = fillPalette.size
-                            val blockW = size.width / n
-                            fillPalette.forEachIndexed { i, c ->
-                                drawRect(c, Offset(blockW * i, 0f), Size(blockW, size.height))
+                            val h = size.height
+                            // 色块边界对齐到整像素：相邻 drawRect 不再留抗锯齿亮缝（原来按浮点宽均分，接缝会透出面板底色）
+                            val edges = FloatArray(n + 1) { i ->
+                                when (i) {
+                                    0 -> 0f
+                                    n -> size.width
+                                    else -> (size.width * i / n).roundToInt().toFloat()
+                                }
                             }
-                            // 选中标识：外 2dp 深色描边 + 内 1dp 白圈（白块上深色边也看得清）
+                            fillPalette.forEachIndexed { i, col ->
+                                drawRect(col, Offset(edges[i], 0f), Size(edges[i + 1] - edges[i], h))
+                            }
+                            // 顶部一线高光：让色条读起来是一整根胶囊，而不是 12 张拼贴的色卡
+                            drawRect(
+                                Brush.verticalGradient(
+                                    listOf(Color.White.copy(alpha = 0.10f), Color.Transparent),
+                                    startY = 0f, endY = h * 0.55f
+                                )
+                            )
+                            // 整条内描边（沿胶囊轮廓，外半边被 clip 掉）：白块在浅色玻璃上不再糊进面板，
+                            // 黑块在深色玻璃上也有边界
+                            val hair = 1.dp.toPx()
+                            val capsule = Path().apply {
+                                addRoundRect(RoundRect(Rect(Offset.Zero, size), CornerRadius(h / 2f, h / 2f)))
+                            }
+                            drawPath(
+                                capsule,
+                                if (c.dark) Color.White.copy(alpha = 0.20f) else Color.Black.copy(alpha = 0.18f),
+                                style = Stroke(hair * 2f)
+                            )
+                            // 选中环：深色外圈 + 白色内圈双层（白块靠外圈、黑块靠内圈都看得清）。
+                            // 环的圆角跟着色块位置走：两端色块贴合胶囊圆弧，中间色块用小圆角，
+                            // 不再是直角描边被胶囊 clip 生硬切掉。
                             val selIdx = fillPalette.indexOfFirst { it.toArgb() == curFill.value.toArgb() }
                             if (selIdx >= 0) {
-                                val outer = 2.dp.toPx()
-                                val inner = 1.dp.toPx()
-                                val x0 = blockW * selIdx
-                                drawRect(Color(0xFF1C1C1C), Offset(x0 + outer / 2f, outer / 2f),
-                                    Size(blockW - outer, size.height - outer), style = Stroke(outer))
-                                drawRect(Color.White, Offset(x0 + outer + inner / 2f, outer + inner / 2f),
-                                    Size((blockW - outer * 2f - inner).coerceAtLeast(0f),
-                                        (size.height - outer * 2f - inner).coerceAtLeast(0f)),
-                                    style = Stroke(inner))
+                                val gap = 1.dp.toPx()          // 环与色块边缘的留白
+                                val ringOuter = 1.5.dp.toPx()  // 深色外圈
+                                val ringInner = 1.5.dp.toPx()  // 白色内圈
+                                val x0 = edges[selIdx] + gap
+                                val x1 = edges[selIdx + 1] - gap
+                                val y0 = gap
+                                val y1 = h - gap
+                                val endR = (h / 2f - gap).coerceAtLeast(0f)
+                                val midR = 4.dp.toPx()
+                                val tl = if (selIdx == 0) endR else midR
+                                val tr = if (selIdx == n - 1) endR else midR
+                                fun ring(inset: Float, stroke: Float, color: Color) {
+                                    val r = { v: Float -> (v - inset).coerceAtLeast(0f) }
+                                    val p = Path().apply {
+                                        addRoundRect(
+                                            RoundRect(
+                                                Rect(
+                                                    Offset(x0 + inset, y0 + inset),
+                                                    Size((x1 - x0) - inset * 2f, (y1 - y0) - inset * 2f)
+                                                ),
+                                                CornerRadius(r(tl), r(tl)), CornerRadius(r(tr), r(tr)),
+                                                CornerRadius(r(tr), r(tr)), CornerRadius(r(tl), r(tl))
+                                            )
+                                        )
+                                    }
+                                    drawPath(p, color, style = Stroke(stroke))
+                                }
+                                ring(ringOuter / 2f, ringOuter, Color(0xFF1C1C1C).copy(alpha = 0.88f))
+                                ring(ringOuter + ringInner / 2f, ringInner, Color.White)
                             }
                         }
                     }
@@ -2555,9 +3020,11 @@ private fun BoxScope.FloatingStatusBar(
                     val peText = pe.primitive as? DrawingPrimitive.TextPrimitive
                     // 不显示输入的文字内容，只保留字号 + 方向切换
                     // Font size slider（范围与缩放钳制一致 30..600，右侧显示 1-100 等级）
-                    val currentFs = if (peActive) viewModel.getPendingEffectiveFontSize() else viewModel.getLastTextFontSize()
+                    val currentFs = clampFontWorldSize(
+                        if (peActive) viewModel.getPendingEffectiveFontSize() else viewModel.getLastTextFontSize()
+                    )
                     val fontAnchor = rememberFontAnchor(viewModel.currentTool to peActive, currentFs)
-                    val fontRange = fontRangeAround(fontAnchor)
+                    val fontRange = fontSliderRangeAround(fontAnchor)
                     Text("字号", fontSize = 10.sp, color = adapt(Color(0xFFFFFFFF)))
                     Spacer(Modifier.width(6.dp))
                     CompactSlider(
@@ -2587,6 +3054,141 @@ private fun BoxScope.FloatingStatusBar(
             }
         }
     }
+    // 字号独立胶囊：与实时工具栏同款玻璃 / 圆角，放在主栏正上方（主栏底边 glassToolbarInset()+8dp、
+    // 高 36dp、上方再留 8dp 间距），满宽自适应，滑块吃剩余宽度。
+    if (showFontSlider) {
+        val selFonts = viewModel.selection.selectedIndices.mapNotNull { i ->
+            when (val pr = viewModel.primitives.getOrNull(i)) {
+                is DrawingPrimitive.NumberLabelPrimitive -> pr.fontSize
+                is DrawingPrimitive.TextPrimitive -> pr.fontSize
+                is DrawingPrimitive.RangeLabelPrimitive -> pr.fontSize
+                else -> null
+            }
+        }
+        val fontValue = clampFontWorldSize(selFonts.maxOrNull() ?: 40f)
+        var fontInputEpoch by remember { mutableStateOf(0) }
+        // 锚点在「选中集合」变化时锁存一次，拖动过程中只读不写。
+        // 若用 fontValue 自身当圆心，范围永远以自己为中心 → thumb 恒居中、档位恒 50，
+        // 拖动就退化成「点一下 ×10/÷10」的倍率按钮。
+        // 手写输入确认后递增 epoch 重新锁存锚点，让滑轨立即以新字号为中心。
+        val fontAnchor = rememberFontAnchor(viewModel.selection.selectedIndices to fontInputEpoch, fontValue)
+        val fontRange = fontSliderRangeAround(fontAnchor)
+        var showFontInput by remember { mutableStateOf(false) }
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = glassToolbarInset() + 8.dp + 36.dp + 8.dp)
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp)
+                .then(
+                    if (canvasBackdrop != null) Modifier.drawBackdrop(
+                        backdrop = canvasBackdrop,
+                        shape = { RoundedCornerShape(16.dp) },
+                        effects = {
+                            vibrancy()
+                            blur(2f.dp.toPx())
+                            lens(12f.dp.toPx(), 24f.dp.toPx())
+                        },
+                        highlight = { glassHighlight() },
+                        onDrawSurface = { drawRect(c.glassTintPaper) }
+                    ) else Modifier
+                        .background(c.glassFallback, RoundedCornerShape(16.dp))
+                )
+                .panelTouchGuard(onPanelTouch)
+        ) {
+            Row(
+                modifier = Modifier.height(36.dp).fillMaxWidth().padding(horizontal = 10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                // 点击「字号」或右侧当前数值 → 弹手写输入框
+                Text(
+                    "字号", fontSize = 10.sp, color = adapt(Color(0xFFFFFFFF)),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(4.dp))
+                        .clickable { showFontInput = true }
+                        .padding(horizontal = 4.dp, vertical = 4.dp)
+                )
+                Spacer(Modifier.width(4.dp))
+                CompactSlider(
+                    value = fontValue,
+                    onValueChange = { v -> viewModel.updateSelectedFontSize(v) },
+                    valueRange = fontRange,
+                    logarithmic = true,
+                    // 自适应：吃掉文字与数值之间的剩余宽度
+                    modifier = Modifier.weight(1f).height(32.dp),
+                    thumbSize = 12.dp, trackHeight = 6.dp
+                )
+                Spacer(Modifier.width(4.dp))
+                // 固定宽度 + 居中：数字变化不抖，左右留白均衡
+                Text(
+                    "${fontValue.toInt()}", fontSize = 12.sp, color = adapt(Color(0xFFCCCCCC)),
+                    modifier = Modifier
+                        .width(34.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                        .clickable { showFontInput = true },
+                    textAlign = TextAlign.Center
+                )
+            }
+        }
+        if (showFontInput) {
+            FontSizeInputDialog(
+                title = "字号",
+                initial = fontValue.toInt().toString(),
+                onConfirm = { v ->
+                    viewModel.updateSelectedFontSize(v)
+                    fontInputEpoch++
+                    showFontInput = false
+                },
+                onDismiss = { showFontInput = false }
+            )
+        }
+    }
+}
+
+/** 字号手写输入框：数字键盘、预填当前值并全选；纯数字才应用（空/非法输入不关闭），按 1~2,000,000 收口后写回。 */
+@Composable
+private fun FontSizeInputDialog(
+    title: String,
+    initial: String,
+    onConfirm: (Float) -> Unit,
+    onDismiss: () -> Unit
+) {
+    GlassOverlayEffect()
+    val c = LocalSchedaColors.current
+    val focusReq = remember { FocusRequester() }
+    LaunchedEffect(Unit) { delay(120); focusReq.requestFocus() }
+    var tv by remember { mutableStateOf(TextFieldValue(initial, selection = TextRange(0, initial.length))) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                title, fontSize = 15.sp, fontWeight = FontWeight.Bold, color = c.textPrimary,
+                modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center
+            )
+        },
+        containerColor = c.surfaceSolid,
+        shape = RoundedCornerShape(16.dp),
+        text = {
+            OutlinedTextField(
+                tv, { tv = it },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                colors = schedaFieldColorsDefault(),
+                modifier = Modifier.fillMaxWidth()
+                    .focusRequester(focusReq)
+                    .onFocusChanged { if (it.isFocused) tv = tv.copy(selection = TextRange(0, tv.text.length)) }
+            )
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                val raw = tv.text.trim()
+                if (raw.isNotEmpty() && raw.all { it in '0'..'9' }) {
+                    onConfirm(raw.toFloatOrNull() ?: FONT_WORLD_MAX_ABS)
+                }
+            }) { Text("确定", color = c.accentText, fontWeight = FontWeight.Bold) }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消", color = c.textTertiary) } }
+    )
 }
 
 /** 阵列行/列数输入对话框 */
@@ -2598,18 +3200,20 @@ private fun ArrayCountInputDialog(
     onDismiss: () -> Unit
 ) {
             GlassOverlayEffect()
+    val c = LocalSchedaColors.current
     var tv by remember { mutableStateOf(TextFieldValue(initial.toString(), selection = TextRange(0, initial.toString().length))) }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(title, fontSize = 15.sp, fontWeight = FontWeight.Bold, color = Color(0xFF222222),
+        title = { Text(title, fontSize = 15.sp, fontWeight = FontWeight.Bold, color = c.textPrimary,
             modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center) },
-        containerColor = Color(0xFFF7F7F7),
+        containerColor = c.surfaceSolid,
         shape = RoundedCornerShape(16.dp),
         text = {
             OutlinedTextField(
                 tv, { tv = it },
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                colors = schedaFieldColorsDefault(),
                 modifier = Modifier.fillMaxWidth().onFocusChanged { if (it.isFocused) tv = tv.copy(selection = TextRange(0, tv.text.length)) }
             )
         },
@@ -2617,23 +3221,24 @@ private fun ArrayCountInputDialog(
             TextButton(onClick = {
                 val v = tv.text.filter { it.isDigit() }.toIntOrNull()
                 if (v != null && v >= 1) onConfirm(v)
-            }) { Text("确定", color = Color(0xFF1565C0), fontWeight = FontWeight.Bold) }
+            }) { Text("确定", color = c.accentText, fontWeight = FontWeight.Bold) }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("取消", color = Color(0xFF777777)) } }
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消", color = c.textTertiary) } }
     )
 }
 
 @Composable
 private fun SmallToggleChip(label: String, selected: Boolean, onClick: () -> Unit, modifier: Modifier = Modifier, enabled: Boolean = true, light: Boolean = false) {
+    val c = LocalSchedaColors.current
     Surface(
         shape = RoundedCornerShape(12.dp),
         color = if (selected && enabled) Color(0xFF1565C0) else Color.Transparent,
-        border = if (!selected || !enabled) BorderStroke(1.dp, if (enabled) Color(0xFF666666) else Color(0xFF3A3A3A)) else null,
+        border = if (!selected || !enabled) BorderStroke(1.dp, if (enabled) (if (light) c.chipBorder else Color(0xFF666666)) else Color(0xFF3A3A3A)) else null,
         modifier = modifier.height(22.dp).clickable(enabled = enabled) { onClick() }
     ) {
         Box(modifier = Modifier.fillMaxHeight().padding(horizontal = 8.dp), contentAlignment = Alignment.Center) {
             Text(label, fontSize = 11.sp,
-                color = if (!enabled) Color(0xFF555555) else if (selected) Color.White else (if (light) Color(0xFF555555) else Color(0xFFAAAAAA)))
+                color = if (!enabled) c.chipDisabledText else if (selected) Color.White else (if (light) c.chipTextOnGlass else Color(0xFFAAAAAA)))
         }
     }
 }
@@ -2652,6 +3257,7 @@ private fun BlockManagerDialog(
     onDismiss: () -> Unit
 ) {
             GlassOverlayEffect()
+    val c = LocalSchedaColors.current
     var selectedIds by remember { mutableStateOf(setOf<String>()) }
     var showConfirmDelete by remember { mutableStateOf(false) }
 
@@ -2659,7 +3265,7 @@ private fun BlockManagerDialog(
             GlassOverlayEffect()
         Surface(
             shape = RoundedCornerShape(16.dp),
-            color = Color(0xE0FFFFFF),
+            color = c.surface,
             modifier = Modifier.width(340.dp)
         ) {
             Column(Modifier.padding(16.dp)) {
@@ -2668,9 +3274,9 @@ private fun BlockManagerDialog(
                     modifier = Modifier.fillMaxWidth().height(36.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("图块管理", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Color(0xFF2A2A2A))
+                    Text("图块管理", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = c.textPrimary)
                     Spacer(Modifier.width(8.dp))
-                    Text("${blockDefs.size}个", fontSize = 12.sp, color = Color(0xFF888888))
+                    Text("${blockDefs.size}个", fontSize = 12.sp, color = c.textTertiary)
                     Spacer(Modifier.weight(1f))
                     if (selectedIds.isNotEmpty()) {
                         val canEdit = selectedIds.size == 1
@@ -2701,11 +3307,11 @@ private fun BlockManagerDialog(
                         Modifier.fillMaxWidth().padding(vertical = 32.dp),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
-                        Icon(Icons.Outlined.Widgets, null, Modifier.size(40.dp), tint = Color(0xFF555555))
+                        Icon(Icons.Outlined.Widgets, null, Modifier.size(40.dp), tint = c.textSecondary)
                         Spacer(Modifier.height(8.dp))
-                        Text("还没有图块", fontSize = 14.sp, color = Color(0xFF888888))
+                        Text("还没有图块", fontSize = 14.sp, color = c.textTertiary)
                         Spacer(Modifier.height(4.dp))
-                        Text("新建或从 DXF 导入", fontSize = 12.sp, color = Color(0xFF666666))
+                        Text("新建或从 DXF 导入", fontSize = 12.sp, color = c.textSecondary)
                     }
                 } else {
                     LazyVerticalGrid(
@@ -2773,6 +3379,9 @@ private fun BlockManagerDialog(
     if (showConfirmDelete) {
         AlertDialog(
             onDismissRequest = { showConfirmDelete = false },
+            containerColor = schedaDialogContainer(),
+            titleContentColor = schedaDialogTitleColor(),
+            textContentColor = schedaDialogTextColor(),
             title = { Text("删除图块") },
             text = { Text("确认删除 ${selectedIds.size} 个图块？", fontSize = 14.sp) },
             confirmButton = {
@@ -2780,9 +3389,9 @@ private fun BlockManagerDialog(
                     onDelete(selectedIds.toList())
                     selectedIds = emptySet()
                     showConfirmDelete = false
-                }) { Text("删除", color = Color(0xFFC62828)) }
+                }) { Text("删除", color = c.danger) }
             },
-            dismissButton = { TextButton(onClick = { showConfirmDelete = false }) { Text("取消") } }
+            dismissButton = { TextButton(onClick = { showConfirmDelete = false }, colors = schedaTextButtonColors()) { Text("取消") } }
         )
     }
 }
@@ -2795,6 +3404,7 @@ private fun DxfFilePickerDialog(
     onDismiss: () -> Unit
 ) {
             GlassOverlayEffect()
+    val c = LocalSchedaColors.current
     val rootDir = remember {
         android.os.Environment.getExternalStorageDirectory()?.takeIf { it.exists() && it.canRead() }
     }
@@ -2821,11 +3431,11 @@ private fun DxfFilePickerDialog(
             GlassOverlayEffect()
         Surface(
             shape = RoundedCornerShape(16.dp),
-            color = Color(0xE0FFFFFF),
+            color = c.surface,
             modifier = Modifier.width(340.dp).heightIn(max = 480.dp)
         ) {
             Column(Modifier.padding(16.dp)) {
-                Text("选择 DXF 文件", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Color(0xFF2A2A2A),
+                Text("选择 DXF 文件", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = c.textPrimary,
                     modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center)
                 Spacer(Modifier.height(10.dp))
                 // 当前路径 + 返回上级
@@ -2836,12 +3446,12 @@ private fun DxfFilePickerDialog(
                         modifier = Modifier.size(28.dp)
                     ) {
                         Icon(Icons.Outlined.ArrowBack, "上级", Modifier.size(18.dp),
-                            tint = if (canGoUp) Color(0xFF64B5F6) else Color(0xFF555555))
+                            tint = if (canGoUp) Color(0xFF64B5F6) else c.textDisabled)
                     }
                     Spacer(Modifier.width(6.dp))
                     Text(
                         curDir?.absolutePath ?: "存储",
-                        fontSize = 11.sp, color = Color(0xFF888888), maxLines = 1,
+                        fontSize = 11.sp, color = c.textTertiary, maxLines = 1,
                         overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
                     )
                 }
@@ -2871,7 +3481,7 @@ private fun DxfFilePickerDialog(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(8.dp))
-                                .background(if (isSel) Color(0x334B9CD3) else Color.Transparent)
+                                .background(if (isSel) c.rowSelectedSoft else Color.Transparent)
                                 .clickable {
                                     if (f.isDirectory) { curDir = f; selected = null }
                                     else selected = if (isSel) null else f
@@ -2885,13 +3495,13 @@ private fun DxfFilePickerDialog(
                             )
                             Spacer(Modifier.width(10.dp))
                             Text(f.name, fontSize = 13.sp,
-                                color = if (isSel) Color(0xFF1565C0) else Color(0xFF2A2A2A), maxLines = 1,
+                                color = if (isSel) c.accentText else c.textPrimary, maxLines = 1,
                                 overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
                         }
                     }
                     if (entries.isEmpty()) {
                         item {
-                            Text("此目录下没有 .dxf 文件", fontSize = 13.sp, color = Color(0xFF777777),
+                            Text("此目录下没有 .dxf 文件", fontSize = 13.sp, color = c.textTertiary,
                                 modifier = Modifier.padding(16.dp))
                         }
                     }
@@ -2899,13 +3509,13 @@ private fun DxfFilePickerDialog(
                 }
                 Spacer(Modifier.height(10.dp))
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                    TextButton(onClick = onDismiss) { Text("取消", color = Color(0xFFAAAAAA)) }
+                    TextButton(onClick = onDismiss) { Text("取消", color = c.textDisabled) }
                     Spacer(Modifier.width(8.dp))
                     TextButton(
                         onClick = { selected?.let(onPick) },
                         enabled = selected != null
                     ) {
-                        Text("确定", color = if (selected != null) Color(0xFF64B5F6) else Color(0xFF555555),
+                        Text("确定", color = if (selected != null) Color(0xFF64B5F6) else c.textDisabled,
                             fontWeight = FontWeight.Bold)
                     }
                 }
@@ -2925,6 +3535,7 @@ private fun BlockPreview(
     onLongClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val palette = LocalSchedaColors.current
     Surface(
         modifier = modifier.combinedClickable(
             onClick = onClick,
@@ -2939,7 +3550,7 @@ private fun BlockPreview(
             Surface(
                 modifier = Modifier.fillMaxWidth().weight(1f),
                 shape = RoundedCornerShape(8.dp),
-                color = Color(0xFFF0F0F0)
+                color = palette.canvasBg
             ) {
                 Canvas(modifier = Modifier.fillMaxSize().padding(4.dp)) {
                     if (blockDef.primitives.isNotEmpty()) {
@@ -2977,6 +3588,7 @@ private fun BlockPreview(
                                     val hw = arrowLen / 2f + p.fontSize; val hh = p.fontSize * 0.5f
                                     floatArrayOf(p.x - hw, p.y - hh, p.x + hw, p.y + hh)
                                 }
+                                is DrawingPrimitive.FillRegionPrimitive -> p.computeBounds(null)
                                 else -> null
                             }
                             if (b != null) {
@@ -2993,6 +3605,8 @@ private fun BlockPreview(
                             val ox = -minX * s + pad + (size.width - bw * s) / 2f
                             val oy = -minY * s + pad + (size.height - bh * s) / 2f
                             for (p in blockDef.primitives) {
+                                // 深色缩略图底：图元颜色同画布口径提亮显示（浅色原样）
+                                val rc = p.renderColor(palette.dark)
                                 when (p) {
                                     is DrawingPrimitive.FreehandPath -> {
                                         if (p.points.size >= 2) {
@@ -3000,28 +3614,28 @@ private fun BlockPreview(
                                                 Point2D(pt.x * s + ox, pt.y * s + oy)
                                             }
                                             val path = smoothPathFromPoints(scaledPoints, p.isClosed)
-                                            drawPath(path, p.color, style = Stroke(1.5f))
+                                            drawPath(path, rc, style = Stroke(1.5f))
                                         }
                                     }
                                     is DrawingPrimitive.RectanglePrimitive -> {
                                         val xs = p.corners.map { it.x * s + ox }; val ys = p.corners.map { it.y * s + oy }
                                         val path = Path().apply { moveTo(xs[0], ys[0]); lineTo(xs[1], ys[1]); lineTo(xs[2], ys[2]); lineTo(xs[3], ys[3]); close() }
-                                        drawPath(path, p.color, style = Stroke(1.5f))
+                                        drawPath(path, rc, style = Stroke(1.5f))
                                     }
                                     is DrawingPrimitive.CirclePrimitive -> {
                                         val r = maxOf(abs(p.endX - p.centerX), abs(p.endY - p.centerY))
-                                        drawCircle(p.color, r * s, Offset(p.centerX * s + ox, p.centerY * s + oy),
+                                        drawCircle(rc, r * s, Offset(p.centerX * s + ox, p.centerY * s + oy),
                                             style = Stroke(1.5f))
                                     }
                                     is DrawingPrimitive.LinePrimitive -> {
-                                        drawLine(p.color,
+                                        drawLine(rc,
                                             Offset(p.startX * s + ox, p.startY * s + oy),
                                             Offset(p.endX * s + ox, p.endY * s + oy),
                                             strokeWidth = 1.5f)
                                     }
                                     is DrawingPrimitive.NumberLabelPrimitive -> {
                                         val paint = android.graphics.Paint().apply {
-                                            color = p.color.toArgb()
+                                            color = rc.toArgb()
                                             textSize = p.fontSize * s * 1.3f
                                             typeface = android.graphics.Typeface.DEFAULT_BOLD
                                             isAntiAlias = true
@@ -3036,7 +3650,7 @@ private fun BlockPreview(
                                     }
                                     is DrawingPrimitive.TextPrimitive -> {
                                         val paint = android.graphics.Paint().apply {
-                                            color = p.color.toArgb()
+                                            color = rc.toArgb()
                                             textSize = p.fontSize * s * 1.3f
                                             typeface = android.graphics.Typeface.DEFAULT_BOLD
                                             isAntiAlias = true
@@ -3051,7 +3665,7 @@ private fun BlockPreview(
                                     }
                                     is DrawingPrimitive.RangeLabelPrimitive -> {
                                         val paint = android.graphics.Paint().apply {
-                                            color = p.color.toArgb()
+                                            color = rc.toArgb()
                                             textSize = p.fontSize * s * 1.3f
                                             typeface = android.graphics.Typeface.DEFAULT_BOLD
                                             isAntiAlias = true
@@ -3066,7 +3680,19 @@ private fun BlockPreview(
                                         val label2 = if (p.reversed) p.startValue.toString() else p.endValue.toString()
                                         drawContext.canvas.nativeCanvas.drawText(label1, leftX, textY + paint.textSize * 0.35f, paint)
                                         drawContext.canvas.nativeCanvas.drawText(label2, rightX, textY + paint.textSize * 0.35f, paint)
-                                        drawLine(p.color, Offset(p.x * s + ox - arrowLen / 2f, textY), Offset(p.x * s + ox + arrowLen / 2f, textY), strokeWidth = 1.5f)
+                                        drawLine(rc, Offset(p.x * s + ox - arrowLen / 2f, textY), Offset(p.x * s + ox + arrowLen / 2f, textY), strokeWidth = 1.5f)
+                                    }
+                                    is DrawingPrimitive.FillRegionPrimitive -> {
+                                        val path = Path().apply {
+                                            fillType = PathFillType.EvenOdd
+                                            for (ring in p.contours) {
+                                                if (ring.size < 3) continue
+                                                moveTo(ring[0].x * s + ox, ring[0].y * s + oy)
+                                                for (i in 1 until ring.size) lineTo(ring[i].x * s + ox, ring[i].y * s + oy)
+                                                close()
+                                            }
+                                        }
+                                        drawPath(path, rc)
                                     }
                                     else -> {}
                                 }
@@ -3113,25 +3739,23 @@ private fun EditSelectedTextDialog(
     onConfirm: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
+    val c = LocalSchedaColors.current
     val focusReq = remember { FocusRequester() }
     LaunchedEffect(Unit) { delay(120); focusReq.requestFocus() }
     var tv by remember { mutableStateOf(TextFieldValue(initial, TextRange(initial.length))) }
     Dialog(onDismissRequest = onDismiss) {
         GlassOverlayEffect()
-        Surface(shape = RoundedCornerShape(16.dp), color = Color(0xE0FFFFFF), modifier = Modifier.width(300.dp)) {
+        Surface(shape = RoundedCornerShape(16.dp), color = c.surface, modifier = Modifier.width(300.dp)) {
             Column(Modifier.padding(20.dp)) {
-                Text("编辑文字", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Color(0xFF2A2A2A))
+                Text("编辑文字", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = c.textPrimary)
                 Spacer(Modifier.height(12.dp))
                 OutlinedTextField(tv, { tv = it }, label = { Text("文本") }, singleLine = false, maxLines = 3,
                     modifier = Modifier.fillMaxWidth().focusRequester(focusReq),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = Color(0xFF64B5F6), unfocusedBorderColor = Color(0xFF666666),
-                        cursorColor = Color(0xFF2A2A2A), focusedTextColor = Color(0xFF2A2A2A), unfocusedTextColor = Color(0xFF2A2A2A),
-                        focusedLabelColor = Color(0xFF64B5F6), unfocusedLabelColor = Color(0xFFAAAAAA)))
+                    colors = schedaFieldColors())
                 Spacer(Modifier.height(12.dp))
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                     TextButton(onClick = onDismiss,
-                        colors = ButtonDefaults.textButtonColors(contentColor = Color(0xFF666666))) { Text("取消") }
+                        colors = ButtonDefaults.textButtonColors(contentColor = c.textSecondary)) { Text("取消") }
                     Spacer(Modifier.width(8.dp))
                     TextButton(onClick = { if (tv.text.isNotBlank()) onConfirm(tv.text) },
                         colors = ButtonDefaults.textButtonColors(contentColor = Color(0xFF64B5F6))) { Text("确定") }
@@ -3151,15 +3775,16 @@ private fun EditSelectedNumberDialog(
     onConfirm: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
+    val c = LocalSchedaColors.current
     val focusReq = remember { FocusRequester() }
     LaunchedEffect(Unit) { delay(120); focusReq.requestFocus() }
     val initText = initial?.toString() ?: ""
     var tv by remember { mutableStateOf(TextFieldValue(initText, TextRange(initText.length))) }
     Dialog(onDismissRequest = onDismiss) {
         GlassOverlayEffect()
-        Surface(shape = RoundedCornerShape(16.dp), color = Color(0xE0FFFFFF), modifier = Modifier.width(300.dp)) {
+        Surface(shape = RoundedCornerShape(16.dp), color = c.surface, modifier = Modifier.width(300.dp)) {
             Column(Modifier.padding(20.dp)) {
-                Text("编辑内容", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Color(0xFF2A2A2A))
+                Text("编辑内容", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = c.textPrimary)
                 Spacer(Modifier.height(12.dp))
                 OutlinedTextField(tv, { input ->
                     // 不再只收数字：纯整数保持数字图元，输入其他字符确认时自动转成文字
@@ -3167,14 +3792,11 @@ private fun EditSelectedNumberDialog(
                 }, label = { Text("内容") }, singleLine = true,
                     modifier = Modifier.fillMaxWidth().focusRequester(focusReq)
                         .onFocusChanged { if (it.isFocused) tv = tv.copy(selection = TextRange(0, tv.text.length)) },
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = Color(0xFF64B5F6), unfocusedBorderColor = Color(0xFF666666),
-                        cursorColor = Color(0xFF2A2A2A), focusedTextColor = Color(0xFF2A2A2A), unfocusedTextColor = Color(0xFF2A2A2A),
-                        focusedLabelColor = Color(0xFF64B5F6), unfocusedLabelColor = Color(0xFFAAAAAA)))
+                    colors = schedaFieldColors())
                 Spacer(Modifier.height(12.dp))
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                     TextButton(onClick = onDismiss,
-                        colors = ButtonDefaults.textButtonColors(contentColor = Color(0xFF666666))) { Text("取消") }
+                        colors = ButtonDefaults.textButtonColors(contentColor = c.textSecondary)) { Text("取消") }
                     Spacer(Modifier.width(8.dp))
                     TextButton(onClick = { if (tv.text.isNotBlank()) onConfirm(tv.text) },
                         colors = ButtonDefaults.textButtonColors(contentColor = Color(0xFF64B5F6))) { Text("确定") }
@@ -3184,9 +3806,158 @@ private fun EditSelectedNumberDialog(
     }
 }
 
+/**
+ * 数值筛选第二弹框：类型筛选结果全是数字（NumberLabelPrimitive）时弹出。
+ * 两个数字输入框（大于 / 小于，均可留空），每个前面的比较符号可点击在 > ↔ ≥、< ↔ ≤ 间切换；
+ * 默认严格大于 / 严格小于；点「跳过」/ 空白 / 返回 = 不做数值筛选，保留类型筛选结果。
+ */
+@Composable
+private fun NumberRangeFilterDialog(
+    onApply: (NumberOps.NumericFilter) -> Unit,
+    onSkip: () -> Unit
+) {
+    val c = LocalSchedaColors.current
+    var gtText by remember { mutableStateOf("") }
+    var ltText by remember { mutableStateOf("") }
+    var gtInclusive by remember { mutableStateOf(false) }
+    var ltInclusive by remember { mutableStateOf(false) }
+    AlertDialog(
+        onDismissRequest = onSkip,
+        title = {
+            Text("按数值筛选", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = c.textPrimary,
+                modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center)
+        },
+        containerColor = c.surfaceSolid,
+        shape = RoundedCornerShape(20.dp),
+        text = {
+            Column(Modifier.widthIn(min = 280.dp, max = 336.dp)) {
+                // 「大于」「小于」两组并排：每组 = 符号块 + 输入框，两组等宽
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    NumberBoundField(
+                        greater = true,
+                        inclusive = gtInclusive,
+                        onToggle = { gtInclusive = !gtInclusive },
+                        value = gtText,
+                        onValueChange = { input -> gtText = input.filter { ch -> ch in '0'..'9' } },
+                        modifier = Modifier.weight(1f)
+                    )
+                    NumberBoundField(
+                        greater = false,
+                        inclusive = ltInclusive,
+                        onToggle = { ltInclusive = !ltInclusive },
+                        value = ltText,
+                        onValueChange = { input -> ltText = input.filter { ch -> ch in '0'..'9' } },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    "留空 = 不限 · 点符号切换 > / ≥、< / ≤",
+                    fontSize = 11.sp,
+                    color = c.textDisabled,
+                    modifier = Modifier.fillMaxWidth(),
+                    textAlign = TextAlign.Center
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                onApply(
+                    NumberOps.NumericFilter(
+                        gt = NumberOps.parseFilterThreshold(gtText),
+                        gtInclusive = gtInclusive,
+                        lt = NumberOps.parseFilterThreshold(ltText),
+                        ltInclusive = ltInclusive
+                    )
+                )
+            }) { Text("应用", color = c.accentText, fontWeight = FontWeight.Bold) }
+        },
+        dismissButton = { TextButton(onClick = onSkip) { Text("跳过", color = c.textTertiary) } }
+    )
+}
+
+/**
+ * 数值筛选的一侧：比较符号块 + 数字输入框（「大于」/「小于」）。
+ * 只负责排版与样式，输入过滤、符号切换都由调用方传入，行为与原先逐行写法一致。
+ */
+@Composable
+private fun NumberBoundField(
+    greater: Boolean,
+    inclusive: Boolean,
+    onToggle: () -> Unit,
+    value: String,
+    onValueChange: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Row(modifier, verticalAlignment = Alignment.CenterVertically) {
+        FilterSymbolToggle(greater = greater, inclusive = inclusive, onToggle = onToggle)
+        Spacer(Modifier.width(8.dp))
+        OutlinedTextField(
+            value = value,
+            onValueChange = onValueChange,
+            label = {
+                Text(
+                    when {
+                        greater && inclusive -> "大于等于"
+                        greater -> "大于"
+                        inclusive -> "小于等于"
+                        else -> "小于"
+                    },
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            },
+            singleLine = true,
+            textStyle = LocalTextStyle.current.copy(fontSize = 15.sp),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier.weight(1f),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+            colors = schedaFieldColors()
+        )
+    }
+}
+
+/** 数值筛选符号开关：大于侧 > ↔ ≥，小于侧 < ↔ ≤，可点击切换（严格 / 含等号）。 */
+@Composable
+private fun FilterSymbolToggle(
+    greater: Boolean,
+    inclusive: Boolean,
+    onToggle: () -> Unit
+) {
+    val c = LocalSchedaColors.current
+    // 与输入框同高（56dp）同圆角（12dp），两侧描边对齐
+    Box(
+        modifier = Modifier
+            .width(40.dp)
+            .height(56.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(c.accentText.copy(alpha = 0.10f))
+            .border(1.dp, c.accentText.copy(alpha = 0.35f), RoundedCornerShape(12.dp))
+            .clickable { onToggle() },
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            when {
+                greater && inclusive -> "≥"
+                greater -> ">"
+                inclusive -> "≤"
+                else -> "<"
+            },
+            fontSize = 20.sp, fontWeight = FontWeight.Bold, color = c.accentText
+        )
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun PropertiesDialog(vm: DrawingViewModel) {            GlassOverlayEffect()
+private fun PropertiesDialog(vm: DrawingViewModel) {
+            GlassOverlayEffect()
+    val c = LocalSchedaColors.current
     val indices = vm.selection.selectedIndices.toList()
     val primitives = indices.mapNotNull { i -> vm.primitives.getOrNull(i) }
     val typeCounts = primitives.groupBy { categorizePrimitive(it) }.mapValues { it.value.size }
@@ -3197,14 +3968,15 @@ private fun PropertiesDialog(vm: DrawingViewModel) {            GlassOverlayEffe
 
     AlertDialog(
         onDismissRequest = { vm.dismissPropertiesDialog() },
-        containerColor = Color(0xFFF7F7F7),
+        containerColor = c.surfaceSolid,
+        titleContentColor = c.textPrimary,
         shape = RoundedCornerShape(16.dp),
         title = {
             val cat = selectedCategory
             Text(
                 if (cat != null) "${cat.label}属性 (${catPrimitives.size}个)"
                 else "对象属性 (${indices.size}个)",
-                fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Color(0xFF222222),
+                fontSize = 16.sp, fontWeight = FontWeight.Bold, color = c.textPrimary,
                 modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center
             )
         },
@@ -3217,14 +3989,14 @@ private fun PropertiesDialog(vm: DrawingViewModel) {            GlassOverlayEffe
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(10.dp))
-                                .background(Color.White)
-                                .border(1.dp, Color(0xFFE0E0E0), RoundedCornerShape(10.dp))
+                                .background(c.cardSolid)
+                                .border(1.dp, c.outlineWeak, RoundedCornerShape(10.dp))
                                 .clickable { selectedCategory = cat }
                                 .padding(horizontal = 12.dp, vertical = 10.dp)) {
-                            Text(cat.icon, fontSize = 16.sp, color = Color(0xFF1565C0))
+                            Text(cat.icon, fontSize = 16.sp, color = c.accentText)
                             Spacer(Modifier.width(10.dp))
-                            Text(cat.label, fontSize = 14.sp, color = Color(0xFF222222), modifier = Modifier.weight(1f))
-                            Text("${count}个", fontSize = 12.sp, color = Color(0xFF777777))
+                            Text(cat.label, fontSize = 14.sp, color = c.textPrimary, modifier = Modifier.weight(1f))
+                            Text("${count}个", fontSize = 12.sp, color = c.textTertiary)
                         }
                         Spacer(Modifier.height(6.dp))
                     }
@@ -3238,9 +4010,9 @@ private fun PropertiesDialog(vm: DrawingViewModel) {            GlassOverlayEffe
                                 .clip(RoundedCornerShape(8.dp))
                                 .clickable { selectedCategory = null }
                                 .padding(horizontal = 4.dp, vertical = 4.dp)) {
-                            Icon(Icons.Outlined.ArrowBack, "返回", modifier = Modifier.size(16.dp), tint = Color(0xFF1565C0))
+                            Icon(Icons.Outlined.ArrowBack, "返回", modifier = Modifier.size(16.dp), tint = c.accentText)
                             Spacer(Modifier.width(4.dp))
-                            Text("返回分类", fontSize = 13.sp, color = Color(0xFF1565C0))
+                            Text("返回分类", fontSize = 13.sp, color = c.accentText)
                         }
                         Spacer(Modifier.height(8.dp))
                     }
@@ -3259,38 +4031,41 @@ private fun PropertiesDialog(vm: DrawingViewModel) {            GlassOverlayEffe
         },
         confirmButton = {},
         dismissButton = {
-            TextButton(onClick = { vm.dismissPropertiesDialog() }) { Text("关闭", color = Color(0xFF777777)) }
+            TextButton(onClick = { vm.dismissPropertiesDialog() }) { Text("关闭", color = c.textTertiary) }
         }
     )
 }
 
 @Composable
 private fun PropSectionTitle(text: String) {
-    Text(text, fontSize = 12.sp, color = Color(0xFF999999))
+    val c = LocalSchedaColors.current
+    Text(text, fontSize = 12.sp, color = c.textDisabled)
     Spacer(Modifier.height(6.dp))
 }
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun PropColorRow(color: Color, onTogglePicker: () -> Unit) {
+    val c = LocalSchedaColors.current
     Row(verticalAlignment = Alignment.CenterVertically) {
         Surface(Modifier.size(28.dp).combinedClickable(onClick = onTogglePicker),
             shape = RoundedCornerShape(6.dp), color = color,
-            border = BorderStroke(1.dp, Color(0xFFCCCCCC))) {}
+            border = BorderStroke(1.dp, c.outlineWeak)) {}
         Spacer(Modifier.width(10.dp))
-        Text("#${color.toArgbColorHex().takeLast(6)}", fontSize = 13.sp, color = Color(0xFF333333))
+        Text("#${color.toArgbColorHex().takeLast(6)}", fontSize = 13.sp, color = c.textPrimary)
     }
 }
 
 // ── Graphics Properties Panel ──
 @Composable
 private fun ColumnScope.GraphicsPropsPanel(vm: DrawingViewModel, p: DrawingPrimitive, multi: Boolean) {
+    val c = LocalSchedaColors.current
     var lineType by remember(p) { mutableStateOf(p.lineStyle.type) }
     var color by remember(p) { mutableStateOf(p.color) }
     var showColorPicker by remember { mutableStateOf(false) }
 
     if (multi) {
-        Text("修改将影响所有选中图形", fontSize = 12.sp, color = Color(0xFF999999))
+        Text("修改将影响所有选中图形", fontSize = 12.sp, color = c.textDisabled)
         Spacer(Modifier.height(10.dp))
     }
 
@@ -3300,14 +4075,14 @@ private fun ColumnScope.GraphicsPropsPanel(vm: DrawingViewModel, p: DrawingPrimi
         LineType.entries.forEach { lt ->
             val sel = lineType == lt
             Surface(shape = RoundedCornerShape(14.dp),
-                color = if (sel) Color(0xFF1565C0) else Color.White,
-                border = if (sel) null else BorderStroke(1.dp, Color(0xFFDDDDDD)),
+                color = if (sel) Color(0xFF1565C0) else c.cardSolid,
+                border = if (sel) null else BorderStroke(1.dp, c.outlineWeak),
                 modifier = Modifier.clickable {
                     lineType = lt
                     vm.updateSelectedLineStyle(LineStyle(type = lt))
                 }) {
                 Text(lt.displayName, fontSize = 12.sp,
-                    color = if (sel) Color.White else Color(0xFF555555),
+                    color = if (sel) Color.White else c.textSecondary,
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
             }
         }
@@ -3327,14 +4102,24 @@ private fun ColumnScope.GraphicsPropsPanel(vm: DrawingViewModel, p: DrawingPrimi
 // ── Text / Number Properties Panel ──
 @Composable
 private fun ColumnScope.TextNumPropsPanel(vm: DrawingViewModel, p: DrawingPrimitive, cat: PropCat, multi: Boolean) {
+    val c = LocalSchedaColors.current
     var color by remember(p) { mutableStateOf(p.color) }
-    var fontSize by remember(p) { mutableFloatStateOf((p as? DrawingPrimitive.TextPrimitive)?.fontSize ?: (p as? DrawingPrimitive.NumberLabelPrimitive)?.fontSize ?: 30f) }
     var textContent by remember(p) { mutableStateOf((p as? DrawingPrimitive.TextPrimitive)?.text ?: "") }
     var showColorPicker by remember { mutableStateOf(false) }
     val isText = cat == PropCat.TEXT
+    // 当前字号直接由图元派生（文字 / 普通数字 / 区间数字三类都取各自实际值），再按世界字号上下限收口；
+    // 不再用 remember(p) 缓存本地 state——滑块每次写入都会换新 p，缓存会被重置，拖动呈指数放大/乱跳。
+    val currentFontSize = clampFontWorldSize(
+        when (p) {
+            is DrawingPrimitive.TextPrimitive -> p.fontSize
+            is DrawingPrimitive.NumberLabelPrimitive -> p.fontSize
+            is DrawingPrimitive.RangeLabelPrimitive -> p.fontSize
+            else -> 30f
+        }
+    )
 
     if (multi) {
-        Text("修改将影响所有选中${cat.label}", fontSize = 12.sp, color = Color(0xFF999999))
+        Text("修改将影响所有选中${cat.label}", fontSize = 12.sp, color = c.textDisabled)
         Spacer(Modifier.height(10.dp))
     }
 
@@ -3351,22 +4136,23 @@ private fun ColumnScope.TextNumPropsPanel(vm: DrawingViewModel, p: DrawingPrimit
 
     // 字号
     PropSectionTitle("字号")
-    // 锚点按选中图元 p 锁存：拖动滑块只改字号、不动锚点
-    val fontAnchor = rememberFontAnchor(p, fontSize)
-    val fontRange = fontRangeAround(fontAnchor)
+    // 锚点按「选中集合 + 分类」锁存：拖动期间 p 变但选择不变，锚点不重置
+    val fontAnchor = rememberFontAnchor(vm.selection.selectedIndices to cat, currentFontSize)
+    val fontRange = fontSliderRangeAround(fontAnchor)
     Row(verticalAlignment = Alignment.CenterVertically) {
         CompactSlider(
-            value = fontSize,
-            onValueChange = { fontSize = it; vm.updateSelectedFontSize(it) },
+            value = currentFontSize,
+            onValueChange = { vm.updateSelectedFontSize(it) },
             valueRange = fontRange,
             logarithmic = true,
             modifier = Modifier.weight(1f).height(28.dp),
             thumbSize = 12.dp, trackHeight = 6.dp,
-            trackColor = Color(0xFFDCDCDC), activeColor = Color(0xFF1565C0)
+            trackColor = c.sliderTrackLight, activeColor = c.accentText
         )
         Spacer(Modifier.width(10.dp))
-        Text("${fontSize.toInt()}", fontSize = 13.sp,
-            color = Color(0xFF333333), modifier = Modifier.width(36.dp), textAlign = TextAlign.End)
+        // 固定 64dp：显示到 7 位上限 2,000,000 不截断，数字变化不抖
+        Text("${currentFontSize.toInt()}", fontSize = 13.sp,
+            color = c.textPrimary, modifier = Modifier.width(64.dp), textAlign = TextAlign.End)
     }
 
     // 外圈（仅数字）
@@ -3376,8 +4162,8 @@ private fun ColumnScope.TextNumPropsPanel(vm: DrawingViewModel, p: DrawingPrimit
         var circled by remember(p) { mutableStateOf((p as? DrawingPrimitive.NumberLabelPrimitive)?.circled ?: false) }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Checkbox(circled, { circled = it; vm.updateSelectedCircled(it) },
-                colors = CheckboxDefaults.colors(checkedColor = Color(0xFF1565C0), uncheckedColor = Color(0xFF666666), checkmarkColor = Color.White))
-            Text("数字加外圈圆圈", fontSize = 13.sp, color = Color(0xFF333333))
+                colors = CheckboxDefaults.colors(checkedColor = Color(0xFF1565C0), uncheckedColor = c.outline, checkmarkColor = Color.White))
+            Text("数字加外圈圆圈", fontSize = 13.sp, color = c.textPrimary)
         }
     }
 
@@ -3391,14 +4177,14 @@ private fun ColumnScope.TextNumPropsPanel(vm: DrawingViewModel, p: DrawingPrimit
             listOf(false to "朝下", true to "朝左").forEach { (fl, label) ->
                 val sel = faceLeft == fl
                 Surface(shape = RoundedCornerShape(14.dp),
-                    color = if (sel) Color(0xFF1565C0) else Color.White,
-                    border = if (sel) null else BorderStroke(1.dp, Color(0xFFDDDDDD)),
+                    color = if (sel) Color(0xFF1565C0) else c.cardSolid,
+                    border = if (sel) null else BorderStroke(1.dp, c.outlineWeak),
                     modifier = Modifier.clickable {
                         faceLeft = fl
                         vm.updateSelectedRangeNumbersFaceLeft(fl)
                     }) {
                     Text(label, fontSize = 12.sp,
-                        color = if (sel) Color.White else Color(0xFF555555),
+                        color = if (sel) Color.White else c.textSecondary,
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
                 }
             }
@@ -3414,6 +4200,7 @@ private fun ColumnScope.TextNumPropsPanel(vm: DrawingViewModel, p: DrawingPrimit
             value = textContentTv,
             onValueChange = { textContentTv = it; textContent = it.text; vm.updateSelectedTextContent(it.text) },
             singleLine = false, maxLines = 3,
+            colors = schedaFieldColorsDefault(),
             modifier = Modifier.fillMaxWidth().onFocusChanged { if (it.isFocused) textContentTv = textContentTv.copy(selection = TextRange(0, textContentTv.text.length)) }
         )
     }
@@ -3422,13 +4209,14 @@ private fun ColumnScope.TextNumPropsPanel(vm: DrawingViewModel, p: DrawingPrimit
 // ── Block Properties Panel ──
 @Composable
 private fun ColumnScope.BlockPropsPanel(vm: DrawingViewModel, p: DrawingPrimitive, multi: Boolean) {
+    val c = LocalSchedaColors.current
     val bp = p as DrawingPrimitive.BlockRefPrimitive
     var color by remember(p) { mutableStateOf(p.color) }
     var scale by remember(p) { mutableFloatStateOf(bp.scale) }
     var showColorPicker by remember { mutableStateOf(false) }
 
     if (multi) {
-        Text("修改将影响所有选中图块", fontSize = 12.sp, color = Color(0xFF999999))
+        Text("修改将影响所有选中图块", fontSize = 12.sp, color = c.textDisabled)
         Spacer(Modifier.height(10.dp))
     }
 
@@ -3457,14 +4245,14 @@ private fun ColumnScope.BlockPropsPanel(vm: DrawingViewModel, p: DrawingPrimitiv
             logarithmic = true,
             modifier = Modifier.weight(1f).height(28.dp),
             thumbSize = 12.dp, trackHeight = 6.dp,
-            trackColor = Color(0xFFDCDCDC), activeColor = Color(0xFF1565C0)
+            trackColor = c.sliderTrackLight, activeColor = c.accentText
         )
         Spacer(Modifier.width(10.dp))
         Text(
             (if (scale < 10f) String.format(java.util.Locale.US, "%.2f", scale)
              else String.format(java.util.Locale.US, "%.0f", scale)) + "×",
             fontSize = 13.sp,
-            color = Color(0xFF333333), modifier = Modifier.width(52.dp), textAlign = TextAlign.End
+            color = c.textPrimary, modifier = Modifier.width(52.dp), textAlign = TextAlign.End
         )
     }
 }
@@ -3498,6 +4286,65 @@ private fun Color.toArgbColorHex(): String {
 
 // ─── Block Editor Screen ───────────────────────────────
 
+/** 块编辑器选择操作条：显示已选数量 + 删除选中 + 取消选择。
+ *  只读块编辑器自己的选区/图元（不走主画布 FloatingStatusBar 的 SELECT 分支，避免串主画布数据）。 */
+@Composable
+private fun BoxScope.BlockEditorSelectionBar(
+    vm: DrawingViewModel,
+    backdrop: com.kyant.backdrop.backdrops.LayerBackdrop? = null,
+    onPanelTouch: (Boolean) -> Unit = {}
+) {
+    val c = LocalSchedaColors.current
+    val count = vm.blockEditorSelection.selectedIndices.size
+    if (vm.currentTool != ToolType.SELECT || count == 0 ||
+        vm.blockEditorPendingEdit.isActive() || vm.blockEditorSelection.isActive) return
+    val glass = backdrop != null
+    val adapt: (Color) -> Color = { col ->
+        if (!glass) col
+        else if (c.dark) c.onDarkGlass(col)
+        else when (col) {
+            Color.White, Color(0xFFFFFFFF) -> Color(0xFF3A3A3A)
+            Color(0xFFD6D6D6) -> c.textSecondary
+            Color(0xFFFF6B6B) -> Color(0xFFD32F2F)
+            else -> col
+        }
+    }
+    Box(
+        modifier = Modifier
+            .align(Alignment.BottomCenter)
+            .padding(bottom = glassToolbarInset() + 8.dp)
+            .then(
+                if (backdrop != null) Modifier.drawBackdrop(
+                    backdrop = backdrop,
+                    shape = { RoundedCornerShape(16.dp) },
+                    effects = {
+                        vibrancy()
+                        blur(2f.dp.toPx())
+                        lens(12f.dp.toPx(), 24f.dp.toPx())
+                    },
+                    highlight = { glassHighlight() },
+                    onDrawSurface = { drawRect(c.glassTintPaper) }
+                ) else Modifier.background(c.glassFallback, RoundedCornerShape(16.dp))
+            )
+            .panelTouchGuard(onPanelTouch)
+    ) {
+        Row(
+            modifier = Modifier.height(36.dp).padding(horizontal = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            IconButton(onClick = { vm.blockEditorDeleteSelected() }, modifier = Modifier.size(24.dp)) {
+                Icon(Icons.Default.Delete, "删除选中", Modifier.size(14.dp), tint = adapt(Color(0xFFFF6B6B)))
+            }
+            Spacer(Modifier.width(4.dp))
+            Text("${count}个", fontSize = 10.sp, color = adapt(Color(0xFFD6D6D6)))
+            Spacer(Modifier.width(4.dp))
+            IconButton(onClick = { vm.blockEditorClearSelection() }, modifier = Modifier.size(22.dp)) {
+                Icon(Icons.Default.Close, "取消选择", Modifier.size(14.dp), tint = adapt(Color(0xFFFF6B6B)))
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun BlockEditorScreen(
@@ -3507,6 +4354,7 @@ private fun BlockEditorScreen(
     onSave: (String) -> Unit,
     onBack: () -> Unit
 ) {
+    val c = LocalSchedaColors.current
     var blkName by remember { mutableStateOf("") }
     var saveDlg by remember { mutableStateOf(false) }
     var canvasSz by remember { mutableStateOf(IntSize.Zero) }
@@ -3518,6 +4366,14 @@ private fun BlockEditorScreen(
     var panelTouchCount by remember { mutableIntStateOf(0) }
     val onPanelTouch: (Boolean) -> Unit = { active ->
         panelTouchCount = (panelTouchCount + if (active) 1 else -1).coerceAtLeast(0)
+    }
+
+    // 填充工具的一次性提示（此处没有闭合图形 / 没有可填充区域）：与主画布同款 Toast
+    LaunchedEffect(vm.fillMessage) {
+        vm.fillMessage?.let {
+            Toast.makeText(ctx, it, Toast.LENGTH_SHORT).show()
+            vm.consumeFillMessage()
+        }
     }
 
     BackHandler {
@@ -3544,7 +4400,7 @@ private fun BlockEditorScreen(
                 pendingEdit = vm.blockEditorPendingEdit,
                 currentTool = vm.currentTool,
                 currentLineStyle = vm.currentLineStyle,
-                selectedIndices = if (vm.blockEditorSelectedIndex >= 0) setOf(vm.blockEditorSelectedIndex) else emptySet(),
+                selectedIndices = vm.blockEditorSelection.selectedIndices,
                 // 变换中让 DrawingCanvas 跳过原图元绘制，由 PCO 画变换预览（与主画布同口径）
                 isTransforming = vm.blockEditorSelection.isTransforming,
                 globalLineScale = vm.globalLineScale,
@@ -3568,6 +4424,13 @@ private fun BlockEditorScreen(
                 onToggleRangeReversed = { vm.blockEditorToggleRangeReversed() },
                 selection = vm.blockEditorSelectionForOverlay(),
                 onMoveSelected = { dx, dy -> vm.blockEditorMoveSelected(dx, dy) },
+                onSelectionBodyTap = { screenPt ->
+                    // 选中框体点击（屏幕坐标）→ 世界坐标：在框内继续点选/切换图元（点空白保留旧选区）
+                    val s = vm.blockEditorViewScale
+                    if (s > 0f) vm.blockEditorSelectAt(
+                        Point2D((screenPt.x - vm.blockEditorViewX) / s, (screenPt.y - vm.blockEditorViewY) / s)
+                    )
+                },
                 onRotateSelected = { r -> vm.blockEditorRotateSelected(r) },
                 onScaleSelected = { sx, sy -> vm.blockEditorScaleSelected(sx, sy) },
                 onRectMidpointDrag = { idx, a -> vm.blockEditorMidpointDragSelected(idx, a) },
@@ -3593,6 +4456,12 @@ private fun BlockEditorScreen(
                     onPanelTouch = onPanelTouch
                 )
             }
+            // 块编辑器自己的选择操作条：只读块编辑器选区/图元，不串主画布数据
+            BlockEditorSelectionBar(
+                vm = vm,
+                backdrop = blockBackdrop,
+                onPanelTouch = onPanelTouch
+            )
             // 实时工具栏：与主画布复用同一组件，屏蔽读主画布数据的分支
             FloatingStatusBar(
                 viewModel = vm,
@@ -3659,7 +4528,9 @@ private fun BlockEditorScreen(
         LaunchedEffect(Unit) { delay(100); focusReq.requestFocus() }
         var blkNameTv by remember { mutableStateOf(TextFieldValue(blkName)) }
         AlertDialog(onDismissRequest = { saveDlg = false }, title = { Text("保存图块") },
+            containerColor = schedaDialogContainer(), titleContentColor = schedaDialogTitleColor(), textContentColor = schedaDialogTextColor(),
             text = { OutlinedTextField(blkNameTv, { blkNameTv = it; blkName = it.text }, label = { Text("名称") }, singleLine = true,
+                colors = schedaFieldColorsDefault(),
                 modifier = Modifier.focusRequester(focusReq).onFocusChanged { if (it.isFocused) blkNameTv = blkNameTv.copy(selection = TextRange(0, blkNameTv.text.length)) }) },
             confirmButton = {
                 TextButton(onClick = {
@@ -3674,14 +4545,15 @@ private fun BlockEditorScreen(
                             onSave(n)
                         }
                     }
-                }) { Text("保存") }
+                }, colors = schedaTextButtonColors()) { Text("保存") }
             },
-            dismissButton = { TextButton(onClick = { saveDlg = false }) { Text("取消") } })
+            dismissButton = { TextButton(onClick = { saveDlg = false }, colors = schedaTextButtonColors()) { Text("取消") } })
     }
 
     if (exitConfirmDlg) {
         AlertDialog(onDismissRequest = { exitConfirmDlg = false },
             title = { Text("放弃修改？") },
+            containerColor = schedaDialogContainer(), titleContentColor = schedaDialogTitleColor(), textContentColor = schedaDialogTextColor(),
             text = { Text("当前内容未保存，确定放弃？") },
             confirmButton = {
                 TextButton(onClick = {
@@ -3689,9 +4561,9 @@ private fun BlockEditorScreen(
                     vm.cancelBlockDraft()
                     exitConfirmDlg = false
                     onBack()
-                }, colors = ButtonDefaults.textButtonColors(contentColor = Color(0xFFC62828))
+                }, colors = ButtonDefaults.textButtonColors(contentColor = c.danger)
                 ) { Text("放弃") }
             },
-            dismissButton = { TextButton(onClick = { exitConfirmDlg = false }) { Text("取消") } })
+            dismissButton = { TextButton(onClick = { exitConfirmDlg = false }, colors = schedaTextButtonColors()) { Text("取消") } })
     }
 }

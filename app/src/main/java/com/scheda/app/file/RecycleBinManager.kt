@@ -122,6 +122,8 @@ class RecycleBinManager(private val storageManager: StorageManager) {
 
         // 同文件系统 renameTo 是 O(1) 移动而非复制
         val dest = File(recycleDir, storedName)
+        // 移走前清掉源路径对应的打开缓存（移动后旧路径不再存在，不能留下悬空缓存）
+        storageManager.openCache.invalidateFor(file)
         if (!file.renameTo(dest)) {
             android.util.Log.e(TAG, "移入回收站失败: ${file.absolutePath}")
             return false

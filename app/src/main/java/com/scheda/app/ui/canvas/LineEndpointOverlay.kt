@@ -10,7 +10,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -42,27 +41,40 @@ import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.math.sqrt
 
-// 端点球：屏幕常量尺寸（和 PFO 手柄一致，不随画布缩放变）
-private val EndpointBallSize = 20.dp
+// 端点细点：屏幕常量尺寸（和 PFO 手柄一致，不随画布缩放变）
 private val EndpointHitSize = 40.dp
 private val EndpointRingRadius = 14.dp
 private val EndpointRingRadiusVertex = 15.dp
+// 吸附波纹：从细点光晕外沿附近起步扩散到最大半径
+private val EndpointRippleStart = 6.dp
 private val EndpointRippleMax = 26.dp
 
-private val BallIdle = Color(0x3D8CBEFA)
-private val BallEdgeSnap = Color(0x4D34C759)
-private val BallVertexSnap = Color(0x6B2E9E4F)
-private val DotIdle = Color(0xFF3A3A3A)
-private val DotSnap = Color(0xFF1B5E20)
+// 细点配色：待机用主题蓝系（浅灰画布 #F0F0F0 与深色背景 #121212 下都清晰）；吸附仍切绿色系，
+// 继续用颜色区分边吸附（偏 #34C759）与顶点吸附（偏 #2E9E4F）。
+private val GlowIdle = Color(0xFF2196F3)
+private val GlowEdgeSnap = Color(0xFF34C759)
+private val GlowVertexSnap = Color(0xFF2E9E4F)
+private val CoreIdle = Color(0xFF1565C0)
+private val CoreEdgeSnap = Color(0xFF1B7A33)
+private val CoreVertexSnap = Color(0xFF1B5E20)
+private val CenterIdle = Color(0xFFE3F2FD)
+private val CenterSnap = Color(0xFFE8F5E9)
 private val SnapRingColor = Color(0xFF34C759)
 
+// 细点形状口径（与 DrawingCanvas 拉伸高亮的顶点光点一致）：多层光晕 + 小核 + 中心亮点。
+// 这里画在屏幕像素坐标系里，尺寸直接按屏幕物理 px 用，不再经 dp 放大。
+private val EndpointDotGlow = listOf(16f to 0.14f, 10f to 0.26f, 6f to 0.48f)
+private const val EndpointDotCoreRadius = 4.2f
+private const val EndpointDotCenterRadius = 1.8f
+
 /**
- * 直线待确认的端点编辑层：两个圆形玻璃点直接压在线的两端上，替代整套框 + 旋转/缩放手柄。
+ * 直线待确认的端点编辑层：两个细点（多层蓝色光晕 + 小核 + 中心亮点）直接压在线的两端上，
+ * 替代整套框 + 旋转/缩放手柄。
  *
  * - 拖动端点改线长/角度，另一端固定，1:1 跟手（手指世界位移直接累加到端点）；
  * - 正交锁定（[orthoLocked]）时只沿这条线自己的方向伸缩，角度不变，吸附暂停；
  * - 靠近其它线段/角点/交点/圆周时吸附，顶点级（端点、角点、交点、圆心）优先于边级；
- * - 首次吸附播一次波纹 + 球体轻弹 + 变色；沿同一目标继续滑动不重播（靠 key 判定）。
+ * - 首次吸附播一次波纹 + 细点轻弹 + 变绿，吸附视觉仍走绿色吸附环/波纹；沿同一目标继续滑动不重播（靠 key 判定）。
  */
 @Composable
 fun LineEndpointOverlay(
@@ -77,6 +89,7 @@ fun LineEndpointOverlay(
     excludeIndex: Int = -1,
     /** 正交锁定：端点只沿这条线自己的方向移动（另一端固定，线角度不变） */
     orthoLocked: Boolean = false,
+    /** 毛玻璃背景（保留参数以兼容既有调用方；端点细点改为直接绘制，不再使用玻璃球） */
     backdrop: Backdrop?,
     onMoveEndpoint: (isStart: Boolean, x: Float, y: Float) -> Unit,
     onBodyDrag: (dx: Float, dy: Float) -> Unit,
@@ -199,7 +212,7 @@ fun LineEndpointOverlay(
                 accY += dragAmount.y
                 // primitive 坐标（写回用）不含 pe.offset；吸附判定必须用真实世界坐标（含 offset），
                 // 否则按过 NudgePad / 拖过线身之后再拖端点，吸附位置会整体偏一个 offset。
-                val cs = csState.value.coerceAtLeast(0.01f)
+                val cs = csState.value.coerceAtLeast(CANVAS_SCALE_MIN)
                 val rawX: Float
                 val rawY: Float
                 if (axisLocked) {
@@ -245,7 +258,7 @@ fun LineEndpointOverlay(
     }
 
     Box(modifier = modifier.fillMaxSize()) {
-        // 波纹 + 常驻吸附环（画在球之下）
+        // 波纹 + 常驻吸附环（画在端点细点之下）
         Canvas(Modifier.fillMaxSize()) {
             fun drawSnapFx(center: Offset, snap: SnapResult?, pulse: Float) {
                 if (snap == null) return
@@ -258,7 +271,7 @@ fun LineEndpointOverlay(
                 )
                 if (pulse < 1f) {
                     val t = pulse.coerceIn(0f, 1f)
-                    val r0 = EndpointBallSize / 2
+                    val r0 = EndpointRippleStart
                     drawCircle(
                         color = SnapRingColor.copy(alpha = 0.42f * (1f - t)),
                         radius = (r0 + (EndpointRippleMax - r0) * t).toPx(),
@@ -303,7 +316,7 @@ fun LineEndpointOverlay(
                                 // d_screen = R(θ)·dragAmount，再除以画布缩放得到世界增量。
                                 val c = cos(angleRadState.value)
                                 val s = sin(angleRadState.value)
-                                val cs = csState.value.coerceAtLeast(0.01f)
+                                val cs = csState.value.coerceAtLeast(CANVAS_SCALE_MIN)
                                 bodyMove.value(
                                     (dragAmount.x * c - dragAmount.y * s) / cs,
                                     (dragAmount.x * s + dragAmount.y * c) / cs
@@ -318,14 +331,12 @@ fun LineEndpointOverlay(
             center = startScreen,
             snap = startSnap,
             pulse = startPulse.value,
-            backdrop = backdrop,
             dragModifier = endpointDrag(true)
         )
         EndpointBall(
             center = endScreen,
             snap = endSnap,
             pulse = endPulse.value,
-            backdrop = backdrop,
             dragModifier = endpointDrag(false)
         )
     }
@@ -336,25 +347,36 @@ private fun EndpointBall(
     center: Offset,
     snap: SnapResult?,
     pulse: Float,
-    backdrop: Backdrop?,
     dragModifier: Modifier
 ) {
     val density = LocalDensity.current
     val hitPx = with(density) { EndpointHitSize.toPx() }
 
-    val ballColor by animateColorAsState(
+    // 光晕色：待机蓝，吸附切绿（边/顶点用不同深浅区分）
+    val glowColor by animateColorAsState(
         targetValue = when (snap?.kind) {
-            SnapKind.VERTEX -> BallVertexSnap
-            SnapKind.EDGE -> BallEdgeSnap
-            null -> BallIdle
+            SnapKind.VERTEX -> GlowVertexSnap
+            SnapKind.EDGE -> GlowEdgeSnap
+            null -> GlowIdle
         },
         animationSpec = tween(180),
-        label = "endpointBall"
+        label = "endpointGlow"
     )
-    val dotColor by animateColorAsState(
-        targetValue = if (snap != null) DotSnap else DotIdle,
+    // 小核色：待机深蓝，吸附对应加深绿
+    val coreColor by animateColorAsState(
+        targetValue = when (snap?.kind) {
+            SnapKind.VERTEX -> CoreVertexSnap
+            SnapKind.EDGE -> CoreEdgeSnap
+            null -> CoreIdle
+        },
         animationSpec = tween(180),
-        label = "endpointDot"
+        label = "endpointCore"
+    )
+    // 中心亮点：待机近白蓝，吸附近白绿
+    val centerColor by animateColorAsState(
+        targetValue = if (snap != null) CenterSnap else CenterIdle,
+        animationSpec = tween(180),
+        label = "endpointCenter"
     )
     val scale = 1f + 0.14f * sin(PI.toFloat() * pulse.coerceIn(0f, 1f))
 
@@ -365,19 +387,21 @@ private fun EndpointBall(
             .then(dragModifier),
         contentAlignment = Alignment.Center
     ) {
-        Box(
+        // 细点画在 40dp 触控热区正中：多层光晕 + 小核 + 中心亮点（屏幕 px 口径，直接按 px 绘制）
+        Canvas(
             Modifier
-                .size(EndpointBallSize)
+                .fillMaxSize()
                 .graphicsLayer {
                     scaleX = scale
                     scaleY = scale
                 }
-                .glassHandle(backdrop, CircleShape, ballColor)
         ) {
-            Canvas(Modifier.fillMaxSize()) {
-                // 端点精确位置：玻璃球心一个小实点（玻璃半透明，线从球里穿过去能看见）
-                drawCircle(dotColor, radius = 1.75.dp.toPx())
+            val c = Offset(size.width / 2f, size.height / 2f)
+            for ((rPx, alpha) in EndpointDotGlow) {
+                drawCircle(glowColor.copy(alpha = alpha), radius = rPx, center = c)
             }
+            drawCircle(coreColor, radius = EndpointDotCoreRadius, center = c)
+            drawCircle(centerColor, radius = EndpointDotCenterRadius, center = c)
         }
     }
 }

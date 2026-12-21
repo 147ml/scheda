@@ -7,6 +7,8 @@ import androidx.compose.ui.graphics.Color
  *
  * 画块工具画完→保存为 BlockDef，
  * 插入时生成一个 BlockInstance，磁吸吸附到线条。
+ * 不可变约定（保存浅捕获前提）：val 字段 data class，primitives/snapPoints 为只读 List；
+ * 编辑只能 copy() 替换，禁止原地修改列表。
  */
 data class BlockDef(
     val id: String,
@@ -60,6 +62,7 @@ fun blockContentCentroid(prims: List<DrawingPrimitive>): Point2D? {
                 val hw = prim.fontSize * 0.35f * numChars; val hh = prim.fontSize * 0.5f
                 floatArrayOf(prim.x - hw, prim.y - hh, prim.x + hw, prim.y + hh)
             }
+            is DrawingPrimitive.FillRegionPrimitive -> prim.computeBounds(null)
             else -> null
         }
         if (b != null) { cx += (b[0] + b[2]) / 2f; cy += (b[1] + b[3]) / 2f; count++ }

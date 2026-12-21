@@ -42,6 +42,7 @@ import androidx.compose.ui.unit.sp
 import com.kyant.backdrop.Backdrop
 import com.scheda.app.model.ShareFrameGeometry
 import com.scheda.app.model.ShareFrameGeometry.Rect
+import com.scheda.app.ui.theme.LocalSchedaColors
 import kotlin.math.roundToInt
 
 /**
@@ -65,6 +66,7 @@ fun ShareFrameOverlay(
     bottomInsetPx: Float = 0f,
     modifier: Modifier = Modifier,
 ) {
+    val darkCanvas = LocalSchedaColors.current.dark
     val density = LocalDensity.current
     val handleSize = 40.dp
     val handleRadiusPx = with(density) { handleSize.toPx() / 2f }
@@ -219,7 +221,10 @@ fun ShareFrameOverlay(
                     Box(
                         Modifier
                             .size(if (isHoriz) 14.dp else 26.dp, if (isHoriz) 26.dp else 14.dp)
-                            .glassHandle(backdrop, RoundedCornerShape(7.dp), Color(0x3D8CBEFA))
+                            .glassHandle(
+                                backdrop, RoundedCornerShape(7.dp),
+                                if (darkCanvas) Color(0x808CBEFA) else Color(0x3D8CBEFA)
+                            )
                     )
                 }
             }

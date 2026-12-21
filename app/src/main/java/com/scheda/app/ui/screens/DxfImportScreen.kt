@@ -34,6 +34,7 @@ import com.scheda.app.model.PendingEdit
 import com.scheda.app.model.Point2D
 import com.scheda.app.model.ToolType
 import com.scheda.app.ui.canvas.DrawingCanvas
+import com.scheda.app.ui.theme.LocalSchedaColors
 
 /** DXF 导入目标：主画布 / 图块 */
 enum class DxfImportMode { MAIN, BLOCK }
@@ -50,6 +51,7 @@ fun DxfImportScreen(
     onConfirm: (List<DrawingPrimitive>) -> Unit,
     onCancel: () -> Unit
 ) {
+    val c = LocalSchedaColors.current
     val measurePaint = remember {
         Paint().apply { typeface = Typeface.DEFAULT_BOLD; isAntiAlias = true; textAlign = Paint.Align.CENTER }
     }
@@ -120,6 +122,7 @@ fun DxfImportScreen(
     }
 
     Scaffold(
+        containerColor = c.bg,
         topBar = {
             TopAppBar(
                 title = {
@@ -142,18 +145,18 @@ fun DxfImportScreen(
                 },
                 actions = {
                     Text("共${primitives.size}个 已选${selectedIndices.size}个",
-                        fontSize = 12.sp, color = Color(0xFF666666),
+                        fontSize = 12.sp, color = c.textSecondary,
                         modifier = Modifier.padding(end = 12.dp))
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = Color(0xE0FFFFFF),
-                    titleContentColor = Color(0xFF2A2A2A),
-                    navigationIconContentColor = Color(0xFF2A2A2A)
+                    containerColor = c.surface,
+                    titleContentColor = c.textPrimary,
+                    navigationIconContentColor = c.textPrimary
                 )
             )
         },
         bottomBar = {
-            Surface(color = Color(0xE0FFFFFF)) {
+            Surface(color = c.surface) {
                 Row(
                     Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically
@@ -162,18 +165,18 @@ fun DxfImportScreen(
                     Surface(
                         shape = RoundedCornerShape(12.dp),
                         color = Color.Transparent,
-                        border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF666666)),
+                        border = androidx.compose.foundation.BorderStroke(1.dp, c.outline),
                         modifier = Modifier.height(30.dp).clickable { showFilter = true }
                     ) {
                         Box(Modifier.fillMaxHeight().padding(horizontal = 12.dp), contentAlignment = Alignment.Center) {
                             Text(
                                 if (excludedTypes.isEmpty()) "筛选" else "筛选(${excludedTypes.size}项排除)",
-                                fontSize = 12.sp, color = Color(0xFFAAAAAA)
+                                fontSize = 12.sp, color = c.textDisabled
                             )
                         }
                     }
                     Spacer(Modifier.weight(1f))
-                    TextButton(onClick = onCancel) { Text("取消", color = Color(0xFFAAAAAA), fontSize = 14.sp) }
+                    TextButton(onClick = onCancel) { Text("取消", color = c.textDisabled, fontSize = 14.sp) }
                     Spacer(Modifier.width(8.dp))
                     Button(
                         onClick = { onConfirm(selectedIndices.sorted().map { primitives[it] }) },
@@ -181,7 +184,7 @@ fun DxfImportScreen(
                         shape = RoundedCornerShape(12.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = Color(0xFF1565C0), contentColor = Color.White,
-                            disabledContainerColor = Color(0xFF3A3A3A), disabledContentColor = Color(0xFF777777)
+                            disabledContainerColor = Color(0xFF3A3A3A), disabledContentColor = c.textTertiary
                         )
                     ) { Text("确认导入(${selectedIndices.size})", fontSize = 14.sp) }
                 }
@@ -275,10 +278,10 @@ fun DxfImportScreen(
         AlertDialog(
             onDismissRequest = { showFilter = false },
             title = {
-                Text("筛选元素类型", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = Color(0xFF2A2A2A),
+                Text("筛选元素类型", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = c.textPrimary,
                     modifier = Modifier.fillMaxWidth(), textAlign = androidx.compose.ui.text.style.TextAlign.Center)
             },
-            containerColor = Color(0xE0FFFFFF),
+            containerColor = c.surface,
             shape = RoundedCornerShape(16.dp),
             text = {
                 Column(Modifier.widthIn(min = 220.dp)) {
@@ -288,7 +291,7 @@ fun DxfImportScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .background(if (checked) Color(0x334B9CD3) else Color.Transparent, RoundedCornerShape(8.dp))
+                                .background(if (checked) c.rowSelectedSoft else Color.Transparent, RoundedCornerShape(8.dp))
                                 .clickable {
                                     unchecked = if (checked) unchecked + typeName else unchecked - typeName
                                 }
@@ -298,13 +301,13 @@ fun DxfImportScreen(
                                 checked = checked, onCheckedChange = null, modifier = Modifier.size(20.dp),
                                 colors = CheckboxDefaults.colors(
                                     checkedColor = Color(0xFF4B9CD3),
-                                    uncheckedColor = Color(0xFF777777),
-                                    checkmarkColor = Color(0xFF2A2A2A)
+                                    uncheckedColor = c.outline,
+                                    checkmarkColor = c.textPrimary
                                 )
                             )
                             Spacer(Modifier.width(10.dp))
-                            Text(typeName, fontSize = 14.sp, color = Color(0xFF2A2A2A), modifier = Modifier.weight(1f))
-                            Text("${count}个", fontSize = 12.sp, color = Color(0xFF777777))
+                            Text(typeName, fontSize = 14.sp, color = c.textPrimary, modifier = Modifier.weight(1f))
+                            Text("${count}个", fontSize = 12.sp, color = c.textTertiary)
                         }
                         if (i < typeCounts.size - 1) Spacer(Modifier.height(2.dp))
                     }
@@ -320,7 +323,7 @@ fun DxfImportScreen(
                     showFilter = false
                 }) { Text("应用", color = Color(0xFF64B5F6), fontWeight = FontWeight.Bold) }
             },
-            dismissButton = { TextButton(onClick = { showFilter = false }) { Text("取消", color = Color(0xFFAAAAAA)) } }
+            dismissButton = { TextButton(onClick = { showFilter = false }) { Text("取消", color = c.textDisabled) } }
         )
     }
 
@@ -328,16 +331,16 @@ fun DxfImportScreen(
     if (showExitConfirm) {
         AlertDialog(
             onDismissRequest = { showExitConfirm = false },
-            title = { Text("取消导入？", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = Color(0xFF2A2A2A)) },
-            text = { Text("确定取消当前导入操作？", fontSize = 14.sp, color = Color(0xFF666666)) },
-            containerColor = Color(0xE0FFFFFF),
+            title = { Text("取消导入？", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = c.textPrimary) },
+            text = { Text("确定取消当前导入操作？", fontSize = 14.sp, color = c.textSecondary) },
+            containerColor = c.surface,
             shape = RoundedCornerShape(16.dp),
             confirmButton = {
                 TextButton(onClick = { showExitConfirm = false; onCancel() }) {
-                    Text("确认", color = Color(0xFFC62828), fontWeight = FontWeight.Bold)
+                    Text("确认", color = c.danger, fontWeight = FontWeight.Bold)
                 }
             },
-            dismissButton = { TextButton(onClick = { showExitConfirm = false }) { Text("取消", color = Color(0xFFAAAAAA)) } }
+            dismissButton = { TextButton(onClick = { showExitConfirm = false }) { Text("取消", color = c.textDisabled) } }
         )
     }
 }

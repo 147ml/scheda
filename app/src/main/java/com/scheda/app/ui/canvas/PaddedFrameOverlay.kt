@@ -31,6 +31,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntOffset
@@ -44,6 +45,7 @@ import com.kyant.backdrop.effects.blur
 import com.kyant.backdrop.effects.lens
 import com.kyant.backdrop.effects.vibrancy
 import com.scheda.app.model.Bounds
+import com.scheda.app.ui.theme.LocalSchedaColors
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.roundToInt
@@ -66,6 +68,8 @@ fun PaddedFrameOverlay(
     customHalfW: Float? = null,
     customHalfH: Float? = null,
     onBodyDrag: (Float, Float) -> Unit = { _, _ -> },
+    /** 框体纯点击回调（屏幕坐标）：让上层选择逻辑能在选中框内点选/切换其它图元；拖动由 onBodyDrag 处理 */
+    onBodyTap: ((Offset) -> Unit)? = null,
     onCornerScale: (Float) -> Unit = {},
     onCornerRotate: (Float) -> Unit = {},
     // 正交锁定：两个旋转角手柄改为「点击步进 90°」（右上 ↻ 顺时针 / 左下 ↺ 逆时针），拖动旋转禁用
@@ -87,6 +91,9 @@ fun PaddedFrameOverlay(
     modifier: Modifier = Modifier,
     content: @Composable () -> Unit = {}
 ) {
+    val darkCanvas = LocalSchedaColors.current.dark
+    // 手柄内符号色：浅色玻璃底用深灰；深色玻璃底（画布变深后采样为深色）提亮成浅灰，避免深底深字看不清
+    val glyphColor = if (darkCanvas) Color(0xFFE6E6E6) else Color(0xFF3A3A3A)
     val density = LocalDensity.current
     val handleSize = 40.dp
     val handleRadiusPx = with(density) { handleSize.toPx() / 2f }
@@ -192,21 +199,37 @@ fun PaddedFrameOverlay(
         val onBodyDragState = rememberUpdatedState(onBodyDrag)
         if (saneBw > 20f && saneBh > 20f) {
             val scaleState = rememberUpdatedState(canvasScale)
+            val bodyTapState = rememberUpdatedState(onBodyTap)
+            val bodyOrigin = IntOffset(saneBx.toInt(), saneBy.toInt())
+            val bodyOriginState = rememberUpdatedState(Offset(bodyOrigin.x.toFloat(), bodyOrigin.y.toFloat()))
+            val hasBodyTap = onBodyTap != null
 
             var bodyActive by remember { mutableStateOf(false) }
-            Box(Modifier.offset { IntOffset(saneBx.toInt(), saneBy.toInt()) }
+            Box(Modifier.offset { bodyOrigin }
                 .size(with(density) { saneBw.toDp() }, with(density) { saneBh.toDp() })
-                .pointerInput(Unit) {
-                    detectDragGestures(
-                        onDragStart = { bodyActive = true; onHandleActiveChanged(true) },
-                        onDragEnd = { bodyActive = false; onHandleActiveChanged(false); onTransformEndState.value() },
-                        onDragCancel = { bodyActive = false; onHandleActiveChanged(false); onTransformEndState.value() },
-                        onDrag = { ch, da ->
-                            ch.consume()
-                            val sc = scaleState.value
-                            onBodyDragState.value(da.x / sc, da.y / sc)
+                .pointerInput(hasBodyTap) {
+                    coroutineScope {
+                        if (hasBodyTap) {
+                            launch(start = CoroutineStart.UNDISPATCHED) {
+                                detectTapGestures { tapOffset ->
+                                    val o = bodyOriginState.value
+                                    bodyTapState.value?.invoke(Offset(o.x + tapOffset.x, o.y + tapOffset.y))
+                                }
+                            }
                         }
-                    )
+                        launch(start = CoroutineStart.UNDISPATCHED) {
+                            detectDragGestures(
+                                onDragStart = { bodyActive = true; onHandleActiveChanged(true) },
+                                onDragEnd = { bodyActive = false; onHandleActiveChanged(false); onTransformEndState.value() },
+                                onDragCancel = { bodyActive = false; onHandleActiveChanged(false); onTransformEndState.value() },
+                                onDrag = { ch, da ->
+                                    ch.consume()
+                                    val sc = scaleState.value
+                                    onBodyDragState.value(da.x / sc, da.y / sc)
+                                }
+                            )
+                        }
+                    }
                 })
         }
 
@@ -266,13 +289,18 @@ fun PaddedFrameOverlay(
                     }
             ) {
                 // 玻璃手柄视觉（功能色掺色毛玻璃·无高光）：绿=缩放角(0,3)、橙=旋转角(1,2)
-                val tint = if (i == 0 || i == 3) Color(0x3D78D796) else Color(0x3DFFB96E)
+                // 深色画布下采样底变深，同样透明度的膜会太淡 → 提高掺色不透明度保持可辨
+                val tint = if (i == 0 || i == 3) {
+                    if (darkCanvas) Color(0x6678D796) else Color(0x3D78D796)
+                } else {
+                    if (darkCanvas) Color(0x66FFB96E) else Color(0x3DFFB96E)
+                }
                 Box(Modifier.fillMaxSize().glassHandle(backdrop, CircleShape, tint))
                 Canvas(Modifier.fillMaxSize()) {
                     val arrowRotDeg = frameRotation * 180f / kotlin.math.PI.toFloat()
                     if (i == 1 || i == 2) {
                         val p = Paint().apply {
-                            this.color = android.graphics.Color.rgb(58, 58, 58)
+                            this.color = glyphColor.toArgb()
                             textSize = handleRadiusPx * 1.2f; textAlign = Paint.Align.CENTER; isAntiAlias = true
                         }
                         drawContext.canvas.nativeCanvas.drawText(
@@ -283,8 +311,8 @@ fun PaddedFrameOverlay(
                         val nc = drawContext.canvas.nativeCanvas
                         nc.save(); nc.translate(size.width / 2f, size.height / 2f); nc.rotate(arrowRotDeg)
                         val r = handleRadiusPx * 0.32f; val strokeW = 2.5f
-                        drawLine(Color(0xFF3A3A3A), Offset(0f, r), Offset(0f, -r), strokeW, StrokeCap.Round)
-                        drawLine(Color(0xFF3A3A3A), Offset(r, 0f), Offset(-r, 0f), strokeW, StrokeCap.Round)
+                        drawLine(glyphColor, Offset(0f, r), Offset(0f, -r), strokeW, StrokeCap.Round)
+                        drawLine(glyphColor, Offset(r, 0f), Offset(-r, 0f), strokeW, StrokeCap.Round)
                         nc.restore()
                     }
                 }
@@ -365,7 +393,10 @@ fun PaddedFrameOverlay(
                         Modifier
                             .size(if (isHoriz) 26.dp else 14.dp, if (isHoriz) 14.dp else 26.dp)
                             .graphicsLayer { rotationZ = midRotDeg }
-                            .glassHandle(backdrop, RoundedCornerShape(7.dp), Color(0x3D8CBEFA))
+                            .glassHandle(
+                                backdrop, RoundedCornerShape(7.dp),
+                                if (darkCanvas) Color(0x808CBEFA) else Color(0x3D8CBEFA)
+                            )
                     )
                 }
             }

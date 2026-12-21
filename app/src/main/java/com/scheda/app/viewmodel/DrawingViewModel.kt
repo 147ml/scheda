@@ -14,11 +14,25 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.AndroidPath
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathSegment
 import androidx.compose.ui.graphics.toArgb
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.scheda.app.file.FileIdentity
+import com.scheda.app.file.HistoryBackfillOutcome
+import com.scheda.app.file.HistoryBackfillTracker
+import com.scheda.app.file.HistoryForSave
+import com.scheda.app.file.HotResumePolicy
 import com.scheda.app.file.PendingWrites
+import com.scheda.app.file.PathWriteQueue
+import com.scheda.app.file.SaveCapture
+import com.scheda.app.file.SaveDocumentBuilder
+import com.scheda.app.file.SaveHistoryResolver
+import com.scheda.app.file.UndoHistoryPackCache
+import com.scheda.app.file.UndoHistoryLoadResult
+import com.scheda.app.file.WriteOutcome
 import com.scheda.app.export.DxfExporter
 import com.scheda.app.file.DocumentData
 import com.scheda.app.file.RecoveryManager
@@ -31,6 +45,8 @@ import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.min
@@ -87,7 +103,7 @@ class DrawingViewModel(
         private const val KEY_NARR_VERTICAL = "num_array_vertical" // 旧版竖向标记（仅兼容读取）
         private const val KEY_NARR_ROTATION = "num_array_rotation"
         private const val KEY_NARR_CIRCLED = "num_array_circled"
-        const val MAX_UNDO_HISTORY = 50
+        const val MAX_UNDO_HISTORY = 30
         /** 自动保存防抖窗口：合并拖滑条产生的连续触发 */
         private const val SAVE_DEBOUNCE_MS = 250L
     }
@@ -114,6 +130,35 @@ class DrawingViewModel(
     // ─── 选择状态 ──────────────────────────────────────────
     private val _selection = mutableStateOf(SelectionState())
     val selection: SelectionState get() = _selection.value
+
+    // ─── TR/EX 命令态（方案一：选中直线 → 按 TR / EX → 在画布上点位置执行）──
+    private val _trimExtendMode = mutableStateOf<TrimExtendMode?>(null)
+    val trimExtendMode: TrimExtendMode? get() = _trimExtendMode.value
+    private val _trimExtendPreview = mutableStateOf<TrimExtendPreview?>(null)
+    val trimExtendPreview: TrimExtendPreview? get() = _trimExtendPreview.value
+    /** 手指当前落点（命令态）；抬手时按它执行 */
+    private var trimExtendPoint: Point2D? = null
+
+    // ─── S（拉伸）命令态：选中对象 → 按 S → 画框（窗口）→ 拖框内顶点 ───
+    private val _stretchStage = mutableStateOf<StretchStage?>(null)
+    val stretchStage: StretchStage? get() = _stretchStage.value
+    /** 画框阶段的选择框（只用于显示虚线框，selectedIndices 为空）；其余时候 null */
+    private val _stretchFrame = mutableStateOf<SelectionState?>(null)
+    val stretchFrame: SelectionState? get() = _stretchFrame.value
+    private var stretchWindowStart: Point2D? = null
+    private val _stretchTargets = mutableStateOf<List<StretchOps.Target>>(emptyList())
+    private var stretchTargets: List<StretchOps.Target>
+        get() = _stretchTargets.value
+        set(value) { _stretchTargets.value = value }
+    private var stretchOriginals: Map<Int, DrawingPrimitive> = emptyMap()
+    private var stretchDragStart: Point2D? = null
+    private var stretchUndoPushed = false
+    /** S 拖动的正交累计位移（每次按下 begin 新会话）；正交关闭时原样走自由位移 */
+    private val stretchOrthoDrag = StretchOrthoDrag()
+
+    /** 当前 S 拉伸高亮目标：只在 DRAG 阶段非空（由 stretchTargets / stretchStage 派生，不另存状态）。 */
+    val stretchHighlightTargets: List<StretchOps.Target>
+        get() = if (_stretchStage.value == StretchStage.DRAG) stretchTargets else emptyList()
 
     // ─── 剪贴板 ────────────────────────────────────────────
     private val _clipboard = mutableStateListOf<DrawingPrimitive>()
@@ -152,6 +197,7 @@ class DrawingViewModel(
     /** 正交移动会话（选择/待确认各一套，避免跨模式串扰）；会话类型与块编辑器共用一份 */
     private val _orthoSel = OrthoDragSession()
     private val _orthoPe = OrthoDragSession()
+    private val _orthoStretch = OrthoDragSession()
     /** 选择态旋转吸附余量（正交 45° 档）；块编辑器有自己的一份，互不影响 */
     private val _selRotSnap = RotationSnapState()
     private var _orthoPeFreeRot: Float? = null
@@ -159,7 +205,7 @@ class DrawingViewModel(
     fun toggleOrthoMode() {
         _orthoMode.value = !_orthoMode.value
         _selRotSnap.reset(); _orthoPeFreeRot = null
-        _orthoSel.axis = -1; _orthoPe.axis = -1
+        _orthoSel.axis = -1; _orthoPe.axis = -1; _orthoStretch.axis = -1
         // 块编辑器的两套状态（选择移动 / 待确认平移）一起清，避免切换开关后沿用旧轴向与旧旋转余量
         _blockEditorOrthoFreeRot.reset(); _blockEditorOrthoPeFreeRot = null
         _blockEditorOrthoSel.axis = -1; _blockEditorOrthoPe.axis = -1
@@ -169,11 +215,18 @@ class DrawingViewModel(
     /** 正交移动约束（会话级）：累计超过阈值后按主方向定轴、只放行该轴增量。
      *  [forceNewSession]=拖动手势首帧（重置累计与轴）；否则 2.5s 无操作兜底视为新会话。
      *  [pe]=true 使用"待确认偏移"独立会话（避免与选择移动互相污染）。
+     *  [stretch]=true 使用 S（拉伸）拖动独立会话。
      *  阈值按屏幕等效（8px）折算世界单位；未达阈值前也按当前主方向投影（不产生非正交残余）。
      *  2026-11-21：算法抽到 SelectionTransformOps.orthoConstrain（块编辑器共用），此处仅选会话。 */
-    private fun applyOrthoConstraint(dx: Float, dy: Float, forceNewSession: Boolean = false, pe: Boolean = false): Pair<Float, Float> =
+    private fun applyOrthoConstraint(
+        dx: Float, dy: Float, forceNewSession: Boolean = false, pe: Boolean = false, stretch: Boolean = false
+    ): Pair<Float, Float> =
         orthoConstrain(
-            session = if (pe) _orthoPe else _orthoSel,
+            session = when {
+                stretch -> _orthoStretch
+                pe -> _orthoPe
+                else -> _orthoSel
+            },
             enabled = _orthoMode.value,
             canvasScale = canvasScale,
             dx = dx, dy = dy,
@@ -424,21 +477,6 @@ class DrawingViewModel(
     }
 
     // ─── 撤销/重做 ───────────────────────────────────────
-    private data class UndoSnapshot(
-        val primitives: List<DrawingPrimitive>,
-        val layers: List<Layer>,
-        val blockDefs: List<BlockDef>,
-        val canvasOffsetX: Float,
-        val canvasOffsetY: Float,
-        val canvasScale: Float,
-        val activeLayerId: Int,
-        val lastTextFontSize: Float,
-        val lastNumberFontSize: Float,
-        val numberLabel: NumberLabel,
-        val selectedIndices: Set<Int> = emptySet(),
-        val selectionRotation: Float = 0f,
-        val images: List<ReferenceImage> = emptyList()
-    )
 
     private fun takeSnapshot() = UndoSnapshot(
         primitives = _primitives.toList(),
@@ -498,69 +536,11 @@ class DrawingViewModel(
         _canRedo.value = false
     }
 
-    // ─── 撤销历史持久化（随 .scheda 图纸文件保存，重开后仍可撤销）───
-    // 增量池格式：相邻快照共享绝大多数对象，全历史只序列化一份图纸数据 + 索引数组。
-    // 池按引用去重（IdentityHashMap），与内存中快照共享同一批实例的语义一致。
-    private fun packUndoHistory(): com.scheda.app.model.SerializableUndoHistory {
-        val primIds = java.util.IdentityHashMap<DrawingPrimitive, Int>()
-        val layerIds = java.util.IdentityHashMap<Layer, Int>()
-        val blockDefIds = java.util.IdentityHashMap<BlockDef, Int>()
-        val imageIds = java.util.IdentityHashMap<ReferenceImage, Int>()
-        val primPool = ArrayList<com.scheda.app.model.SerializablePrimitive>()
-        val layerPool = ArrayList<com.scheda.app.model.SerializableLayer>()
-        val blockDefPool = ArrayList<com.scheda.app.model.SerializableBlockDef>()
-        val imagePool = ArrayList<ReferenceImage>()
-        // 池条目只保留变换元数据；位图数据按 id 收敛到 imageData 一份。
-        // 文档 images 里已有的图不重复收录（加载时直接从文档回填），避免同一位图存两份。
-        val liveImageIds = _images.map { it.id }.toHashSet()
-        val imageData = HashMap<String, String>()
-
-        fun primRef(p: DrawingPrimitive): Int = primIds[p] ?: run {
-            primPool.add(serializer.primitiveToSerializable(p))
-            (primPool.size - 1).also { primIds[p] = it }
-        }
-        fun layerRef(l: Layer): Int = layerIds[l] ?: run {
-            layerPool.add(serializer.layerToSerializable(l))
-            (layerPool.size - 1).also { layerIds[l] = it }
-        }
-        fun blockDefRef(b: BlockDef): Int = blockDefIds[b] ?: run {
-            blockDefPool.add(serializer.blockDefToSerializable(b))
-            (blockDefPool.size - 1).also { blockDefIds[b] = it }
-        }
-        fun imageRef(i: ReferenceImage): Int = imageIds[i] ?: run {
-            imagePool.add(i.stripDataForUndoPool(liveImageIds, imageData))
-            (imagePool.size - 1).also { imageIds[i] = it }
-        }
-
-        val snapshots = undoHistory.map { s ->
-            com.scheda.app.model.SerializableUndoSnapshotRef(
-                primitiveRefs = s.primitives.map { primRef(it) },
-                layerRefs = s.layers.map { layerRef(it) },
-                blockDefRefs = s.blockDefs.map { blockDefRef(it) },
-                imageRefs = s.images.map { imageRef(it) },
-                activeLayerId = s.activeLayerId,
-                canvasOffsetX = s.canvasOffsetX,
-                canvasOffsetY = s.canvasOffsetY,
-                canvasScale = s.canvasScale,
-                lastTextFontSize = s.lastTextFontSize,
-                lastNumberFontSize = s.lastNumberFontSize,
-                numberLabel = s.numberLabel,
-                selectedIndices = s.selectedIndices,
-                selectionRotation = s.selectionRotation
-            )
-        }
-        return com.scheda.app.model.SerializableUndoHistory(
-            primitivePool = primPool,
-            layerPool = layerPool,
-            blockDefPool = blockDefPool,
-            imagePool = imagePool,
-            snapshots = snapshots,
-            imageData = imageData.ifEmpty { null }
-        )
-    }
-
     /** 解包增量格式：池条目只转换一次，恢复出的快照与内存语义一致（共享实例） */
-    private fun unpackUndoHistory(h: com.scheda.app.model.SerializableUndoHistory): List<UndoSnapshot> {
+    private fun unpackUndoHistory(
+        h: com.scheda.app.model.SerializableUndoHistory,
+        liveImages: List<ReferenceImage> = _images.toList()
+    ): List<UndoSnapshot> {
         // 基元转换可能失败（未知类型），保留 null 占位使索引不偏移，引用处再跳过
         // 归一化在这里做（读文件那一刻）：池条目全历史共享，转换一次即可，
         // 撤销/重做恢复时不再扫全表，存档池里也不会同时存文字版和数字版两份
@@ -570,7 +550,7 @@ class DrawingViewModel(
         val layerPool = h.layerPool.map { serializer.serializableToLayer(it) }
         val blockDefPool = h.blockDefPool.map { serializer.serializableToBlockDef(it) }
         // 池条目不携带位图数据（增量格式）：按 id 从 imageData（已删除的图）或文档 images（现存图）回填
-        val liveImageData = _images.associate { it.id to it.data }
+        val liveImageData = liveImages.associate { it.id to it.data }
         @Suppress("UNCHECKED_CAST")
         val imagePool: List<ReferenceImage> = (h.imagePool as List<ReferenceImage?>).mapNotNull { img ->
             if (img == null) null // Gson 不校验泛型：JSON 数组里的 null 条目直接跳过
@@ -618,7 +598,7 @@ class DrawingViewModel(
         histV2: com.scheda.app.model.SerializableUndoHistory? = null
     ) {
         val snapshots = when {
-            histV2 != null -> unpackUndoHistory(histV2)
+            histV2 != null -> unpackUndoHistory(histV2, _images.toList())
             !hist.isNullOrEmpty() -> hist.map { serializableToUndoSnapshot(it) }
             else -> return
         }
@@ -726,17 +706,18 @@ class DrawingViewModel(
         if (_currentPrimitive.value != null) {
             _currentPrimitive.value = null
         }
+        _blockEditorCurrent.value = null
         _currentTool.value = ToolType.ERASER
-        // 绕过了 setTool，工具已变，块编辑器选择态必须同步清
-        clearBlockEditorSelection()
+        // 临时橡皮擦只切工具：擦掉的图元由擦除逻辑清选择；未擦掉任何东西时抬手恢复原工具，
+        // 选区保留（避免长按误触把已有选择清空）
+        val blockSel = _blockEditorSelection.value
+        if (blockSel.isActive) _blockEditorSelection.value = blockSel.copy(isActive = false)
     }
 
     fun exitTemporaryEraser() {
         if (!_isTemporaryEraser.value) return
         _isTemporaryEraser.value = false
         _currentTool.value = _previousToolBeforeEraser
-        // 回到 SELECT 时不能让残留选择态复活（擦除期间索引可能已删/已偏移）
-        clearBlockEditorSelection()
     }
 
     // ─── 图块 ─────────────────────────────────────────────
@@ -755,6 +736,8 @@ class DrawingViewModel(
     val blockEditorPendingEdit: PendingEdit get() = _blockEditorPendingEdit.value
     private val _blockEditorSelectedIndex = mutableStateOf(-1)
     val blockEditorSelectedIndex: Int get() = _blockEditorSelectedIndex.value
+    /** 块编辑器填充：按下只记落点，松手才计算区域（与主画布 labelPendingStart 同口径，状态独立） */
+    private var blockEditorPendingFillStart: Point2D? = null
     private val _editingBlockId = mutableStateOf<String?>(null)
     val editingBlockId: String? get() = _editingBlockId.value
     private val _blockEditorViewScale = mutableFloatStateOf(1f)
@@ -800,22 +783,22 @@ class DrawingViewModel(
         _blockEditorRectDragHandleWorld.value = null
         _blockEditorOrthoFreeRot.reset()
     }
-    /** 块编辑器选择态变更后的统一同步：写入选中索引 + 选择框 + 图元自身旋转（单选口径）。 */
-    private fun setBlockEditorSelection(idx: Int) {
-        val p = _blockEditorPrimitives.getOrNull(idx)
-        _blockEditorSelectedIndex.value = if (p != null) idx else -1
+    /** 块编辑器选择态变更后的统一同步：写入选中索引集合 + 选择框/旋转/中点隐藏（支持多选）。 */
+    private fun setBlockEditorSelection(indices: Set<Int>) {
+        val valid = indices.filter { _blockEditorPrimitives.getOrNull(it) != null }.toSet()
+        _blockEditorSelectedIndex.value = valid.singleOrNull() ?: -1
         _blockEditorTransformState = null
         _blockEditorRectMidpointActive = false
         _blockEditorRectDragLock.clear()
         _blockEditorRectDragHandleWorld.value = null
         _blockEditorOrthoFreeRot.reset()
         blockEditorEndpointUndoPushed = false
-        _blockEditorSelection.value = if (p != null) SelectionState(
-            selectedIndices = setOf(idx),
-            bounds = blockEditorSelectionBounds(idx),
-            rotation = p.intrinsicRotation,
+        _blockEditorSelection.value = if (valid.isNotEmpty()) SelectionState(
+            selectedIndices = valid,
+            bounds = blockEditorSelectionBounds(valid),
+            rotation = intrinsicRotationOf(_blockEditorPrimitives, valid),
             // 文字/数字不出中点手柄（与主画布点选口径一致）
-            hideMidpoints = p is DrawingPrimitive.TextPrimitive || p is DrawingPrimitive.NumberLabelPrimitive
+            hideMidpoints = BlockEditorSelectionOps.hideMidpointsFor(_blockEditorPrimitives, valid)
         ) else SelectionState()
     }
     private val _blockEditorUndoHistory = mutableListOf<List<DrawingPrimitive>>()
@@ -855,7 +838,7 @@ class DrawingViewModel(
     val isDirty: Boolean get() = hasUnsavedChanges
     private var _documentName = mutableStateOf("未命名")
     val documentName: String get() = _documentName.value
-    private var _documentFile: java.io.File? = null
+    @Volatile private var _documentFile: java.io.File? = null
     private var _documentParent: java.io.File? = null
 
     // ═══════════════════════════════════════════════════════
@@ -867,6 +850,10 @@ class DrawingViewModel(
         if (_arrayActive.value) return
         // 数字阵列编辑中不允许切换工具
         if (_numArrayActive.value) return
+        // TR/EX 命令态中切工具：先退出命令态
+        if (_trimExtendMode.value != null) cancelTrimExtend()
+        // S（拉伸）命令态中切工具：先退出命令态
+        if (_stretchStage.value != null) cancelStretch()
         // 有待确认图形(PFO)时：立即取消 PFO/输入，再切换到新工具
         if (_pendingEdit.value.isActive() && tool != _currentTool.value) {
             cancelPendingEdit()
@@ -882,8 +869,11 @@ class DrawingViewModel(
             _blockEditorPendingEdit.value = PendingEdit()
             _blockEditorCurrent.value = null
         }
+        // 块编辑器填充落点与主画布分开存：切工具时清掉，避免旧落点被下一次抬手误用
+        if (tool != _currentTool.value) blockEditorPendingFillStart = null
         // 离开块编辑器选择态时清掉独立选择框
-        if (tool != ToolType.SELECT && _blockEditorSelection.value.selectedIndices.isNotEmpty()) {
+        if (tool != ToolType.SELECT &&
+            (_blockEditorSelection.value.selectedIndices.isNotEmpty() || _blockEditorSelection.value.isActive)) {
             clearBlockEditorSelection()
         }
         // 选择变换中切工具 → 先应用变换再切
@@ -1391,7 +1381,7 @@ class DrawingViewModel(
 
     fun setFillColor(c: Color) { _fillColor.value = c; _fillColorInit = true }
 
-    /** 闭合图元的「点在内部」判定；非闭合图元（线/文字/块/填充本身）返回 null */
+    /** 闭合图元的「点在内部」判定；非闭合图元（线/文字/块）与填充本身返回 null（填充区域只参与合并，不作为再次填充的源） */
     private fun closedPrimitiveContains(p: DrawingPrimitive, x: Float, y: Float): Boolean? = when (p) {
         is DrawingPrimitive.RectanglePrimitive -> {
             val xs = p.corners.map { it.x }; val ys = p.corners.map { it.y }
@@ -1414,7 +1404,7 @@ class DrawingViewModel(
             }
         }
         is DrawingPrimitive.FreehandPath ->
-            if (!p.isClosed || p.points.size < 3) null else polygonContains(p.points, x, y)
+            if (!isClosedFreehandPath(p)) null else polygonContains(p.points, x, y)
         else -> null
     }
 
@@ -1448,20 +1438,32 @@ class DrawingViewModel(
         is DrawingPrimitive.CirclePrimitive -> {
             val rx = p.radiusX; val ry = p.radiusY
             if (rx < 0.5f || ry < 0.5f) null else android.graphics.Path().apply {
-                val oval = android.graphics.Path()
-                oval.addOval(-rx, -ry, rx, ry, android.graphics.Path.Direction.CW)
-                val m = android.graphics.Matrix()
-                m.postRotate(p.rotation * 180f / Math.PI.toFloat())
-                m.postTranslate(p.centerX, p.centerY)
-                oval.transform(m)
-                addPath(oval)
+                // 用显式三次贝塞尔构造椭圆（不再 addOval conic + Matrix），并集输入统一为直线/三次曲线
+                val outline = ellipseCubicOutline(p.centerX, p.centerY, rx, ry, p.rotation)
+                moveTo(outline.start.x, outline.start.y)
+                for (seg in outline.segments) {
+                    cubicTo(seg.c1.x, seg.c1.y, seg.c2.x, seg.c2.y, seg.end.x, seg.end.y)
+                }
+                close()
             }
         }
         is DrawingPrimitive.FreehandPath -> {
-            if (!p.isClosed || p.points.size < 3) null else android.graphics.Path().apply {
+            if (!isClosedFreehandPath(p)) null else android.graphics.Path().apply {
                 moveTo(p.points[0].x, p.points[0].y)
                 for (i in 1 until p.points.size) lineTo(p.points[i].x, p.points[i].y)
                 close()
+            }
+        }
+        is DrawingPrimitive.FillRegionPrimitive -> {
+            // 填充区域由若干闭合环（外环 + 孔洞）按奇偶规则组成；并集运算直接用同一填充规则
+            val rings = p.contours.filter { it.size >= 3 }
+            if (rings.isEmpty()) null else android.graphics.Path().apply {
+                fillType = android.graphics.Path.FillType.EVEN_ODD
+                for (ring in rings) {
+                    moveTo(ring[0].x, ring[0].y)
+                    for (i in 1 until ring.size) lineTo(ring[i].x, ring[i].y)
+                    close()
+                }
             }
         }
         else -> null
@@ -1490,19 +1492,107 @@ class DrawingViewModel(
     }
 
     /**
+     * 路径 → 每条轮廓的精确几何：逐段读取 moveTo / lineTo / quadraticTo / cubicTo / close，
+     * 这里只做「路径指令 → 轮廓段」的映射，几何处理都在 outlineToContour（纯函数，有 JVM 单测）。
+     * 并集的输入只有直线与三次曲线（椭圆由 closedPrimitivePath 写成 4 段三次曲线）；迭代器默认把 conic 细分成二次曲线，
+     * 万一仍读到 conic、或逐段读取不可用，返回 null 由调用方走采样式兜底。
+     */
+    private fun pathToOutlines(path: android.graphics.Path): List<PathOutline>? {
+        val outlines = ArrayList<PathOutline>()
+        var start: Point2D? = null
+        var current = Point2D(0f, 0f)
+        var pieces = ArrayList<OutlinePiece>()
+        fun flush() {
+            val s = start ?: return
+            if (pieces.isNotEmpty()) {
+                outlines.add(PathOutline(s, pieces))
+                pieces = ArrayList()
+            }
+            start = null
+        }
+        return try {
+            val iterator = AndroidPath(path).iterator()
+            val pts = FloatArray(8)
+            while (iterator.hasNext()) {
+                when (iterator.next(pts, 0)) {
+                    PathSegment.Type.Move -> {
+                        flush()
+                        val p = Point2D(pts[0], pts[1])
+                        start = p
+                        current = p
+                    }
+                    PathSegment.Type.Line -> {
+                        val end = Point2D(pts[0], pts[1])
+                        pieces.add(OutlinePiece.Line(end))
+                        current = end
+                    }
+                    PathSegment.Type.Quadratic -> {
+                        val end = Point2D(pts[2], pts[3])
+                        pieces.add(OutlinePiece.Quadratic(Point2D(pts[0], pts[1]), end))
+                        current = end
+                    }
+                    PathSegment.Type.Conic -> {
+                        warnExactOutlineUnused("读到未细分的 conic 段")
+                        return null
+                    }
+                    PathSegment.Type.Cubic -> {
+                        val end = Point2D(pts[4], pts[5])
+                        pieces.add(
+                            OutlinePiece.Curve(CubicSegment(Point2D(pts[0], pts[1]), Point2D(pts[2], pts[3]), end))
+                        )
+                        current = end
+                    }
+                    PathSegment.Type.Close -> flush()
+                    PathSegment.Type.Done -> break
+                }
+            }
+            flush()
+            outlines
+        } catch (e: Exception) {
+            warnExactOutlineUnused(e.toString())
+            null
+        } catch (e: LinkageError) {
+            // 逐段读取依赖的原生库（API 34 以下的实现）在个别系统上加载失败：合并不受影响，走采样式兜底
+            warnExactOutlineUnused(e.toString())
+            null
+        }
+    }
+
+    /** 精确读取的结果没被采用、退回采样式还原时留一条日志：真机复核时能确认合并结果走的是哪条路径。 */
+    private fun warnExactOutlineUnused(reason: String) {
+        android.util.Log.w("ShapeMerge", "合并：精确读取并集路径未采用，改用采样式还原（$reason）")
+    }
+
+    /**
      * 填充工具落下点：取「包含该点的闭合图形」求交，再挖掉「不含该点但与区域重叠」的图形。
      * 两个圆相交时：点中间→交集，点侧边→月牙，点外面→提示无闭合图形。
      */
     private fun fillRegionAt(pt: Point2D) {
+        val visible = _primitives.filter { isEditLayerVisible(it.layerId) }
+        val res = computeFillRegion(visible, pt)
+        val err = res.error
+        if (err != null) { _fillMessage.value = err; return }
+        if (_selection.value.selectedIndices.isNotEmpty()) clearSelection()
+        pushUndo()
+        // 所有填充块都排在线条之前（先画），但新填充必须盖在旧填充之上：
+        // 同一图层按数组顺序绘制（下标小的先画），固定插 0 会让旧填充后画反盖住新颜色，
+        // 所以插到最后一个已有填充之后；没有填充时仍插 0，保持不透明色块在所有线条下面。
+        insertFillRegionAfterLastFill(_primitives, res.contours, _fillColor.value, _activeLayerId.value)
+        autoSave()
+        _fillMessage.value = null
+    }
+
+    /** 填充区域几何计算：闭合图形布尔运算得出轮廓环（奇偶规则），失败时带提示文案。 */
+    private data class FillRegionComputation(val contours: List<List<Point2D>>, val error: String?)
+
+    private fun computeFillRegion(primitives: List<DrawingPrimitive>, pt: Point2D): FillRegionComputation {
         val containing = ArrayList<DrawingPrimitive>()
         val excluding = ArrayList<DrawingPrimitive>()
-        for (p in _primitives) {
-            if (!isEditLayerVisible(p.layerId)) continue
+        for (p in primitives) {
             val inside = closedPrimitiveContains(p, pt.x, pt.y) ?: continue
             if (inside) containing.add(p) else excluding.add(p)
         }
-        if (containing.isEmpty()) { _fillMessage.value = "此处没有闭合图形"; return }
-        if (_selection.value.selectedIndices.isNotEmpty()) clearSelection()
+        if (containing.isEmpty()) return FillRegionComputation(emptyList(), "此处没有闭合图形")
 
         var acc: android.graphics.Path? = null
         for (p in containing) {
@@ -1511,12 +1601,12 @@ class DrawingViewModel(
             else {
                 val next = android.graphics.Path(acc)
                 if (!next.op(pp, android.graphics.Path.Op.INTERSECT)) {
-                    _fillMessage.value = "此处没有可填充区域"; return
+                    return FillRegionComputation(emptyList(), "此处没有可填充区域")
                 }
                 acc = next
             }
         }
-        var region = acc ?: run { _fillMessage.value = "此处没有闭合图形"; return }
+        var region = acc ?: return FillRegionComputation(emptyList(), "此处没有闭合图形")
 
         for (p in excluding) {
             val pp = closedPrimitivePath(p) ?: continue
@@ -1531,22 +1621,58 @@ class DrawingViewModel(
         }
 
         val contours = pathToContours(region)
-        if (contours.isEmpty()) { _fillMessage.value = "此处没有可填充区域"; return }
-        pushUndo()
-        // 插到最底层：不透明色块不会盖住任何已有线条
-        _primitives.add(0, DrawingPrimitive.FillRegionPrimitive(
+        if (contours.isEmpty()) return FillRegionComputation(emptyList(), "此处没有可填充区域")
+        return FillRegionComputation(contours, null)
+    }
+
+    /** 把新填充插在最后一个已有填充之后（无填充插 0），保持填充在下层且新填充压旧填充。 */
+    private fun insertFillRegionAfterLastFill(
+        list: MutableList<DrawingPrimitive>,
+        contours: List<List<Point2D>>,
+        color: Color,
+        layerId: Int,
+    ) {
+        var lastFillIndex = -1
+        for (i in list.indices) {
+            if (list[i] is DrawingPrimitive.FillRegionPrimitive) lastFillIndex = i
+        }
+        list.add(lastFillIndex + 1, DrawingPrimitive.FillRegionPrimitive(
             contours = contours,
-            color = _fillColor.value,
+            color = color,
             strokeWidth = 0f,
-            layerId = _activeLayerId.value
+            layerId = layerId
         ))
-        autoSave()
+    }
+
+    /** 块编辑器填充：与主画布同一套闭合区域判定/布尔运算/生成规则，但只读写块编辑器图元与撤销栈。 */
+    private fun blockEditorFillRegionAt(pt: Point2D) {
+        // 块编辑器只显示默认图层（id=1），与点选/框选同口径：不可见图元不参与填充判定
+        val visible = _blockEditorPrimitives.filter { it.layerId == 1 }
+        val res = computeFillRegion(visible, pt)
+        val err = res.error
+        if (err != null) { _fillMessage.value = err; return }
+        if (_blockEditorSelection.value.selectedIndices.isNotEmpty() || _blockEditorSelection.value.isActive) {
+            clearBlockEditorSelection()
+        }
+        blockEditorPushUndo()
+        insertFillRegionAfterLastFill(_blockEditorPrimitives, res.contours, _fillColor.value, layerId = 1)
         _fillMessage.value = null
     }
 
     fun startPrimitive(start: Point2D) {
         val activeLayer = _layers.find { it.id == _activeLayerId.value }
         if (activeLayer?.isLocked == true) return
+        // TR/EX 命令态：按下只记落点并算预览，抬手（commitPrimitive）才执行
+        if (_trimExtendMode.value != null) {
+            trimExtendPoint = start
+            _trimExtendPreview.value = computeTrimExtendPreview(start)
+            return
+        }
+        // S（拉伸）命令态：WINDOW=画框 / DRAG=拖动
+        if (_stretchStage.value != null) {
+            stretchTouchDown(start)
+            return
+        }
         // 阵列预览中：单指拖动 = 平移原始元素（幽灵预览跟随）
         if (_arrayActive.value) {
             if (_selection.value.selectedIndices.isNotEmpty()) {
@@ -1676,6 +1802,15 @@ class DrawingViewModel(
             }
             return
         }
+        if (_trimExtendMode.value != null) {
+            trimExtendPoint = point
+            _trimExtendPreview.value = computeTrimExtendPreview(point)
+            return
+        }
+        if (_stretchStage.value != null) {
+            stretchTouchMove(point)
+            return
+        }
         if (_currentTool.value == ToolType.ERASER) {
             // 首次移动先补擦落下点，避免起点处漏擦
             eraserDownPoint?.let { performErasure(it); eraserDownPoint = null }
@@ -1728,6 +1863,8 @@ class DrawingViewModel(
 
     fun commitPrimitive() {
         arrayDragLast = null
+        if (_trimExtendMode.value != null) { commitTrimExtend(); return }
+        if (_stretchStage.value != null) { stretchTouchEnd(); return }
         if (_currentTool.value == ToolType.SELECT) { endSelection(); return }
         if (_currentTool.value == ToolType.ERASER) {
             // 点按（全程未移动）：在落下点补一次擦除
@@ -1783,6 +1920,14 @@ class DrawingViewModel(
     }
 
     fun cancelPrimitive() {
+        // S（拉伸）命令态：双指缩放等打断 → 收尾当前阶段
+        if (_stretchStage.value != null) { stretchTouchCancel(); return }
+        // TR/EX 命令态：双指缩放等打断只清预览，命令态保持（抬手前不走执行）
+        if (_trimExtendMode.value != null) {
+            _trimExtendPreview.value = null
+            trimExtendPoint = null
+            return
+        }
         // 数字阵列编辑中：双指缩放等打断不影响已生成的整组数字
         if (_numArrayActive.value) return
         // Selection persists until explicit deselect — no auto-clear on cancel
@@ -2107,10 +2252,13 @@ class DrawingViewModel(
             for ((i, p) in _primitives.withIndex()) {
                 if (!isEditLayerVisible(p.layerId)) continue  // 隐藏层不参与点选
                 // BlockRef 的 distanceTo 只算到锚点（形心）的距离：点块本体边缘永远选不中、
-                // 复制的块与原块重叠时还常误中原块——按真实内容包围盒算距离（盒内=0）
-                val dist = if (p is DrawingPrimitive.BlockRefPrimitive) {
-                    distanceToBlockRef(p, tapPoint)
-                } else p.distanceTo(tapPoint)
+                // 复制的块与原块重叠时还常误中原块——按真实内容包围盒算距离（盒内=0）；
+                // FreehandPath 则补上闭合边，避免合并结果/闭合手绘点闭合边选不中
+                val dist = when (p) {
+                    is DrawingPrimitive.BlockRefPrimitive -> distanceToBlockRef(p, tapPoint)
+                    is DrawingPrimitive.FreehandPath -> closedFreehandHitDistance(p, tapPoint)
+                    else -> p.distanceTo(tapPoint)
+                }
                 if (dist < bestDist) { bestDist = dist; bestIdx = i }
             }
             val tappedIdx = if (bestIdx >= 0 && bestDist < tol) bestIdx else -1
@@ -2204,6 +2352,8 @@ class DrawingViewModel(
     }
 
     fun clearSelection() {
+        if (_trimExtendMode.value != null) cancelTrimExtend()
+        if (_stretchStage.value != null) cancelStretch()
         _selection.value = SelectionState(
             selScaleX = 1f, selScaleY = 1f, selOffsetX = 0f, selOffsetY = 0f
         )
@@ -2211,6 +2361,402 @@ class DrawingViewModel(
         selectionAdjustUndoPushed = false
         lineEndpointUndoPushed = false
         clearRectDragLocks()
+    }
+
+    // ═══════════════════════════════════════════════════════
+    //  TR / EX 命令态（选中直线 → 点浮动条 TR / EX → 画布上点位置执行，可连续操作）
+    // ═══════════════════════════════════════════════════════
+
+    /** 进入 TR（修剪）/ EX（延伸）命令态：选区里要有直线。 */
+    fun beginTrimExtend(mode: TrimExtendMode) {
+        if (_selection.value.selectedIndices.none { _primitives.getOrNull(it) is DrawingPrimitive.LinePrimitive }) {
+            _fillMessage.value = "请先选中直线"
+            return
+        }
+        _trimExtendMode.value = mode
+        _trimExtendPreview.value = null
+        trimExtendPoint = null
+    }
+
+    fun cancelTrimExtend() {
+        _trimExtendMode.value = null
+        _trimExtendPreview.value = null
+        trimExtendPoint = null
+    }
+
+    /** 命令态命中结果：图元索引 + 世界坐标距离（用于单线与边界批量命中的优先级判定）。 */
+    private data class TrimExtendHit(val index: Int, val distance: Float)
+
+    /** 命令态命中：选区里离落点最近的那条直线（容差同点选：屏幕 40px）。 */
+    private fun trimExtendTargetHit(point: Point2D): TrimExtendHit? {
+        var bestIdx = -1
+        var bestDist = Float.MAX_VALUE
+        for (i in _selection.value.selectedIndices) {
+            val p = _primitives.getOrNull(i) as? DrawingPrimitive.LinePrimitive ?: continue
+            val d = p.distanceTo(point)
+            if (d < bestDist) { bestDist = d; bestIdx = i }
+        }
+        val tol = 40f / canvasScale
+        return if (bestIdx >= 0 && bestDist <= tol) TrimExtendHit(bestIdx, bestDist) else null
+    }
+
+    private fun trimExtendTargetIndex(point: Point2D): Int? = trimExtendTargetHit(point)?.index
+
+    /** 能进入 TR/EX 边界池的图元类型（与 TrimExtend/LineSnap 的线段/椭圆池口径一致）。 */
+    private fun isTrimExtendBoundaryPrimitive(p: DrawingPrimitive): Boolean = when (p) {
+        is DrawingPrimitive.LinePrimitive,
+        is DrawingPrimitive.RectanglePrimitive,
+        is DrawingPrimitive.FreehandPath,
+        is DrawingPrimitive.CirclePrimitive -> true
+        else -> false
+    }
+
+    /** 点选边界对象的命中距离：与选择点选同口径（闭合手绘补闭合边；旋转矩形按旋转后四边）。 */
+    private fun trimExtendBoundaryHitDistance(p: DrawingPrimitive, point: Point2D): Float = when (p) {
+        is DrawingPrimitive.FreehandPath -> closedFreehandHitDistance(p, point)
+        is DrawingPrimitive.RectanglePrimitive -> {
+            val (segs, _) = LineSnap.buildPool(listOf(p))
+            if (segs.isEmpty()) Float.MAX_VALUE
+            else segs.minOf { s ->
+                DrawingPrimitive.distToSegment(point, Point2D(s.ax, s.ay), Point2D(s.bx, s.by))
+            }
+        }
+        is DrawingPrimitive.LinePrimitive, is DrawingPrimitive.CirclePrimitive -> p.distanceTo(point)
+        else -> Float.MAX_VALUE
+    }
+
+    /**
+     * 命令态落点在边界对象上（而非选中直线旁）时命中的最近边界图元索引：
+     * 容差同点选（屏幕 40px），只认可见层里能参与边界池的对象。
+     * [excludeSelectedLines]=true 用于 EX 点边界批量：选区里的直线是要操作的目标，不作点选边界
+     * （选中的圆/矩形/手绘仍可当边界），避免与「点选中直线延伸自身」撞语义。
+     */
+    private fun trimExtendBoundaryHit(point: Point2D, excludeSelectedLines: Boolean = false): TrimExtendHit? {
+        val tol = 40f / canvasScale
+        val selected = if (excludeSelectedLines) _selection.value.selectedIndices else emptySet()
+        var bestIdx = -1
+        var bestDist = Float.MAX_VALUE
+        for ((i, p) in _primitives.withIndex()) {
+            if (!isTrimExtendBoundaryPrimitive(p)) continue
+            if (!isEditLayerVisible(p.layerId)) continue
+            if (p is DrawingPrimitive.LinePrimitive && i in selected) continue
+            val d = trimExtendBoundaryHitDistance(p, point)
+            if (d < bestDist) { bestDist = d; bestIdx = i }
+        }
+        return if (bestIdx >= 0 && bestDist <= tol) TrimExtendHit(bestIdx, bestDist) else null
+    }
+
+    private fun trimExtendBoundaryIndex(point: Point2D, excludeSelectedLines: Boolean = false): Int? =
+        trimExtendBoundaryHit(point, excludeSelectedLines)?.index
+
+    /**
+     * EX：落点命中边界对象时，把选区里所有能延伸到该边界的直线都算出来（按选中索引升序）。
+     * 不再只挑最近一条；没有选中直线 / 一条都碰不到该边界返回空列表。
+     */
+    private fun collectBoundaryExtends(boundaryIdx: Int): List<TrimExtend.IndexedExtendPlan> {
+        val boundary = _primitives.getOrNull(boundaryIdx) ?: return emptyList()
+        val (segs, circles) = LineSnap.buildPool(listOf(boundary))
+        val targets = _selection.value.selectedIndices.sorted().mapNotNull { i ->
+            val line = _primitives.getOrNull(i) as? DrawingPrimitive.LinePrimitive ?: return@mapNotNull null
+            i to line
+        }
+        return TrimExtend.extendAllToBoundary(targets, segs, circles)
+    }
+
+    /**
+     * EX 点边界批量优先判定：落点命中非选中直线边界对象、且比到选中直线更近（或没命中选中直线）时，
+     * 返回该边界图元索引；否则返回 null（继续走「点选中直线的那一半」单线口径）。
+     */
+    private fun preferredClickedBoundaryIndex(point: Point2D): Int? {
+        val boundaryHit = trimExtendBoundaryHit(point, excludeSelectedLines = true) ?: return null
+        val targetHit = trimExtendTargetHit(point)
+        if (targetHit != null && targetHit.distance <= boundaryHit.distance) return null
+        return boundaryHit.index
+    }
+
+    /** TR/EX 替换掉目标图元后，同步重映射选区索引（其余选中项跟着 _primitives 重排）并刷新选框。 */
+    private fun remapSelectionAfterReplace(targetIndex: Int, replacementCount: Int) {
+        val sel = _selection.value
+        val remapped = TrimExtend.remapSelectionAfterReplace(sel.selectedIndices, targetIndex, replacementCount)
+        _selection.value = sel.copy(
+            selectedIndices = remapped.selectedIndices,
+            bounds = computeSelectionBounds(remapped.selectedIndices),
+            rotation = computeSelectionRotation(remapped.selectedIndices)
+        )
+    }
+
+    /** 原地替换多条直线（索引不变）后刷新选区包围盒/旋转。 */
+    private fun refreshSelectionFrame() {
+        val sel = _selection.value
+        _selection.value = sel.copy(
+            bounds = computeSelectionBounds(sel.selectedIndices),
+            rotation = computeSelectionRotation(sel.selectedIndices)
+        )
+    }
+
+    /** 命令态预览（手指落下/移动时算）：TR = 要剪掉的那段；EX = 从原端点到边界的延长线。 */
+    private fun computeTrimExtendPreview(point: Point2D): TrimExtendPreview? {
+        val mode = _trimExtendMode.value ?: return null
+        if (mode == TrimExtendMode.EXTEND) {
+            val boundaryIdx = preferredClickedBoundaryIndex(point)
+            if (boundaryIdx != null) {
+                val batch = collectBoundaryExtends(boundaryIdx)
+                val plan = batch.minByOrNull {
+                    lenOf(it.plan.to.x - it.plan.from.x, it.plan.to.y - it.plan.from.y)
+                }?.plan ?: return null
+                return TrimExtendPreview(mode, plan.from.x, plan.from.y, plan.to.x, plan.to.y)
+            }
+        }
+        val idx = trimExtendTargetIndex(point)
+        if (idx != null) {
+            val line = _primitives.getOrNull(idx) as? DrawingPrimitive.LinePrimitive ?: return null
+            val (segs, circles) = TrimExtend.buildBoundaries(_primitives, idx)
+            return when (mode) {
+                TrimExtendMode.TRIM -> {
+                    val plan = TrimExtend.trimAt(line, point, segs, circles) ?: return null
+                    TrimExtendPreview(mode, plan.removedFrom.x, plan.removedFrom.y, plan.removedTo.x, plan.removedTo.y)
+                }
+                TrimExtendMode.EXTEND -> {
+                    val plan = TrimExtend.extendAt(line, point, segs, circles) ?: return null
+                    TrimExtendPreview(mode, plan.from.x, plan.from.y, plan.to.x, plan.to.y)
+                }
+            }
+        }
+        return null
+    }
+
+    /**
+     * 命令态抬手：按落点执行一次修剪/延伸 → 压一条撤销；执行完成或失败都不退出命令态、不清选区，
+     * 选区索引跟着图元替换重映射，可继续点选下一条线（或同一条线的另一段）。
+     */
+    private fun commitTrimExtend() {
+        val mode = _trimExtendMode.value ?: return
+        val point = trimExtendPoint
+        trimExtendPoint = null
+        _trimExtendPreview.value = null
+        if (point == null) return
+        // EX 优先处理「点中非选中直线边界对象」：批量延伸选区里所有能到达该边界的直线，一次一条撤销
+        if (mode == TrimExtendMode.EXTEND) {
+            val boundaryIdx = preferredClickedBoundaryIndex(point)
+            if (boundaryIdx != null) {
+                val plans = collectBoundaryExtends(boundaryIdx)
+                if (plans.isNotEmpty()) {
+                    pushUndo()
+                    for (item in plans) {
+                        if (item.targetIndex in _primitives.indices) {
+                            _primitives[item.targetIndex] = item.plan.replacement
+                        }
+                    }
+                    refreshSelectionFrame()
+                    hasUnsavedChanges = true
+                    autoSave()
+                    return
+                }
+                val hasCandidateLine = _selection.value.selectedIndices.any {
+                    _primitives.getOrNull(it) is DrawingPrimitive.LinePrimitive
+                }
+                _fillMessage.value = if (!hasCandidateLine) "请先选中直线" else "这个方向没有可延伸到的边界"
+                return
+            }
+        }
+        val idx = trimExtendTargetIndex(point)
+        val line = idx?.let { _primitives.getOrNull(it) as? DrawingPrimitive.LinePrimitive }
+        if (idx != null && line != null) {
+            val (segs, circles) = TrimExtend.buildBoundaries(_primitives, idx)
+            when (mode) {
+                TrimExtendMode.TRIM -> {
+                    val plan = TrimExtend.trimAt(line, point, segs, circles)
+                    if (plan == null) {
+                        _fillMessage.value = "这里没有可修剪的（线没交到边界）"
+                        return
+                    }
+                    pushUndo()
+                    _primitives.removeAt(idx)
+                    _primitives.addAll(idx, plan.replacements)
+                    remapSelectionAfterReplace(idx, plan.replacements.size)
+                }
+                TrimExtendMode.EXTEND -> {
+                    val plan = TrimExtend.extendAt(line, point, segs, circles)
+                    if (plan == null) {
+                        _fillMessage.value = "这个方向没有可延伸到的边界"
+                        return
+                    }
+                    pushUndo()
+                    _primitives[idx] = plan.replacement
+                    remapSelectionAfterReplace(idx, 1)
+                }
+            }
+            hasUnsavedChanges = true
+            autoSave()
+            return
+        }
+        // 落点不在选中直线旁：EX 给提示但不退出命令态/不清选区
+        if (mode == TrimExtendMode.EXTEND) {
+            val hasCandidateLine = _selection.value.selectedIndices.any {
+                _primitives.getOrNull(it) is DrawingPrimitive.LinePrimitive
+            }
+            _fillMessage.value = when {
+                !hasCandidateLine -> "请先选中直线"
+                trimExtendBoundaryIndex(point) == null -> "请点要延伸的那一端或边界对象"
+                else -> "这个方向没有可延伸到的边界"
+            }
+            return
+        }
+        // 修剪落点在空白处（没点到选中的直线）：不改动、留在命令态
+    }
+
+    // ═══════════════════════════════════════════════════════
+    //  S / 拉伸命令态（选中 → 按 S → 画框 → 拖框内顶点）
+    // ═══════════════════════════════════════════════════════
+
+    /** 进入 S（拉伸）命令态：选区里要有可拉伸的对象（旋转矩形不在其内）。 */
+    fun beginStretch() {
+        val ok = _selection.value.selectedIndices.any { i ->
+            _primitives.getOrNull(i)?.let { StretchOps.isStretchable(it) } == true
+        }
+        if (!ok) { _fillMessage.value = "请先选中可拉伸的对象"; return }
+        _stretchStage.value = StretchStage.WINDOW
+        _stretchFrame.value = null
+        stretchWindowStart = null
+        stretchTargets = emptyList()
+        stretchOriginals = emptyMap()
+        stretchDragStart = null
+        stretchUndoPushed = false
+        stretchOrthoDrag.reset()
+    }
+
+    fun cancelStretch() {
+        // 拖动过程中被主动退出（取消按钮 / 返回 / 切工具 / 清选区）：已应用的位移保留并落盘，
+        // 同时刷新选区包围盒（连续拉伸后图元已换位，旧包围盒会过期）
+        if (_stretchStage.value == StretchStage.DRAG && stretchUndoPushed) commitStretchProgress()
+        _stretchStage.value = null
+        _stretchFrame.value = null
+        stretchWindowStart = null
+        stretchTargets = emptyList()
+        stretchOriginals = emptyMap()
+        stretchDragStart = null
+        stretchUndoPushed = false
+        stretchOrthoDrag.reset()
+    }
+
+    private fun stretchTouchDown(point: Point2D) {
+        when (_stretchStage.value) {
+            StretchStage.WINDOW -> {
+                stretchWindowStart = point
+                _stretchFrame.value = SelectionState(
+                    isActive = true,
+                    selStartX = point.x, selStartY = point.y,
+                    selEndX = point.x, selEndY = point.y
+                )
+            }
+            StretchStage.DRAG -> {
+                stretchDragStart = point
+                stretchOrthoDrag.begin(point.x, point.y)
+                stretchUndoPushed = false
+                // 每次拖动从当前图元状态起算（连续拉伸承接上一次结果，而不是回到最初框选时的原样）
+                stretchOriginals = stretchTargets.mapNotNull { t ->
+                    _primitives.getOrNull(t.index)?.let { t.index to it }
+                }.toMap()
+            }
+            null -> {}
+        }
+    }
+
+    private fun stretchTouchMove(point: Point2D) {
+        when (_stretchStage.value) {
+            StretchStage.WINDOW -> {
+                val f = _stretchFrame.value ?: return
+                _stretchFrame.value = f.copy(selEndX = point.x, selEndY = point.y)
+            }
+            StretchStage.DRAG -> {
+                stretchDragStart ?: return
+                // 正交开启时按会话累计约束后的绝对位移；关闭时即自由拖的绝对位移（与旧行为一致）
+                val (dx, dy) = stretchOrthoDrag.track(point.x, point.y, _orthoMode.value, canvasScale)
+                // 死区：屏幕内 3px 不动（防纯点按误拉伸）；按实际生效位移判定，正交锁轴后垂直拖动不误压撤销
+                val dead = screenLenToWorld(3f, canvasScale)
+                if (!stretchUndoPushed && dx * dx + dy * dy < dead * dead) return
+                if (!stretchUndoPushed) { pushUndo(); stretchUndoPushed = true }
+                applyStretch(dx, dy)
+            }
+            null -> {}
+        }
+    }
+
+    private fun stretchTouchEnd() {
+        when (_stretchStage.value) {
+            StretchStage.WINDOW -> {
+                val f = _stretchFrame.value
+                if (f == null) { cancelStretch(); return }
+                val w = kotlin.math.abs(f.selEndX - f.selStartX)
+                val h = kotlin.math.abs(f.selEndY - f.selStartY)
+                val minSize = screenLenToWorld(5f, canvasScale)
+                // 太小（点按）→ 取消
+                if (w < minSize && h < minSize) { cancelStretch(); return }
+                val bounds = Bounds(
+                    minOf(f.selStartX, f.selEndX), minOf(f.selStartY, f.selEndY),
+                    maxOf(f.selStartX, f.selEndX), maxOf(f.selStartY, f.selEndY)
+                )
+                val targets = StretchOps.selectTargets(_primitives, _selection.value.selectedIndices, bounds)
+                if (targets.isEmpty()) {
+                    _fillMessage.value = "框里没有可拉伸的顶点"
+                    _stretchFrame.value = null
+                    stretchWindowStart = null
+                    return   // 留在 WINDOW 阶段，可重新画框
+                }
+                stretchTargets = targets
+                stretchOriginals = targets.associate { it.index to _primitives[it.index] }
+                _stretchFrame.value = null
+                stretchDragStart = null
+                stretchUndoPushed = false
+                _stretchStage.value = StretchStage.DRAG
+            }
+            StretchStage.DRAG -> {
+                if (stretchUndoPushed) commitStretchProgress()
+                // 松手后留在 DRAG：同一批被框中的顶点保持选中，可直接继续下一次拖动
+                stretchDragStart = null
+                stretchUndoPushed = false
+                stretchOrthoDrag.reset()
+            }
+            null -> {}
+        }
+    }
+
+    private fun stretchTouchCancel() {
+        when (_stretchStage.value) {
+            StretchStage.WINDOW -> {
+                _stretchFrame.value = null
+                stretchWindowStart = null
+            }
+            StretchStage.DRAG -> {
+                // 双指缩放等打断：已应用的位移保留并提交（不静默丢掉用户已看到的改动）
+                val pushed = stretchUndoPushed
+                cancelStretch()
+                if (pushed) clearSelection()
+            }
+            null -> {}
+        }
+    }
+
+    /** 一次拖动结束（或带未提交位移退出）：落盘 + 同步选区包围盒；撤销快照仍由首次移动时压入。 */
+    private fun commitStretchProgress() {
+        hasUnsavedChanges = true
+        autoSave()
+        val sel = _selection.value
+        if (sel.selectedIndices.isNotEmpty()) {
+            _selection.value = sel.copy(
+                bounds = computeSelectionBounds(sel.selectedIndices),
+                rotation = computeSelectionRotation(sel.selectedIndices)
+            )
+        }
+    }
+
+    /** 按绝对位移 (dx,dy) 从「本次拖动开始时的图元」重算并写回（拖动中反复调用不累积误差）。 */
+    private fun applyStretch(dx: Float, dy: Float) {
+        for (t in stretchTargets) {
+            val orig = stretchOriginals[t.index] ?: continue
+            val np = StretchOps.shift(orig, t.vertices, dx, dy) ?: continue
+            if (t.index < _primitives.size) _primitives[t.index] = np
+        }
     }
 
     /** Returns counts of each primitive type in the current selection, keyed by display name. */
@@ -2486,6 +3032,8 @@ class DrawingViewModel(
             }
             else -> {}
         }
+        // 选择动作会改写选区/删除图元（索引变化）：先退出 TR/EX 命令态，避免选区悬空错位
+        if (_trimExtendMode.value != null) cancelTrimExtend()
         val indices = _selection.value.selectedIndices
         if (indices.isEmpty()) return
         pushUndo()
@@ -2537,6 +3085,137 @@ class DrawingViewModel(
             else -> {}
         }
         _selection.value = SelectionState()
+        autoSave()
+    }
+
+    /**
+     * 「合并」：把选中的多个闭合图形按并集合并成并集外轮廓（一条或多条闭合手绘路径），原图元被替换。
+     * 闭合图形含矩形、圆/椭圆、闭合手绘（显式闭合或首尾收口）、填充区域；结果统一为 isClosed=true 的
+     * FreehandPath，之后还能继续合并、被填充工具按闭合图元对待。失败只走现有一次性提示，不改动画布数据。
+     */
+    fun mergeSelectedShapes() {
+        val indices = _selection.value.selectedIndices
+        if (indices.size < 2) return
+        val selected = indices.map { _primitives.getOrNull(it) }
+        // 与按钮显隐条件一致：只接受可参与并集的闭合图形
+        if (selected.any { it == null || !isUnionMergeablePrimitive(it) }) return
+        val shapes = selected.filterNotNull()
+
+        // 各图元转世界坐标路径后依次求并集（复用 closedPrimitivePath 与填充工具同款 Path.op 几何）
+        var unionPath: android.graphics.Path? = null
+        for (p in shapes) {
+            val pp = closedPrimitivePath(p)
+            if (pp == null) {
+                _fillMessage.value = "无法合并：并集计算失败"
+                return
+            }
+            if (unionPath == null) {
+                unionPath = android.graphics.Path(pp)
+            } else {
+                val next = android.graphics.Path(unionPath)
+                if (!next.op(pp, android.graphics.Path.Op.UNION)) {
+                    _fillMessage.value = "无法合并：并集计算失败"
+                    return
+                }
+                unionPath = next
+            }
+        }
+        val union = unionPath ?: return
+        if (union.isEmpty) {
+            _fillMessage.value = "无法合并：并集为空"
+            return
+        }
+
+        // 并集可能有多条独立轮廓（如互不相交的图形）：每条轮廓单独生成一条闭合 FreehandPath。
+        // 优先直接读取并集路径的精确几何：直线端点就是真实顶点，不依赖采样相位；
+        // 逐段读取不可用、或结果与路径自身的包围盒对不上时，退回等距采样 + 启发式还原
+        val bounds = android.graphics.RectF().also { union.computeBounds(it, true) }
+        val exact = pathToOutlines(union)?.mapNotNull { outlineToContour(it) }
+        val simplified = if (exact != null && contoursMatchBounds(exact, bounds.left, bounds.top, bounds.right, bounds.bottom)) {
+            exact
+        } else {
+            if (exact != null) warnExactOutlineUnused("提取结果的包围盒与并集包围盒不符")
+            val contours = pathToContours(union)
+            if (contours.isEmpty()) {
+                _fillMessage.value = "无法合并：并集为空"
+                return
+            }
+            // 采样点列不能直接画：先整理成折线顶点并标出尖角，曲线段的采样点保留给渲染端做平滑
+            contours.map { simplifyContour(it) }
+        }
+        if (simplified.any { it.points.size < 3 }) {
+            _fillMessage.value = "无法合并：轮廓退化"
+            return
+        }
+
+        // 线型/颜色/图层等样式沿用第一个选中图元。填充区域本身没有描边宽度（strokeWidth=0），
+        // 若它是第一个选中项，合并出的闭合轮廓需要可见描边：描边宽度取其它选中图元或当前画笔线宽。
+        val style = shapes.first()
+        val mergedStrokeWidth = if (style.strokeWidth > 0f) style.strokeWidth
+            else shapes.firstOrNull { it.strokeWidth > 0f }?.strokeWidth ?: _currentStrokeWidth.value
+        val merged = simplified.map { sc ->
+            DrawingPrimitive.FreehandPath(
+                points = sc.points,
+                isClosed = true,
+                color = style.color,
+                strokeWidth = mergedStrokeWidth,
+                layerId = style.layerId,
+                lineStyle = style.lineStyle,
+                lineScaleFactor = style.lineScaleFactor,
+                sharpCorners = sc.sharpCorners
+            )
+        }
+
+        // 先压撤销快照（保留合并前的图元与选中态），一次撤销即可回到原图元
+        pushUndo()
+        for (i in indices.sortedDescending()) _primitives.removeAt(i)
+        val beforeSize = _primitives.size
+        _primitives.addAll(merged)
+        val newIndices = (beforeSize until _primitives.size).toSet()
+        _selection.value = SelectionState(
+            selectedIndices = newIndices,
+            bounds = computeSelectionBounds(newIndices),
+            rotation = computeSelectionRotation(newIndices)
+        )
+        _fillMessage.value = null
+        autoSave()
+    }
+
+    /**
+     * 「炸开」：把选中的块引用替换为其块定义内容图元（单层；嵌套块仍保留为块引用）。
+     *
+     * 仅当选区非空且全部是 BlockRefPrimitive 时执行（与浮动条按钮显隐同一条件函数）。
+     * 块定义缺失或内容为空的块引用无法展开，保持原引用不动；若选区里全部是这类块则整次操作不改数据、
+     * 不压撤销；若有部分成功则压一条撤销并提示跳过数量。结果选区为炸出的新图元（+ 被跳过的原块引用）。
+     */
+    fun explodeSelectedBlocks() {
+        val result = explodeSelectedBlockRefs(
+            primitives = _primitives.toList(),
+            blockDefs = _blockDefs.toList(),
+            selectedIndices = _selection.value.selectedIndices
+        ) ?: return
+        if (!result.changed) {
+            _fillMessage.value = "无法炸开：块定义缺失或为空"
+            return
+        }
+        // 一次操作只压一条撤销（快照包含炸开前的图元与选区）
+        pushUndo()
+        _primitives.clear()
+        _primitives.addAll(result.primitives)
+        val hideMp = result.selectedIndices.isNotEmpty() && result.selectedIndices.all { i ->
+            val p = result.primitives.getOrNull(i)
+            p is DrawingPrimitive.TextPrimitive || p is DrawingPrimitive.NumberLabelPrimitive
+        }
+        _selection.value = SelectionState(
+            selectedIndices = result.selectedIndices,
+            bounds = computeSelectionBounds(result.selectedIndices),
+            rotation = computeSelectionRotation(result.selectedIndices),
+            hideMidpoints = hideMp
+        )
+        _fillMessage.value = if (result.skippedCount > 0) {
+            "已炸开；${result.skippedCount} 个块定义缺失或为空，已保持原样"
+        } else null
+        hasUnsavedChanges = true
         autoSave()
     }
 
@@ -2713,7 +3392,7 @@ class DrawingViewModel(
     fun updateSelectedFontSize(fontSize: Float) {
         val indices = _selection.value.selectedIndices; if (indices.isEmpty()) return
         sliderSessionBegin()
-        val clamped = fontSize.coerceIn(1f, FONT_WORLD_MAX_ABS)
+        val clamped = clampFontWorldSize(fontSize)
         for (i in indices.sortedDescending()) {
             when (val p = _primitives[i]) {
                 is DrawingPrimitive.NumberLabelPrimitive -> _primitives[i] = p.copy(fontSize = clamped)
@@ -2865,6 +3544,18 @@ class DrawingViewModel(
     fun setPendingImport(prims: List<DrawingPrimitive>) { _pendingImportPrims.value = prims }
     fun clearPendingImport() { _pendingImportPrims.value = null }
 
+    /** 进入块编辑器前的统一收口：清掉主画布临时模式/选区，避免串数据或 setTool 被阵列模式挡住。 */
+    private fun prepareBlockEditorEntry() {
+        _arrayActive.value = false
+        _numArrayActive.value = false
+        numArrayIndices = emptyList()
+        blockEditorPendingFillStart = null
+        if (_pendingEdit.value.isActive()) cancelPendingEdit()
+        _currentPrimitive.value = null
+        // clearSelection 同时退出主画布 TR/EX / S 命令态并清主画布选区
+        clearSelection()
+    }
+
     /** DXF 导入到块：导入基元直接放入块编辑画布（归一到块内默认图层 1） */
     fun enterBlockEditorWithImport(prims: List<DrawingPrimitive>) {
         enterBlockEditor()
@@ -2940,6 +3631,7 @@ class DrawingViewModel(
 
     fun editBlockDef(blockDefId: String): Boolean {
         val bd = _blockDefs.find { it.id == blockDefId } ?: return false
+        prepareBlockEditorEntry()
         _editingBlockId.value = blockDefId
         // 初始化块编辑器状态（不调 enterBlockEditor，因为它会清空 _blockEditorPrimitives）
         _blockEditorPrimitives.clear()
@@ -2951,6 +3643,8 @@ class DrawingViewModel(
         _blockEditorUndoHistory.clear(); _blockEditorRedoHistory.clear()
         _canBlockEditorUndo.value = false; _canBlockEditorRedo.value = false
         _currentTool.value = ToolType.FREEHAND
+        // 已有图块可能来自 DXF 导入/大坐标/视口平移：按内容适配一次视图，避免内容在屏外导致选不中
+        blockEditorFitPending = true
         return true
     }
 
@@ -2997,9 +3691,10 @@ class DrawingViewModel(
         return true
     }
 
-    /** 图块是否有未确认/未落定的内容（待确认框或正在画）：此时不允许保存，避免丢图形。 */
+    /** 图块是否有未确认/未落定的内容（待确认框、正在画或填充落点未抬手）：此时不允许保存，避免丢图形。 */
     fun blockEditorHasUnconfirmed(): Boolean =
-        _blockEditorPendingEdit.value.isActive() || _blockEditorCurrent.value != null
+        _blockEditorPendingEdit.value.isActive() || _blockEditorCurrent.value != null ||
+            blockEditorPendingFillStart != null
 
     fun saveBlockEditorBlock(name: String): Boolean {
         // 有未确认/未落定的图形时拒绝保存：这些图形不在 _blockEditorPrimitives 内，硬存会静默丢弃
@@ -3032,6 +3727,7 @@ class DrawingViewModel(
     }
 
     fun enterBlockEditor() {
+        prepareBlockEditorEntry()
         _blockEditorPrimitives.clear(); _blockEditorCurrent.value = null
         clearBlockEditorSelection()
         _blockEditorPendingEdit.value = PendingEdit()
@@ -3039,6 +3735,7 @@ class DrawingViewModel(
         _blockEditorViewScale.value = 1f; _blockEditorViewX.value = 0f; _blockEditorViewY.value = 0f
         _blockEditorUndoHistory.clear(); _blockEditorRedoHistory.clear()
         _canBlockEditorUndo.value = false; _canBlockEditorRedo.value = false
+        blockEditorFitPending = false
         _currentTool.value = ToolType.FREEHAND
     }
 
@@ -3049,16 +3746,19 @@ class DrawingViewModel(
             return
         }
         if (_currentTool.value == ToolType.SELECT) {
-            // Tap to select nearest primitive（单选：写入独立选择框，PCO 据此显示变换框/端点球）
-            val tol = 40f / _blockEditorViewScale.value
-            var bestIdx = -1; var bestDist = Float.MAX_VALUE
-            for ((i, p) in _blockEditorPrimitives.withIndex()) {
-                val dist = p.distanceTo(start)
-                if (dist < bestDist) { bestDist = dist; bestIdx = i }
-            }
-            val hit = if (bestIdx >= 0 && bestDist < tol) bestIdx else -1
-            // 统一入口：selection 与 _blockEditorSelectedIndex 同步，顺带清掉旧的变换会话
-            setBlockEditorSelection(hit)
+            // 选择工具：按下先进入框选态（与主画布 startSelection 同口径），点选/框选都在抬手收口，
+            // 不在按下时改选区——双指缩放的第一触点不会误清/误选。
+            _blockEditorTransformState = null
+            _blockEditorSelection.value = _blockEditorSelection.value.copy(
+                isActive = true,
+                selStartX = start.x, selStartY = start.y,
+                selEndX = start.x, selEndY = start.y
+            )
+            return
+        }
+        if (_currentTool.value == ToolType.FILL) {
+            // 与主画布一致：按下只记落点，松手（blockEditorCommitPrimitive）才计算填充区域
+            blockEditorPendingFillStart = start
             return
         }
         _blockEditorCurrent.value = when (_currentTool.value) {
@@ -3124,6 +3824,12 @@ class DrawingViewModel(
             blockEditorPerformErasure(point)
             return
         }
+        if (_currentTool.value == ToolType.SELECT) {
+            val s = _blockEditorSelection.value
+            if (s.isActive) _blockEditorSelection.value = s.copy(selEndX = point.x, selEndY = point.y)
+            return
+        }
+        if (_currentTool.value == ToolType.FILL) return
         _blockEditorCurrent.value = when (val cp = _blockEditorCurrent.value) {
             is DrawingPrimitive.FreehandPath -> cp.copy(points = cp.points + point)
             is DrawingPrimitive.RectanglePrimitive -> {
@@ -3169,7 +3875,18 @@ class DrawingViewModel(
     }
 
     fun blockEditorCommitPrimitive() {
-        if (_currentTool.value == ToolType.ERASER) { _eraserTouchPoint.value = null; return }
+        if (_currentTool.value == ToolType.ERASER) {
+            _eraserTouchPoint.value = null
+            exitTemporaryEraser()
+            return
+        }
+        if (_currentTool.value == ToolType.SELECT) { blockEditorEndSelection(); return }
+        if (_currentTool.value == ToolType.FILL) {
+            val st = blockEditorPendingFillStart
+            blockEditorPendingFillStart = null
+            if (st != null) blockEditorFillRegionAt(st)
+            return
+        }
         val cp = _blockEditorCurrent.value ?: return
         _blockEditorCurrent.value = null
         // 手绘线直接提交
@@ -3192,6 +3909,44 @@ class DrawingViewModel(
                 pivotY = (bounds.minY + bounds.maxY) / 2f
             )
         }
+    }
+
+    /** 块编辑器选择收口：抬手时区分点按（开关累加）与拖框（全包含/交叉，累加到旧选区）。 */
+    private fun blockEditorEndSelection() {
+        val s = _blockEditorSelection.value
+        if (!s.isActive) return
+        val scale = _blockEditorViewScale.value
+        val start = Point2D(s.selStartX, s.selStartY)
+        val end = Point2D(s.selEndX, s.selEndY)
+        val minWorld = screenLenToWorld(BlockEditorSelectionOps.DRAG_THRESHOLD_PX, scale)
+        val prev = s.selectedIndices
+        if (!BlockEditorSelectionOps.isMeaningfulDrag(start, end, minWorld)) {
+            val tapped = BlockEditorSelectionOps.hitTestNearest(
+                _blockEditorPrimitives, start, scale, _blockDefs, boundsMeasurePaint
+            )
+            setBlockEditorSelection(BlockEditorSelectionOps.toggleTapSelection(prev, tapped))
+            return
+        }
+        val fullyCover = BlockEditorSelectionOps.isFullyCoverDirection(start, end, _isLandscape.value)
+        val fence = Bounds(
+            minOf(s.selStartX, s.selEndX), minOf(s.selStartY, s.selEndY),
+            maxOf(s.selStartX, s.selEndX), maxOf(s.selStartY, s.selEndY)
+        )
+        val dragged = BlockEditorSelectionOps.marqueeSelectIndices(
+            _blockEditorPrimitives, fence, fullyCover, _blockDefs, boundsMeasurePaint
+        )
+        // 与主画布一致：框选结果累加到旧选区（preSelected + dragSelected）
+        setBlockEditorSelection(prev + dragged)
+    }
+
+    /** 块编辑器：选择框内点击转发来的点选（开关式多选；点空白保留旧选区）。 */
+    fun blockEditorSelectAt(point: Point2D) {
+        if (_currentTool.value != ToolType.SELECT) return
+        val tapped = BlockEditorSelectionOps.hitTestNearest(
+            _blockEditorPrimitives, point, _blockEditorViewScale.value, _blockDefs, boundsMeasurePaint
+        )
+        val prev = _blockEditorSelection.value.selectedIndices
+        setBlockEditorSelection(BlockEditorSelectionOps.toggleTapSelection(prev, tapped))
     }
 
     fun blockEditorUpdatePendingOffset(dx: Float, dy: Float) {
@@ -3269,18 +4024,31 @@ class DrawingViewModel(
         }
     }
 
-    /** 块编辑器单选包围盒：与主画布 computeSelectionBounds 同口径，但读块编辑器自己的列表。 */
-    private fun blockEditorSelectionBounds(idx: Int): Bounds? {
-        val p = _blockEditorPrimitives.getOrNull(idx) ?: return null
-        val b = p.computeBounds(boundsMeasurePaint) ?: return null
-        return Bounds(minOf(b[0], b[2]), minOf(b[1], b[3]), maxOf(b[0], b[2]), maxOf(b[1], b[3]))
+    /** 块编辑器选择包围盒（单选/多选并集）：与主画布 computeSelectionBounds 同口径。 */
+    private fun blockEditorSelectionBounds(indices: Set<Int>): Bounds? =
+        BlockEditorSelectionOps.selectionBounds(
+            _blockEditorPrimitives, indices, _blockDefs, boundsMeasurePaint
+        )
+
+    /** 块编辑器取消选择（选择操作条按钮）。 */
+    fun blockEditorClearSelection() { clearBlockEditorSelection() }
+
+    /** 块编辑器删除选中图元：一条撤销，删除后清选区。 */
+    fun blockEditorDeleteSelected() {
+        val indices = _blockEditorSelection.value.selectedIndices
+        if (indices.isEmpty()) return
+        val sorted = indices.filter { it in _blockEditorPrimitives.indices }.sortedDescending()
+        if (sorted.isEmpty()) { clearBlockEditorSelection(); return }
+        blockEditorPushUndo()
+        for (i in sorted) _blockEditorPrimitives.removeAt(i)
+        clearBlockEditorSelection()
     }
 
-    /** 块编辑器选择态：交给 PCO 显示变换框（任意类型都出框；单选直线仍走 LineEndpointOverlay 端点球）。
-     *  块编辑器是单选语义，selectedIndices 恒为 0 或 1 个。 */
+    /** 块编辑器选择态：交给 PCO 显示变换框（任意类型都出框；单选直线仍走 LineEndpointOverlay 端点球）；
+     *  框选拖动中（selectedIndices 可空）也必须返回，PCO 才会画选择框。支持多选。 */
     fun blockEditorSelectionForOverlay(): SelectionState? {
         val s = _blockEditorSelection.value
-        if (s.selectedIndices.isEmpty()) return null
+        if (s.selectedIndices.isEmpty() && !s.isActive) return null
         return s
     }
 
@@ -3448,7 +4216,7 @@ class DrawingViewModel(
         }
         _blockEditorPrimitives[idx] = np
         _blockEditorSelection.value = _blockEditorSelection.value.copy(
-            bounds = blockEditorSelectionBounds(idx)
+            bounds = blockEditorSelectionBounds(setOf(idx))
         )
     }
 
@@ -3483,9 +4251,18 @@ class DrawingViewModel(
     }
 
     fun blockEditorCancelPrimitive() {
+        blockEditorPendingFillStart = null
         if (_currentTool.value == ToolType.ERASER) { _eraserTouchPoint.value = null; exitTemporaryEraser(); return }
+        val hadPending = _blockEditorCurrent.value != null || _blockEditorPendingEdit.value.isActive()
         _blockEditorCurrent.value = null
         _blockEditorPendingEdit.value = PendingEdit()
+        if (_currentTool.value == ToolType.SELECT && !hadPending) {
+            // 双指缩放等打断框选：只结束框选态，保留已有选区（主画布 cancelPrimitive 同样保留选择）
+            val s = _blockEditorSelection.value
+            if (s.isActive) _blockEditorSelection.value = s.copy(isActive = false)
+            _blockEditorOrthoPe.axis = -1; _blockEditorOrthoPe.accX = 0f; _blockEditorOrthoPe.accY = 0f
+            return
+        }
         clearBlockEditorSelection()
         // 取消待确认同样复位正交平移会话（与主画布 cancelPendingEdit 同口径）
         _blockEditorOrthoPe.axis = -1; _blockEditorOrthoPe.accX = 0f; _blockEditorOrthoPe.accY = 0f
@@ -3575,6 +4352,8 @@ class DrawingViewModel(
             pushUndo()
             _layers[idx] = layer.copy(isVisible = !layer.isVisible)
         }
+        if (_trimExtendMode.value != null) cancelTrimExtend()
+        if (_stretchStage.value != null) cancelStretch()
         // 隐藏后把该层基元从选择集剔除，避免误删/误移动不可见元素
         if (!_layers[idx].isVisible) {
             val sel = _selection.value.selectedIndices
@@ -3592,6 +4371,8 @@ class DrawingViewModel(
     fun deleteLayer(id: Int) {
         if (id == 0) return  // 图层0不可删除
         if (_layers.size <= 1) return
+        if (_trimExtendMode.value != null) cancelTrimExtend()
+        if (_stretchStage.value != null) cancelStretch()
         pushUndo()
         removeLayerInternal(id)
     }
@@ -3644,6 +4425,8 @@ class DrawingViewModel(
 
     fun undo() {
         if (undoHistory.isEmpty()) return
+        if (_trimExtendMode.value != null) cancelTrimExtend()
+        if (_stretchStage.value != null) cancelStretch()
         _currentPrimitive.value = null; _pendingEdit.value = PendingEdit()
         redoHistory.add(takeSnapshot())
         restoreSnapshot(undoHistory.removeLast())
@@ -3653,6 +4436,8 @@ class DrawingViewModel(
 
     fun redo() {
         if (redoHistory.isEmpty()) return
+        if (_trimExtendMode.value != null) cancelTrimExtend()
+        if (_stretchStage.value != null) cancelStretch()
         _currentPrimitive.value = null; _pendingEdit.value = PendingEdit()
         undoHistory.add(takeSnapshot())
         restoreSnapshot(redoHistory.removeLast())
@@ -3662,6 +4447,7 @@ class DrawingViewModel(
 
     fun clearAll() {
         if (_primitives.isEmpty()) return
+        if (_trimExtendMode.value != null) cancelTrimExtend()
         pushUndo()
         _primitives.clear()
     }
@@ -3670,63 +4456,299 @@ class DrawingViewModel(
     //  文件输入输出
     // ═══════════════════════════════════════════════════════
 
-    // ─── 自动保存：后台单线程 + 合并，避免在主线程做整图序列化 ───
-    // 单线程保证落盘顺序 = 提交顺序（后写的状态一定是最新的）；
-    // 合并（同一时刻只保留最新一份待写文档）避免连续操作把队列堆爆。
+    // ─── 保存管线（2026-12-21 同步浅捕获 + 后台构建/写盘 + 同路径合并）───
+    // 主线程在 saveNow/autoSave 只做一次一致的浅捕获（SaveCapture：列表引用 + 文档标量，O(N)），
+    // buildDocument / packUndoHistory / normalizeAll / cacheData 全部在后台写盘线程完成。
+    // 单线程 saveExecutor 保证落盘顺序 = 提交顺序（后写的状态一定是最新的）；
+    // pendingWriteQueue 按路径合并：排队中的旧保存任务被同路径最新任务取代丢弃（SUPERSEDED），
+    // 正在写的任务不取消，保证源文件任一时刻完整且最终为最新快照。
     // 目标文件在入队时就固定下来：排队期间用户可能已经切到别的图纸，
     // 放到执行时再读 _documentFile 会把旧文档写进新文件。
     private val saveExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
         Thread(r, "scheda-save").also { it.isDaemon = true }
     }
-    // 快照线程与写盘线程分离（2026-12-09）：buildDocument 读的是 ViewModel 活状态，
-    // 必须在切换文档前完成；写盘只消费不可变快照，可以慢慢来。
-    // 若共用 saveExecutor，上一张大图的写盘会挡在本次快照前面，"等快照"退化成"等整盘写完"。
-    private val captureExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
-        Thread(r, "scheda-capture").also { it.isDaemon = true }
+    /**
+     * 撤销历史增量打包缓存：只在 saveExecutor 单线程内读写，主线程只能投递 reset 任务，不得直接访问。
+     */
+    private val undoHistoryPackCache = UndoHistoryPackCache()
+    /** 打开缓存磁盘写入单独排队：不占保存线程、也不让分享等待缓存落盘；同路径只保留最新待写。 */
+    private val cacheExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "scheda-opencache").also { it.isDaemon = true }
     }
-    private val pendingSave = java.util.concurrent.atomic.AtomicReference<Pair<java.io.File, com.scheda.app.model.SchedaDocument>?>(null)
-    private val saveRunning = java.util.concurrent.atomic.AtomicBoolean(false)
+    /** 撤销历史后台补读单独排队，不占打开路径，也不挡保存线程。 */
+    private val historyExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "scheda-history").also { it.isDaemon = true }
+    }
+    private val pendingWriteQueue = PathWriteQueue<PendingSaveJob>()
+    private val saveRunning = AtomicBoolean(false)
+    private val pendingCacheQueue = PathWriteQueue<CacheWriteJob>()
+    private val cacheRunning = AtomicBoolean(false)
 
-    // 防抖：拖动线宽/透明度这类滑条会按帧触发 autoSave，
-    // 每帧都在主线程重建文档（要遍历整个撤销历史池）会卡顿，合并成一次。
+    // 防抖：拖动线宽/透明度这类滑条会按帧触发 autoSave，合并成一次浅捕获。
     private val saveHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private val saveTick = Runnable { enqueueCurrentDocument() }
 
-    private fun enqueueCurrentDocument() {
-        val f = _documentFile ?: return
-        pendingSave.set(f to buildDocument())
-        enqueuePendingSave()
+    private class PendingSaveJob(
+        val file: File,
+        val path: String,
+        val capture: SaveCapture,
+        val writeResult: CompletableFuture<WriteOutcome>
+    )
+
+    private class CacheWriteJob(
+        val file: File,
+        val data: DocumentData?,
+        val doc: com.scheda.app.model.SchedaDocument?,
+        val identity: FileIdentity
+    )
+
+    private val historyTracker = HistoryBackfillTracker()
+    // 文档身份/上次保存失败标记：主线程与后台写盘线程共享，统一用 saveStateLock 保护。
+    private val saveStateLock = Any()
+    @Volatile private var lastKnownIdentity: FileIdentity? = null
+    @Volatile private var lastSaveFailedFlag = false
+
+    /** 当前活文档是否上次保存失败（热恢复时提示用户磁盘可能是旧版本、退出会重试）。 */
+    val lastSaveFailed: Boolean get() = synchronized(saveStateLock) { lastSaveFailedFlag }
+
+    private fun toastOnMain(message: String) {
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            android.widget.Toast.makeText(appContext, message, android.widget.Toast.LENGTH_LONG).show()
+        }
     }
 
-    private fun enqueuePendingSave() {
+    /** 主线程同步浅捕获：只复制列表引用 + 读取全部文档标量（不可变前提见 SaveCapture 注释）。 */
+    private fun captureForSave(): SaveCapture {
+        val pending = historyTracker.currentHandle()
+        val unavailable = pending == null && historyTracker.isFailed()
+        return SaveCapture.fromLive(
+            primitives = _primitives,
+            layers = _layers,
+            blockDefs = _blockDefs,
+            images = _images,
+            undoHistory = undoHistory,
+            name = _documentName.value,
+            activeLayerId = _activeLayerId.value,
+            canvasOffsetX = _canvasOffsetX.value,
+            canvasOffsetY = _canvasOffsetY.value,
+            canvasScale = _canvasScale.value,
+            numberHorizontal = _numberLabel.value.horizontalOnly,
+            numberCircled = _numberLabel.value.circled,
+            textHorizontal = _textHorizontalOnly.value,
+            rangeHorizontal = _rangeLabel.value.horizontalOnly,
+            rangeReversed = _rangeLabel.value.reversed,
+            rangeNumbersFaceLeft = _rangeLabel.value.numbersFaceLeft,
+            defaultArrowSpan = docDefaultArrowSpan,
+            strokeWidth = _currentStrokeWidth.value,
+            globalLineScale = _globalLineScale.value,
+            numberStart = _numberLabel.value.startFrom,
+            rangeStart = _rangeLabel.value.startValue,
+            rangeEnd = _rangeLabel.value.endValue,
+            rangeLastEnd = _rangeLabel.value.lastEndValue,
+            pendingHistory = pending,
+            historyUnavailable = unavailable
+        )
+    }
+
+    private fun enqueueCurrentDocument() {
+        val f = _documentFile ?: return
+        // 历史补读未完成时先不构建/落盘：等补读完成后回主线程补一次自动保存；
+        // 补读失败时也绝不自动写盘（避免空历史覆盖旧文件），退出保存 saveNow 会重试补读。
+        if (historyTracker.isPending()) {
+            historyTracker.markPendingAutoSave()
+            return
+        }
+        if (historyTracker.isFailed()) {
+            android.util.Log.w("DrawingViewModel", "跳过自动保存：撤销历史补读失败，避免覆盖旧文件历史")
+            return
+        }
+        enqueueSave(f)
+    }
+
+    /**
+     * 统一保存入口（saveNow / autoSave 共用）：
+     * 主线程同步浅捕获 → 登记 PendingWrites（snapshot 已完成/异常，write 返回显式结果）→ 后台写盘合并排队。
+     */
+    private fun enqueueSave(file: File) {
+        val path = file.absoluteFile.absolutePath
+        val capture: SaveCapture
+        val snapshotFuture: CompletableFuture<SaveCapture>
+        try {
+            capture = captureForSave()
+            snapshotFuture = CompletableFuture.completedFuture(capture)
+        } catch (t: Throwable) {
+            // 快照异常（如 OOM）不能静默跳过写盘：记录、提示，并登记失败结果供等待方识别。
+            android.util.Log.e("DrawingViewModel", "构建保存快照失败: ${file.absolutePath}", t)
+            toastOnMain("保存失败：${file.name}\n无法创建保存快照，请重试")
+            markSaveFailed(file)
+            val failedSnapshot = CompletableFuture<SaveCapture>().apply { completeExceptionally(t) }
+            val failedWrite = CompletableFuture.completedFuture(WriteOutcome.FAILED)
+            PendingWrites.track(path, failedSnapshot, failedWrite)
+            return
+        }
+        val writeResult = CompletableFuture<WriteOutcome>()
+        val job = PendingSaveJob(file, path, capture, writeResult)
+        val replaced = pendingWriteQueue.offer(path, job)
+        // 先登记新条目，再结束被合并的旧任务，避免等待方读到旧的 SUPERSEDED 结果。
+        PendingWrites.track(path, snapshotFuture, writeResult)
+        replaced?.writeResult?.complete(WriteOutcome.SUPERSEDED)
+        ensureSaveDrain()
+    }
+
+    private fun ensureSaveDrain() {
         if (!saveRunning.compareAndSet(false, true)) return
         saveExecutor.execute {
-            do {
-                val job = pendingSave.getAndSet(null) ?: break
-                writeDocument(job.first, job.second)
-            } while (true)
-            saveRunning.set(false)
-            // 收尾竞态：置回标记的瞬间可能又有新任务进来，补一次入队
-            if (pendingSave.get() != null) enqueuePendingSave()
+            try {
+                while (true) {
+                    val job = pendingWriteQueue.poll() ?: break
+                    val outcome = try {
+                        executeSaveJob(job)
+                    } catch (t: Throwable) {
+                        android.util.Log.e("DrawingViewModel", "保存任务异常: ${job.path}", t)
+                        toastOnMain("保存失败：${job.file.name}\n${t.message ?: "内部错误"}")
+                        markSaveFailed(job.file)
+                        WriteOutcome.FAILED
+                    }
+                    job.writeResult.complete(outcome)
+                }
+            } finally {
+                saveRunning.set(false)
+                // 收尾竞态：置回标记的瞬间可能又有新任务入队，补一次排空
+                if (!pendingWriteQueue.isEmpty()) ensureSaveDrain()
+            }
         }
     }
 
     /**
-     * 写盘并保证失败可见（2026-12-09）：失败重试一次，仍失败弹长效提示。
+     * 后台写盘任务（saveExecutor 单线程）：
+     * 先等独立的历史补读结果并合并一次 → 构建文档/缓存数据 → 写源文件（失败重试一次）→ 更新内存/磁盘缓存。
+     */
+    private fun executeSaveJob(job: PendingSaveJob): WriteOutcome {
+        val history = SaveHistoryResolver.resolve(job.capture, MAX_UNDO_HISTORY)
+        if (history is HistoryForSave.Unavailable) {
+            // 补读失败/超时：禁止用空历史覆盖源文件里的旧历史（旧文件保持不变）
+            android.util.Log.e("DrawingViewModel", "保存取消：撤销历史不可用(${history.reason})，保留旧文件 ${job.path}")
+            toastOnMain("保存失败：${job.file.name}\n无法读取图纸的撤销历史，已保留原文件内容")
+            markSaveFailed(job.file)
+            return WriteOutcome.FAILED
+        }
+        val undoSnapshots = (history as HistoryForSave.Ready).snapshots
+        val doc = try {
+            SaveDocumentBuilder.buildDocument(serializer, job.capture, undoSnapshots, undoHistoryPackCache)
+        } catch (t: Throwable) {
+            android.util.Log.e("DrawingViewModel", "构建保存文档失败: ${job.path}", t)
+            toastOnMain("保存失败：${job.file.name}\n${t.message ?: "文档构建失败"}")
+            markSaveFailed(job.file)
+            return WriteOutcome.FAILED
+        }
+        // 缓存只是提速：准备失败绝不能拖累正常保存
+        val cacheData = try {
+            SaveDocumentBuilder.buildCacheData(job.capture)
+        } catch (t: Throwable) {
+            android.util.Log.e("DrawingViewModel", "构建打开缓存失败: ${t.message}")
+            null
+        }
+        return writeDocument(job.file, doc, cacheData, undoSnapshots)
+    }
+
+    /**
+     * 写盘并保证失败可见：失败重试一次，仍失败弹长效提示并返回 FAILED。
      * 保存失败不能静默——磁盘满/权限被收回时，用户会误以为已经保存，一关就丢。
      */
-    private fun writeDocument(file: java.io.File, doc: com.scheda.app.model.SchedaDocument) {
+    private fun writeDocument(
+        file: java.io.File,
+        doc: com.scheda.app.model.SchedaDocument,
+        preparedCacheData: DocumentData?,
+        preparedUndo: List<UndoSnapshot>
+    ): WriteOutcome {
         val ok = try { storageManager.saveToFile(file, doc) } catch (_: Throwable) { false }
-        if (ok) return
-        val retried = try { storageManager.saveToFile(file, doc) } catch (_: Throwable) { false }
-        if (retried) return
-        android.util.Log.e("DrawingViewModel", "保存失败: ${file.absolutePath}")
-        android.os.Handler(android.os.Looper.getMainLooper()).post {
-            android.widget.Toast.makeText(
-                appContext,
-                "保存失败：${file.name}\n请检查存储空间是否已满或权限是否被收回",
-                android.widget.Toast.LENGTH_LONG
-            ).show()
+        val saved = ok || try { storageManager.saveToFile(file, doc) } catch (_: Throwable) { false }
+        if (!saved) {
+            android.util.Log.e("DrawingViewModel", "保存失败: ${file.absolutePath}")
+            toastOnMain("保存失败：${file.name}\n请检查存储空间是否已满或权限是否被收回")
+            markSaveFailed(file)
+            return WriteOutcome.FAILED
+        }
+        val identity = FileIdentity.of(file)
+        if (identity == null) {
+            android.util.Log.e("DrawingViewModel", "保存完成但源文件身份不可读: ${file.absolutePath}")
+            markSaveFailed(file)
+            return WriteOutcome.FAILED
+        }
+        markSaveSucceeded(file, identity)
+        if (preparedCacheData != null) {
+            // 保存成功：用刚写完的源文件身份更新内存缓存，重开同一张图可直接用。
+            try {
+                storageManager.openCache.putMemoryForSave(
+                    identity = identity,
+                    data = preparedCacheData,
+                    undoHistory = preparedUndo,
+                    historyReady = true
+                )
+            } catch (t: Throwable) {
+                android.util.Log.e("DrawingViewModel", "更新打开内存缓存失败: ${t.message}")
+            }
+            scheduleDiskCacheWrite(file, preparedCacheData, identity)
+        } else {
+            // 未预先准备缓存本体（缓存准备失败）：在缓存线程按快照转换，不覆盖内存缓存。
+            val docForCache = doc.copy(undoHistory = null, undoHistoryV2 = null)
+            enqueueDocCacheWrite(file, docForCache, identity)
+        }
+        return WriteOutcome.SUCCESS
+    }
+
+    private fun markSaveSucceeded(file: File, identity: FileIdentity) {
+        synchronized(saveStateLock) {
+            if (_documentFile?.absoluteFile?.absolutePath == file.absoluteFile.absolutePath) {
+                lastKnownIdentity = identity
+                lastSaveFailedFlag = false
+            }
+        }
+    }
+
+    private fun markSaveFailed(file: File) {
+        synchronized(saveStateLock) {
+            if (_documentFile?.absoluteFile?.absolutePath == file.absoluteFile.absolutePath) {
+                lastSaveFailedFlag = true
+            }
+        }
+    }
+
+    // ─── 打开缓存写盘：同一路径只保留最新待写，正在写的不取消 ───
+
+    private fun scheduleDiskCacheWrite(file: File, data: DocumentData, identity: FileIdentity) {
+        enqueueCacheWrite(CacheWriteJob(file, data, null, identity))
+    }
+
+    private fun enqueueDocCacheWrite(file: File, doc: com.scheda.app.model.SchedaDocument, identity: FileIdentity) {
+        enqueueCacheWrite(CacheWriteJob(file, null, doc, identity))
+    }
+
+    private fun enqueueCacheWrite(job: CacheWriteJob) {
+        val path = job.file.absoluteFile.absolutePath
+        // 同路径已有排队任务则替换丢弃（旧快照会被身份校验跳过，没必要编码写盘）
+        pendingCacheQueue.offer(path, job)
+        ensureCacheDrain()
+    }
+
+    private fun ensureCacheDrain() {
+        if (!cacheRunning.compareAndSet(false, true)) return
+        cacheExecutor.execute {
+            try {
+                while (true) {
+                    val job = pendingCacheQueue.poll() ?: break
+                    if (job.data == null && FileIdentity.of(job.file) != job.identity) continue
+                    try {
+                        val data = job.data ?: SaveDocumentBuilder.buildOpenCacheData(serializer, job.doc!!)
+                        storageManager.openCache.writeDiskWithIdentity(job.file, data, job.identity)
+                    } catch (t: Throwable) {
+                        android.util.Log.e("DrawingViewModel", "写打开缓存失败: ${t.message}")
+                    }
+                }
+            } finally {
+                cacheRunning.set(false)
+                if (!pendingCacheQueue.isEmpty()) ensureCacheDrain()
+            }
         }
     }
 
@@ -3737,50 +4759,56 @@ class DrawingViewModel(
     }
 
     /**
-     * 退出图纸 / 手动保存：立刻落盘并等队列写完后返回。
-     * 退出路径上必须拿到已提交的文件，否则后台写还没开始就被切走。
-     * 2026-10-13：①取消防抖类延迟保存（滑块 900ms / 微调 700ms）——否则退出后任务在列表界面上
-     * 二次触发构建，造成"退出卡几秒"；②文档构建也放到保存线程（主线程此前在此做重活）。
+     * 退出图纸 / 手动保存：不阻塞主线程，只做一次一致的浅捕获并入队后台写盘。
+     * 快照在返回前已同步完成；buildDocument/packUndoHistory/normalizeAll/cacheData、历史等待合并、
+     * 源文件写盘全部在后台线程继续；打开/新建只需保证浅捕获完成。
      */
     fun saveNow() {
         saveHandler.removeCallbacks(saveTick)
         _sliderSaveJob?.cancel()
+        historyTracker.clearPendingAutoSave()
         val f = _documentFile ?: return
-        // 2026-10-14：不再在主线程等待写盘（退出卡顿根治）。写盘为原子替换（.part+rename），
-        // 文件任一时刻都是完整版本。
-        // 2026-12-09：拆成「快照 → 写盘」两段。buildDocument 在 captureExecutor 上执行，
-        // 完成后数据即不可变；写盘只消费快照，可以在 saveExecutor 上继续跑。
-        // 打开/新建图纸只需等快照完成，不再等大图整盘写完；快照必须用独立单线程，
-        // 否则会被上一张图的写盘排队挡住（见 captureExecutor 注释）。
-        val snapshot = captureExecutor.submit(java.util.concurrent.Callable { buildDocument() })
-        val write = saveExecutor.submit {
-            // 极端情况下快照取不到（被取消等）就跳过写盘
-            val doc = try { snapshot.get() } catch (_: Throwable) { return@submit }
-            writeDocument(f, doc)
+        // 之前补读失败时，退出保存前再试一次，尽量把文件里的旧历史补回来再写盘
+        if (historyTracker.isFailed() && !historyTracker.isPending()) {
+            beginHistoryBackfill(f)
         }
-        PendingWrites.track(f.absolutePath, snapshot, write)
+        enqueueSave(f)
+    }
+
+    /**
+     * 同图热恢复判定：当前活文档仍是目标路径 + 文件身份/在途保存校验通过。
+     * 命中时调用方直接回画布，不得取消历史补读、不得读缓存或重新 apply。
+     */
+    fun canHotResume(file: File): Boolean {
+        val target = file.absoluteFile.absolutePath
+        val docPath: String?
+        val expected: FileIdentity?
+        synchronized(saveStateLock) {
+            docPath = _documentFile?.absoluteFile?.absolutePath
+            expected = lastKnownIdentity
+        }
+        val actual = FileIdentity.of(file)
+        val inFlight = PendingWrites.isWriteInFlight(target)
+        return HotResumePolicy.canHotResume(target, docPath, expected, actual, inFlight)
     }
 
     fun getDocumentFile(): java.io.File? = _documentFile
 
     /** 加载已有文档 */
     fun loadExistingDocument(doc: com.scheda.app.model.SchedaDocument, file: java.io.File) {
+        cancelHistoryBackfill()
         val data = serializer.fromDocument(doc)
-        _primitives.clear()
-        for (p in NumberOps.normalizeAll(data.primitives)) _primitives.add(p)
-        _layers.clear(); for (l in data.layers) _layers.add(l)
-        _blockDefs.clear(); for (b in data.blockDefs) _blockDefs.add(b)
-        _images.clear(); for (i in data.images) _images.add(i)
-        imageBitmaps.clear()
-        if (data.images.isNotEmpty()) decodeImageBitmapsAsync(data.images)
-        // 同时从 blocks/ 文件夹加载所有块文件（去重：文件里的覆盖文档里的同名 ID）
-        mergeBlockFiles()
-        _canvasScale.value = doc.canvasScale; _canvasOffsetX.value = doc.canvasOffsetX; _canvasOffsetY.value = doc.canvasOffsetY
-        _activeLayerId.value = doc.activeLayerId
-        _documentName.value = doc.name; _documentFile = file
-        applyDocumentVariables(data)
-        resetPerDocumentState()
+        val normalized = NumberOps.normalizeAll(data.primitives)
+        applyDocumentBody(data, normalized, file, doc.name)
         restoreUndoHistory(doc.undoHistory, doc.undoHistoryV2)  // 恢复随文件保存的撤销存档
+        val identity = FileIdentity.of(file) ?: return
+        val cacheData = data.copy(primitives = normalized, undoHistory = null, undoHistoryV2 = null)
+        try {
+            storageManager.openCache.putMemory(identity, cacheData, undoHistory.toList(), historyReady = true)
+            scheduleDiskCacheWrite(file, cacheData, identity)
+        } catch (t: Throwable) {
+            android.util.Log.e("DrawingViewModel", "更新打开缓存失败: ${t.message}")
+        }
     }
 
     /**
@@ -3792,18 +4820,82 @@ class DrawingViewModel(
      * 由随后的 loadExistingData 整体覆盖，避免清空后出现中间态。
      */
     fun clearForDocumentSwitch() {
+        cancelHistoryBackfill()
         _primitives.clear()
         _images.clear()
         imageBitmaps.clear()
         _documentName.value = ""
-        _documentFile = null
+        synchronized(saveStateLock) {
+            _documentFile = null
+            lastKnownIdentity = null
+            lastSaveFailedFlag = false
+        }
         resetPerDocumentState()
     }
 
-    /** 从已转换的 DocumentData 加载（用于后台线程预转换后主线程应用） */
-    fun loadExistingData(data: DocumentData, file: java.io.File) {
+    /**
+     * 打开回退路径失败/被取消后的清理：不留 `_documentFile=null` 但图层/块定义仍是旧图的半状态。
+     * 仅在当前请求仍是有效请求（未被更新请求接管/取消）时由调用方执行。
+     */
+    fun resetAfterFailedOpen() {
+        cancelHistoryBackfill()
+        synchronized(saveStateLock) {
+            _documentFile = null
+            lastKnownIdentity = null
+            lastSaveFailedFlag = false
+        }
         _primitives.clear()
-        for (p in NumberOps.normalizeAll(data.primitives)) _primitives.add(p)
+        _images.clear()
+        imageBitmaps.clear()
+        _layers.clear()
+        _layers.add(Layer(id = 0, name = "图层0"))
+        _blockDefs.clear()
+        _activeLayerId.value = 0
+        _canvasScale.value = 1f
+        _canvasOffsetX.value = 0f
+        _canvasOffsetY.value = 0f
+        _documentName.value = ""
+        _documentParent = null
+        resetPerDocumentState()
+    }
+
+    /**
+     * 从已转换的 DocumentData 加载（磁盘快照或正常解析后的主线程应用）。
+     * 打开路径不携带撤销历史；历史由 [beginHistoryBackfill] 在后台补读并合并。
+     * [rebuildDiskCache] 为 true 时顺手在后台重建磁盘快照（缓存缺失/损坏回退正常解析后用）。
+     */
+    fun loadExistingData(data: DocumentData, file: java.io.File, rebuildDiskCache: Boolean = false) {
+        cancelHistoryBackfill()
+        val normalized = NumberOps.normalizeAll(data.primitives)
+        applyDocumentBody(data, normalized, file, file.nameWithoutExtension)
+        restoreUndoHistory(data.undoHistory, data.undoHistoryV2)
+        val hadInlineHistory = data.undoHistory != null || data.undoHistoryV2 != null
+        val cacheData = data.copy(primitives = normalized, undoHistory = null, undoHistoryV2 = null)
+        val identity = FileIdentity.of(file)
+        if (identity != null) {
+            try {
+                storageManager.openCache.putMemory(
+                    identity = identity,
+                    data = cacheData,
+                    undoHistory = if (hadInlineHistory) undoHistory.toList() else null,
+                    historyReady = hadInlineHistory
+                )
+                if (rebuildDiskCache) scheduleDiskCacheWrite(file, cacheData, identity)
+            } catch (t: Throwable) {
+                android.util.Log.e("DrawingViewModel", "更新打开缓存失败: ${t.message}")
+            }
+        }
+        if (!hadInlineHistory) beginHistoryBackfill(file)
+    }
+
+    private fun applyDocumentBody(
+        data: DocumentData,
+        normalizedPrimitives: List<DrawingPrimitive>,
+        file: java.io.File,
+        documentName: String
+    ) {
+        _primitives.clear()
+        for (p in normalizedPrimitives) _primitives.add(p)
         _layers.clear(); for (l in data.layers) _layers.add(l)
         _blockDefs.clear(); for (b in data.blockDefs) _blockDefs.add(b)
         _images.clear(); for (i in data.images) _images.add(i)
@@ -3814,10 +4906,124 @@ class DrawingViewModel(
         _canvasOffsetX.value = data.canvasOffsetX
         _canvasOffsetY.value = data.canvasOffsetY
         _activeLayerId.value = data.activeLayerId
-        _documentName.value = file.nameWithoutExtension; _documentFile = file
+        _documentName.value = documentName
+        synchronized(saveStateLock) {
+            _documentFile = file
+            lastKnownIdentity = FileIdentity.of(file)
+            lastSaveFailedFlag = false
+        }
         applyDocumentVariables(data)
         resetPerDocumentState()
-        restoreUndoHistory(data.undoHistory, data.undoHistoryV2)  // 恢复随文件保存的撤销存档
+        invalidateUndoPackCacheOnSaveThread()
+    }
+
+    /**
+     * 文档切换/重新打开后旧缓存不再适用：主线程只向写盘线程投递失效任务，不直接读写缓存。
+     * 这是按真实对象身份自动回退之外的内存释放优化（投递顺序不保证，正确性不依赖它）。
+     */
+    private fun invalidateUndoPackCacheOnSaveThread() {
+        saveExecutor.execute { undoHistoryPackCache.reset() }
+    }
+
+    /** 优先用内存里的最近一张快照直接恢复；历史也已在内存里时连补读都省掉。 */
+    fun tryLoadFromMemoryCache(file: java.io.File): Boolean {
+        val hit = storageManager.openCache.readMemory(file) ?: return false
+        cancelHistoryBackfill()
+        val normalized = NumberOps.normalizeAll(hit.data.primitives)
+        applyDocumentBody(hit.data, normalized, file, file.nameWithoutExtension)
+        val snapshots = hit.undoHistory
+        if (hit.historyReady && snapshots != null) {
+            undoHistory.clear()
+            for (s in snapshots.takeLast(MAX_UNDO_HISTORY)) undoHistory.add(s)
+            _canUndo.value = undoHistory.isNotEmpty()
+        } else {
+            beginHistoryBackfill(file)
+        }
+        return true
+    }
+
+    // ─── 撤销历史后台补读 ─────────────────────────────────
+
+    private fun beginHistoryBackfill(file: java.io.File) {
+        // 取消旧文档的合并资格并开始新一次补读；旧独立句柄不会被完成，旧写盘仍可等它。
+        historyTracker.cancel()
+        val session = historyTracker.begin()
+        val generation = session.generation
+        val handle = session.handle
+        val liveImages = _images.toList()
+        val task = Runnable {
+            var loadedOk = false
+            var snapshots: List<UndoSnapshot> = emptyList()
+            try {
+                when (val result = storageManager.loadUndoHistory(file)) {
+                    is UndoHistoryLoadResult.Failed -> {
+                        loadedOk = false
+                    }
+                    is UndoHistoryLoadResult.Loaded -> {
+                        val histV2 = result.data?.undoHistoryV2
+                        val legacy = result.data?.undoHistory
+                        snapshots = when {
+                            histV2 != null -> unpackUndoHistory(histV2, liveImages).takeLast(MAX_UNDO_HISTORY)
+                            !legacy.isNullOrEmpty() -> legacy.map { serializableToUndoSnapshot(it) }.takeLast(MAX_UNDO_HISTORY)
+                            else -> emptyList()
+                        }
+                        loadedOk = true
+                    }
+                }
+            } catch (t: Throwable) {
+                android.util.Log.e("DrawingViewModel", "撤销历史补读失败: ${file.absolutePath}", t)
+                loadedOk = false
+                snapshots = emptyList()
+            }
+            // 独立结果在后台线程直接完成，不依赖主线程 post：主线程繁忙/已取消都不放行/卡住写盘等待者。
+            handle.complete(if (loadedOk) HistoryBackfillOutcome.Loaded(snapshots) else HistoryBackfillOutcome.Failed)
+            // 回主线程只负责把结果合并进当前 UI 文档（若已切文档/取消则跳过）。
+            saveHandler.post { finishHistoryBackfillOnMain(file, generation, loadedOk, snapshots) }
+        }
+        try {
+            historyExecutor.execute(task)
+        } catch (t: Throwable) {
+            android.util.Log.e("DrawingViewModel", "提交撤销历史补读任务失败", t)
+            handle.complete(HistoryBackfillOutcome.Failed)
+            saveHandler.post { finishHistoryBackfillOnMain(file, generation, false, emptyList()) }
+        }
+    }
+
+    private fun finishHistoryBackfillOnMain(
+        file: java.io.File,
+        generation: Long,
+        loadedOk: Boolean,
+        snapshots: List<UndoSnapshot>
+    ) {
+        val isCurrent = historyTracker.finishOnMain(generation, loadedOk)
+        if (isCurrent) {
+            if (loadedOk) {
+                // 文件里的旧快照排在当前会话新操作之前；超上限保留最新的若干条。
+                val merged = UndoHistoryMerge.merge(snapshots, undoHistory.toList(), MAX_UNDO_HISTORY)
+                undoHistory.clear()
+                undoHistory.addAll(merged)
+                _canUndo.value = undoHistory.isNotEmpty()
+                try {
+                    storageManager.openCache.updateMemoryHistory(file, undoHistory.toList())
+                } catch (t: Throwable) {
+                    android.util.Log.e("DrawingViewModel", "更新内存撤销历史失败: ${t.message}")
+                }
+            } else {
+                android.widget.Toast.makeText(
+                    appContext,
+                    "撤销历史读取失败，退出保存时将重试并保留旧文件历史",
+                    android.widget.Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+        if (isCurrent && historyTracker.consumePendingAutoSave(generation)) {
+            saveHandler.removeCallbacks(saveTick)
+            enqueueCurrentDocument()
+        }
+    }
+
+    private fun cancelHistoryBackfill() {
+        historyTracker.cancel()
     }
 
     /**
@@ -3868,35 +5074,6 @@ class DrawingViewModel(
                 _blockDefs.add(fb)
             }
         }
-    }
-
-    /** 构建文档对象用于保存 */
-    fun buildDocument(): com.scheda.app.model.SchedaDocument {
-        return serializer.toDocument(
-            primitives = _primitives.toList(),
-            layers = _layers.toList(),
-            blockDefs = _blockDefs.toList(),
-            activeLayerId = _activeLayerId.value,
-            name = _documentName.value,
-            canvasOffsetX = _canvasOffsetX.value,
-            canvasOffsetY = _canvasOffsetY.value,
-            canvasScale = _canvasScale.value,
-            numberHorizontal = _numberLabel.value.horizontalOnly,
-            numberCircled = _numberLabel.value.circled,
-            textHorizontal = _textHorizontalOnly.value,
-            rangeHorizontal = _rangeLabel.value.horizontalOnly,
-            rangeReversed = _rangeLabel.value.reversed,
-            rangeNumbersFaceLeft = _rangeLabel.value.numbersFaceLeft,
-            defaultArrowSpan = docDefaultArrowSpan,
-            strokeWidth = _currentStrokeWidth.value,
-            globalLineScale = _globalLineScale.value,
-            numberStart = _numberLabel.value.startFrom,
-            rangeStart = _rangeLabel.value.startValue,
-            rangeEnd = _rangeLabel.value.endValue,
-            rangeLastEnd = _rangeLabel.value.lastEndValue,
-            undoHistoryV2 = if (undoHistory.isEmpty()) null else packUndoHistory(),
-            images = _images.toList()
-        )
     }
 
     fun exportDxf(context: Context, uri: Uri): Boolean {

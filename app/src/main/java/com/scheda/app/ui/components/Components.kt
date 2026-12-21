@@ -74,6 +74,12 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import com.scheda.app.ui.components.GlassOverlayEffect
+import com.scheda.app.ui.theme.LocalSchedaColors
+import com.scheda.app.ui.theme.schedaDialogContainer
+import com.scheda.app.ui.theme.schedaDialogTitleColor
+import com.scheda.app.ui.theme.schedaDialogTextColor
+import com.scheda.app.ui.theme.schedaSliderColors
+import com.scheda.app.ui.theme.schedaTextButtonColors
 import com.scheda.app.file.RecoveryManager
 import com.scheda.app.file.SchedaSerializer
 import com.scheda.app.file.ShareUtil
@@ -82,6 +88,8 @@ import com.scheda.app.model.DrawingPrimitive
 import com.scheda.app.model.Layer
 import com.scheda.app.model.LineStyle
 import com.scheda.app.model.LineType
+import com.scheda.app.model.logSliderFraction
+import com.scheda.app.model.logSliderValue
 import com.scheda.app.file.RecycleBinManager
 import com.scheda.app.model.ToolType
 import com.scheda.app.viewmodel.DrawingViewModel
@@ -129,15 +137,19 @@ fun BottomToolbar(
     /** 面板按住状态（画布据此跳过单指操作，避免点工具栏空白穿透画图） */
     onPanelTouch: (Boolean) -> Unit = {},
 ) {
+    val c = LocalSchedaColors.current
     val glass = backdrop != null
-    val fg: (Color) -> Color = { c -> glassAdapt(c, glass) }
+    // 玻璃面前景色：浅色下白字压深，深色下玻璃膜本身是深色 → 原样（见 SchedaColors.onGlass）
+    val fg: (Color) -> Color = { col -> if (glass) c.onGlass(col) else col }
     Box(
         modifier = modifier
             .fillMaxWidth()
             .glassSurface(
                 backdrop = backdrop,
                 shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
-                fallback = Color(0xFF2A2A2A),
+                // 工具栏浮在白纸画布上：深色下要用近乎不透明的深色膜才压得成深玻璃
+                tint = c.glassTintPaper,
+                fallback = c.glassFallback,
             )
             .panelTouchGuard(onPanelTouch)
     ) {
@@ -175,7 +187,7 @@ fun BottomToolbar(
                                 onClick = { viewModel.setLineStyle(LineStyle(type = lt)); ltExpanded = false }
                             )
                             if (index < 2) {
-                                HorizontalDivider(thickness = 0.5.dp, color = if (glass) Color(0x22000000) else Color(0xFF3A3A3A))
+                                HorizontalDivider(thickness = 0.5.dp, color = if (glass) c.glassDivider else Color(0xFF3A3A3A))
                             }
                         }
                     }
@@ -303,7 +315,7 @@ fun BottomToolbar(
                                 onClick = { textNumExpanded = false; viewModel.setTool(tool); action() }
                             )
                             if (index < 3) {
-                                HorizontalDivider(thickness = 0.5.dp, color = if (glass) Color(0x22000000) else Color(0xFF3A3A3A))
+                                HorizontalDivider(thickness = 0.5.dp, color = if (glass) c.glassDivider else Color(0xFF3A3A3A))
                             }
                         }
                     }
@@ -406,6 +418,7 @@ private fun DarkPill(
     backdrop: com.kyant.backdrop.Backdrop? = null,
     content: @Composable () -> Unit
 ) {
+    val c = LocalSchedaColors.current
     val shape = RoundedCornerShape(16.dp)
     val brush: androidx.compose.ui.graphics.Brush = when {
         !glass -> androidx.compose.ui.graphics.SolidColor(Color(0xDD333333))
@@ -413,7 +426,7 @@ private fun DarkPill(
             listOf(Color(0xF21565C0), Color(0xD91565C0))
         )
         else -> androidx.compose.ui.graphics.Brush.verticalGradient(
-            listOf(Color(0xC7FFFFFF), Color(0x66E3F2FD))
+            listOf(c.glassPillTop, c.glassPillBottom)
         )
     }
     // 外层不裁切：选中的彩边光晕要能画到按钮外面，裁切只作用在底色层上
@@ -455,7 +468,7 @@ private fun DarkPill(
             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
             modifier = Modifier.fillMaxSize(),
             colors = ButtonDefaults.textButtonColors(
-                contentColor = if (!glass || selected) Color.White else Color(0xFF2A2A2A)
+                contentColor = if (!glass || selected) Color.White else c.textPrimary
             )
         ) {
             content()
@@ -513,6 +526,7 @@ private fun BoxScope.DarkDropdownMenu(
 
 @Composable
 private fun DarkMenuItem(label: String, selected: Boolean, onClick: () -> Unit) {
+    val c = LocalSchedaColors.current
     val bg = if (selected) Color(0xFF1565C0) else Color.Transparent
     Box(
         modifier = Modifier
@@ -523,7 +537,7 @@ private fun DarkMenuItem(label: String, selected: Boolean, onClick: () -> Unit) 
             .padding(horizontal = 16.dp),
         contentAlignment = Alignment.CenterStart
     ) {
-        Text(label, fontSize = 14.sp, color = if (selected) Color.White else Color(0xFF2A2A2A))
+        Text(label, fontSize = 14.sp, color = if (selected) Color.White else c.textPrimary)
     }
 }
 
@@ -537,6 +551,7 @@ private fun RowScope.ToolBtn(
     glass: Boolean = false,
     backdrop: com.kyant.backdrop.Backdrop? = null,
 ) {
+    val c = LocalSchedaColors.current
     val selected = viewModel.currentTool == tool
     DarkPill(onClick = {
         viewModel.setTool(tool)
@@ -548,7 +563,7 @@ private fun RowScope.ToolBtn(
     }, modifier = Modifier.weight(1f), glass = glass, selected = selected, backdrop = backdrop) {
         Text(label, fontSize = 11.sp,
             color = if (!glass) (if (selected) Color.White else Color(0xFFAAAAAA))
-                    else (if (selected) Color.White else Color(0xFF2A2A2A)),
+                    else (if (selected) Color.White else c.textPrimary),
             maxLines = 1)
     }
 }
@@ -570,6 +585,7 @@ fun LayerDialog(
     onDismiss: () -> Unit
 ) {
             GlassOverlayEffect()
+    val c = LocalSchedaColors.current
     val layers = viewModel.layers
     val activeId = viewModel.activeLayerId
     var newLayerName by remember { mutableStateOf("") }
@@ -590,8 +606,8 @@ fun LayerDialog(
             GlassOverlayEffect()
         Surface(
             shape = RoundedCornerShape(20.dp),
-            color = Color(0xE0FFFFFF),
-            border = BorderStroke(1.dp, Color(0xFF383838)),
+            color = c.surface,
+            border = BorderStroke(1.dp, c.outlineStrong),
             modifier = Modifier.width(340.dp)
         ) {
             Column(Modifier.padding(horizontal = 16.dp, vertical = 18.dp)) {
@@ -602,17 +618,17 @@ fun LayerDialog(
                         tint = Color(0xFF64B5F6)
                     )
                     Spacer(Modifier.width(8.dp))
-                    Text("图层", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Color(0xFF2A2A2A))
+                    Text("图层", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = c.textPrimary)
                     Spacer(Modifier.width(8.dp))
-                    Surface(shape = RoundedCornerShape(8.dp), color = Color(0x14000000)) {
+                    Surface(shape = RoundedCornerShape(8.dp), color = c.hairline) {
                         Text(
-                            "${layers.size}", fontSize = 11.sp, color = Color(0xFF777777),
+                            "${layers.size}", fontSize = 11.sp, color = c.textTertiary,
                             modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
                         )
                     }
                 }
                 Spacer(Modifier.height(4.dp))
-                Text("点击设为当前图层 · 长按拖动排序", fontSize = 11.sp, color = Color(0xFF777777))
+                Text("点击设为当前图层 · 长按拖动排序", fontSize = 11.sp, color = c.textTertiary)
                 Spacer(Modifier.height(12.dp))
 
                 // ── 图层列表 ──
@@ -677,7 +693,7 @@ fun LayerDialog(
                             color = when {
                                 isDragging -> Color(0x1F64B5F6)
                                 isActive -> Color(0x1A1565C0)
-                                else -> Color(0x0F000000)
+                                else -> c.hairline
                             },
                             border = when {
                                 isDragging -> BorderStroke(1.5.dp, Color(0xFF64B5F6))
@@ -701,9 +717,9 @@ fun LayerDialog(
                                         contentDescription = "显隐",
                                         modifier = Modifier.size(18.dp),
                                         tint = when {
-                                            isZero -> Color(0xFF666666)
+                                            isZero -> c.textSecondary
                                             layer.isVisible -> Color(0xFF64B5F6)
-                                            else -> Color(0xFF666666)
+                                            else -> c.textSecondary
                                         }
                                     )
                                 }
@@ -716,15 +732,15 @@ fun LayerDialog(
                                         layer.name,
                                         fontSize = 14.sp,
                                         fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal,
-                                        color = if (layer.isVisible) Color(0xFF2A2A2A) else Color(0xFF888888),
+                                        color = if (layer.isVisible) c.textPrimary else c.textTertiary,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
                                     if (isZero) {
                                         Spacer(Modifier.width(6.dp))
-                                        Surface(shape = RoundedCornerShape(4.dp), color = Color(0x1A000000)) {
+                                        Surface(shape = RoundedCornerShape(4.dp), color = c.hairline) {
                                             Text(
-                                                "底", fontSize = 9.sp, color = Color(0xFF777777),
+                                                "底", fontSize = 9.sp, color = c.textTertiary,
                                                 modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
                                             )
                                         }
@@ -750,7 +766,7 @@ fun LayerDialog(
                                     ) {
                                         Icon(
                                             Icons.Outlined.Edit, "重命名",
-                                            Modifier.size(16.dp), tint = Color(0xFFB0B0B0)
+                                            Modifier.size(16.dp), tint = c.textDisabled
                                         )
                                     }
                                 }
@@ -761,7 +777,7 @@ fun LayerDialog(
                                 ) {
                                     Icon(
                                         Icons.Outlined.ContentCopy, "复制",
-                                        Modifier.size(16.dp), tint = Color(0xFFB0B0B0)
+                                        Modifier.size(16.dp), tint = c.textDisabled
                                     )
                                 }
                                 // 删除
@@ -778,7 +794,7 @@ fun LayerDialog(
                                     // 拖拽排序手柄（仅视觉提示，长按行任意位置均可拖动）
                                     Icon(
                                         Icons.Outlined.DragHandle, null,
-                                        Modifier.size(16.dp), tint = Color(0xFF666666)
+                                        Modifier.size(16.dp), tint = c.textSecondary
                                     )
                                 } else {
                                     Spacer(Modifier.width(16.dp))
@@ -795,8 +811,8 @@ fun LayerDialog(
                     var tv by remember { mutableStateOf(TextFieldValue("")) }
                     Surface(
                         shape = RoundedCornerShape(12.dp),
-                        color = Color(0x0F000000),
-                        border = BorderStroke(1.dp, Color(0xFF404042)),
+                        color = c.hairline,
+                        border = BorderStroke(1.dp, c.outlineStrong),
                         modifier = Modifier.weight(1f).height(44.dp)
                     ) {
                         Box(
@@ -807,12 +823,12 @@ fun LayerDialog(
                                 value = tv,
                                 onValueChange = { tv = it; newLayerName = it.text },
                                 singleLine = true,
-                                textStyle = TextStyle(color = Color(0xFF2A2A2A), fontSize = 13.sp),
+                                textStyle = TextStyle(color = c.textPrimary, fontSize = 13.sp),
                                 cursorBrush = SolidColor(Color(0xFF64B5F6)),
                                 modifier = Modifier.fillMaxWidth().onFocusChanged { if (it.isFocused && tv.text.isNotEmpty()) tv = tv.copy(selection = TextRange(0, tv.text.length)) },
                                 decorationBox = { inner ->
                                     if (tv.text.isEmpty()) {
-                                        Text("新图层名称", fontSize = 13.sp, color = Color(0xFF777777))
+                                        Text("新图层名称", fontSize = 13.sp, color = c.textTertiary)
                                     }
                                     inner()
                                 }
@@ -854,10 +870,10 @@ fun LayerDialog(
                         shape = RoundedCornerShape(12.dp),
                         border = BorderStroke(
                             1.dp,
-                            if (activeId != 0) Color(0xFF4B9CD3) else Color(0xFF444444)
+                            if (activeId != 0) Color(0xFF4B9CD3) else c.textFaint
                         ),
                         colors = ButtonDefaults.outlinedButtonColors(
-                            contentColor = if (activeId != 0) Color(0xFF64B5F6) else Color(0xFF666666)
+                            contentColor = if (activeId != 0) Color(0xFF64B5F6) else c.textSecondary
                         ),
                         modifier = Modifier.weight(1f).height(42.dp)
                     ) { Text("合并到下层", fontSize = 13.sp) }
@@ -880,10 +896,10 @@ fun LayerDialog(
         LaunchedEffect(Unit) { delay(100); focusReq.requestFocus() }
         AlertDialog(
             onDismissRequest = { renameDlg = false; renameValue = ""; renameId = null },
-            containerColor = Color(0xE0FFFFFF),
+            containerColor = c.surface,
             shape = RoundedCornerShape(20.dp),
             title = {
-                Text("重命名图层", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Color(0xFF2A2A2A))
+                Text("重命名图层", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = c.textPrimary)
             },
             text = {
                 var tv by remember { mutableStateOf(TextFieldValue(renameValue, selection = TextRange(0, renameValue.length))) }
@@ -894,10 +910,10 @@ fun LayerDialog(
                     singleLine = true,
                     shape = RoundedCornerShape(12.dp),
                     colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = Color(0xFF64B5F6), unfocusedBorderColor = Color(0xFF555555),
-                        cursorColor = Color(0xFF64B5F6), focusedTextColor = Color(0xFF2A2A2A),
-                        unfocusedTextColor = Color(0xFF2A2A2A),
-                        focusedLabelColor = Color(0xFF64B5F6), unfocusedLabelColor = Color(0xFF888888)
+                        focusedBorderColor = Color(0xFF64B5F6), unfocusedBorderColor = if (c.dark) c.outline else Color(0xFF555555),
+                        cursorColor = Color(0xFF64B5F6), focusedTextColor = c.textPrimary,
+                        unfocusedTextColor = c.textPrimary,
+                        focusedLabelColor = Color(0xFF64B5F6), unfocusedLabelColor = if (c.dark) c.textTertiary else Color(0xFF888888)
                     ),
                     modifier = Modifier
                         .focusRequester(focusReq)
@@ -912,7 +928,7 @@ fun LayerDialog(
             },
             dismissButton = {
                 TextButton(onClick = { renameDlg = false; renameValue = ""; renameId = null }) {
-                    Text("取消", color = Color(0xFF777777))
+                    Text("取消", color = c.textTertiary)
                 }
             }
         )
@@ -940,8 +956,10 @@ fun ColorPickerDialog(
     onDismiss: () -> Unit
 ) {
             GlassOverlayEffect()
+    val c = LocalSchedaColors.current
     AlertDialog(
         onDismissRequest = onDismiss,
+        containerColor = schedaDialogContainer(), titleContentColor = schedaDialogTitleColor(), textContentColor = schedaDialogTextColor(),
         title = { Text("选择颜色", fontSize = 16.sp) },
         text = {
             Column {
@@ -960,7 +978,7 @@ fun ColorPickerDialog(
                                     .background(color)
                                     .border(
                                         if (color == currentColor) 3.dp else 1.dp,
-                                        if (color == currentColor) Color(0xFF1976D2) else Color(0xFF666666),
+                                        if (color == currentColor) c.accentHome else c.outline,
                                         CircleShape
                                     )
                                     .clickable { onColorSelected(color); onDismiss() }
@@ -973,7 +991,7 @@ fun ColorPickerDialog(
                 }
             }
         },
-        confirmButton = { TextButton(onClick = onDismiss) { Text("关闭") } }
+        confirmButton = { TextButton(onClick = onDismiss, colors = schedaTextButtonColors()) { Text("关闭") } }
     )
 }
 
@@ -988,21 +1006,24 @@ fun StrokeWidthDialog(
     onDismiss: () -> Unit
 ) {
             GlassOverlayEffect()
+    val c = LocalSchedaColors.current
     AlertDialog(
         onDismissRequest = onDismiss,
+        containerColor = schedaDialogContainer(), titleContentColor = schedaDialogTitleColor(), textContentColor = schedaDialogTextColor(),
         title = { Text("线宽", fontSize = 16.sp) },
         text = {
             Column {
-                Text("${currentWidth.toInt()} px", fontSize = 14.sp, color = Color(0xFF666666))
+                Text("${currentWidth.toInt()} px", fontSize = 14.sp, color = c.textSecondary)
                 Spacer(Modifier.height(8.dp))
                 Slider(
                     value = currentWidth,
                     onValueChange = onWidthChanged,
-                    valueRange = 1f..20f
+                    valueRange = 1f..20f,
+                    colors = schedaSliderColors()
                 )
             }
         },
-        confirmButton = { TextButton(onClick = onDismiss) { Text("确定") } }
+        confirmButton = { TextButton(onClick = onDismiss, colors = schedaTextButtonColors()) { Text("确定") } }
     )
 }
 
@@ -1014,7 +1035,7 @@ fun CompactSlider(
     modifier: Modifier = Modifier,
     thumbSize: Dp = 8.dp,
     trackHeight: Dp = 4.dp,
-    trackColor: Color = Color(0xFF4A4A4A),
+    trackColor: Color = Color.Unspecified,
     activeColor: Color = Color(0xFF64B5F6),
     enabled: Boolean = true,
     /**
@@ -1024,6 +1045,9 @@ fun CompactSlider(
      */
     logarithmic: Boolean = false
 ) {
+    val c = LocalSchedaColors.current
+    // 不指定轨道色时跟色板：深色下原来的深灰轨道在深底上分不清
+    val track = if (trackColor == Color.Unspecified) c.sliderTrack else trackColor
     val density = LocalDensity.current
     val thumbSizePx = with(density) { thumbSize.toPx() }
     val thumbRadiusPx = thumbSizePx / 2f
@@ -1039,14 +1063,13 @@ fun CompactSlider(
         if (widthPx <= 0f) return@BoxWithConstraints
 
         val fraction = remember(value, valueRange, logarithmic) {
-            val lo = valueRange.start
-            val hi = valueRange.endInclusive
-            when {
-                hi == lo -> 0f
-                logarithmic && lo > 0f && hi > 0f ->
-                    (kotlin.math.log10((value.coerceAtLeast(lo) / lo).toDouble()) /
-                        kotlin.math.log10((hi / lo).toDouble())).toFloat().coerceIn(0f, 1f)
-                else -> ((value - lo) / (hi - lo)).coerceIn(0f, 1f)
+            if (logarithmic) {
+                // 对数刻度走纯函数：非法区间/值安全落 0，结果收口到 0..1
+                logSliderFraction(value, valueRange)
+            } else {
+                val lo = valueRange.start
+                val hi = valueRange.endInclusive
+                if (hi == lo) 0f else ((value - lo) / (hi - lo)).coerceIn(0f, 1f)
             }
         }
         // 拇指中心：fraction=0 时左边缘贴轨道起点，fraction=1 时右边缘贴轨道终点
@@ -1056,7 +1079,7 @@ fun CompactSlider(
         Canvas(modifier = Modifier.fillMaxSize()) {
             val centerY = size.height / 2f
             drawLine(
-                color = if (enabled) trackColor else Color(0xFF2A2A2A),
+                color = if (enabled) track else Color(0xFF2A2A2A),
                 start = Offset(thumbRadiusPx, centerY),
                 end = Offset(size.width - thumbRadiusPx, centerY),
                 strokeWidth = trackHeightPx,
@@ -1131,9 +1154,9 @@ private fun updateSliderValue(
     val fraction = ((x - thumbSizePx / 2f) / (widthPx - thumbSizePx)).coerceIn(0f, 1f)
     val lo = valueRange.start
     val hi = valueRange.endInclusive
-    val newValue = if (logarithmic && lo > 0f && hi > 0f) {
-        val logSpan = kotlin.math.log10((hi / lo).toDouble())
-        (lo * Math.pow(10.0, fraction * logSpan)).toFloat()
+    val newValue = if (logarithmic) {
+        // 与 fraction 同一套对数换算（纯函数）：lo * 10^(fraction * log10(hi/lo))，结果收口到区间内
+        logSliderValue(fraction, valueRange)
     } else {
         lo + fraction * (hi - lo)
     }
@@ -1157,56 +1180,57 @@ fun ArrayDialog(
             GlassOverlayEffect()
     Dialog(onDismissRequest = onDismiss) {
             GlassOverlayEffect()
-        Surface(shape = RoundedCornerShape(16.dp), color = Color(0xE0FFFFFF), modifier = Modifier.width(300.dp)) {
+        val c = LocalSchedaColors.current
+        Surface(shape = RoundedCornerShape(16.dp), color = c.surface, modifier = Modifier.width(300.dp)) {
             Column(Modifier.padding(16.dp)) {
-                Text("阵列", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Color(0xFF2A2A2A))
+                Text("阵列", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = c.textPrimary)
                 Spacer(Modifier.height(12.dp))
                 // Row count stepper
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                    Text("行数", fontSize = 13.sp, color = Color(0xFF666666), modifier = Modifier.width(60.dp))
+                    Text("行数", fontSize = 13.sp, color = c.textSecondary, modifier = Modifier.width(60.dp))
                     IconButton(onClick = { onRowsChange(maxOf(1, rows - 1)) }, modifier = Modifier.size(28.dp)) {
-                        Text("−", fontSize = 16.sp, color = Color(0xFF2A2A2A))
+                        Text("−", fontSize = 16.sp, color = c.textPrimary)
                     }
-                    Text("$rows", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Color(0xFF2A2A2A), modifier = Modifier.width(30.dp), textAlign = TextAlign.Center)
+                    Text("$rows", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = c.textPrimary, modifier = Modifier.width(30.dp), textAlign = TextAlign.Center)
                     IconButton(onClick = { onRowsChange(rows + 1) }, modifier = Modifier.size(28.dp)) {
-                        Text("+", fontSize = 16.sp, color = Color(0xFF2A2A2A))
+                        Text("+", fontSize = 16.sp, color = c.textPrimary)
                     }
                 }
                 Spacer(Modifier.height(8.dp))
                 // Column count stepper
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                    Text("列数", fontSize = 13.sp, color = Color(0xFF666666), modifier = Modifier.width(60.dp))
+                    Text("列数", fontSize = 13.sp, color = c.textSecondary, modifier = Modifier.width(60.dp))
                     IconButton(onClick = { onColsChange(maxOf(1, cols - 1)) }, modifier = Modifier.size(28.dp)) {
-                        Text("−", fontSize = 16.sp, color = Color(0xFF2A2A2A))
+                        Text("−", fontSize = 16.sp, color = c.textPrimary)
                     }
-                    Text("$cols", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Color(0xFF2A2A2A), modifier = Modifier.width(30.dp), textAlign = TextAlign.Center)
+                    Text("$cols", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = c.textPrimary, modifier = Modifier.width(30.dp), textAlign = TextAlign.Center)
                     IconButton(onClick = { onColsChange(cols + 1) }, modifier = Modifier.size(28.dp)) {
-                        Text("+", fontSize = 16.sp, color = Color(0xFF2A2A2A))
+                        Text("+", fontSize = 16.sp, color = c.textPrimary)
                     }
                 }
                 Spacer(Modifier.height(12.dp))
                 // Column gap slider
-                Text("列间距", fontSize = 12.sp, color = Color(0xFF666666))
+                Text("列间距", fontSize = 12.sp, color = c.textSecondary)
                 Spacer(Modifier.height(4.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     CompactSlider(value = gapX, onValueChange = onGapXChange, valueRange = 0f..400f,
                         modifier = Modifier.weight(1f).height(24.dp), thumbSize = 10.dp, trackHeight = 8.dp)
                     Spacer(Modifier.width(8.dp))
-                    Text("${gapX.toInt()}", fontSize = 12.sp, color = Color(0xFF2A2A2A), modifier = Modifier.width(32.dp), textAlign = TextAlign.End)
+                    Text("${gapX.toInt()}", fontSize = 12.sp, color = c.textPrimary, modifier = Modifier.width(32.dp), textAlign = TextAlign.End)
                 }
                 Spacer(Modifier.height(8.dp))
                 // Row gap slider
-                Text("行间距", fontSize = 12.sp, color = Color(0xFF666666))
+                Text("行间距", fontSize = 12.sp, color = c.textSecondary)
                 Spacer(Modifier.height(4.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     CompactSlider(value = gapY, onValueChange = onGapYChange, valueRange = 0f..400f,
                         modifier = Modifier.weight(1f).height(24.dp), thumbSize = 10.dp, trackHeight = 8.dp)
                     Spacer(Modifier.width(8.dp))
-                    Text("${gapY.toInt()}", fontSize = 12.sp, color = Color(0xFF2A2A2A), modifier = Modifier.width(32.dp), textAlign = TextAlign.End)
+                    Text("${gapY.toInt()}", fontSize = 12.sp, color = c.textPrimary, modifier = Modifier.width(32.dp), textAlign = TextAlign.End)
                 }
                 Spacer(Modifier.height(16.dp))
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                    TextButton(onClick = onDismiss) { Text("取消", color = Color(0xFF888888)) }
+                    TextButton(onClick = onDismiss) { Text("取消", color = c.textTertiary) }
                     Spacer(Modifier.width(8.dp))
                     TextButton(onClick = onConfirm) { Text("确定", color = Color(0xFF64B5F6), fontWeight = FontWeight.Bold) }
                 }

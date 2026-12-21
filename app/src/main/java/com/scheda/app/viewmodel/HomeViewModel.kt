@@ -3,12 +3,16 @@ package com.scheda.app.viewmodel
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
 import com.scheda.app.file.PendingWrites
 import com.scheda.app.file.RecycleBinManager
 import com.scheda.app.file.ShareSelection
 import com.scheda.app.file.ShareUtil
 import com.scheda.app.file.SchedaSerializer
 import com.scheda.app.file.StorageManager
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 /**
@@ -48,6 +52,9 @@ class HomeViewModel(
 
     private val _err = mutableStateOf<String?>(null)
     val err: String? get() = _err.value
+    /** 文件操作串行/重复点击防护（delete/move 走挂起等待，避免双击并发执行） */
+    private val _fileOpBusy = mutableStateOf(false)
+    val fileBusy: Boolean get() = _fileOpBusy.value
 
     private val _title = mutableStateOf("")
     val title: String get() = _title.value
@@ -143,11 +150,43 @@ class HomeViewModel(
         return ok
     }
 
-    /** 删除 → 移入回收站 */
-    fun delete(item: Item): Boolean {
-        PendingWrites.awaitBlocking()   // 后台写盘未完成时稍等，避免与回收站移动竞争（2026-10-14）
-        return recycleBin.moveToRecycle(item.file).also {
-            if (it) { _sel.remove(item.file); refresh() }
+    /**
+     * 删除/移动文件前挂起等待后台写盘结束（2026-12-21）。
+     * 不再主线程阻塞（旧实现最多冻 2 秒且超时后照常操作，导致旧保存任务在原路径"幽灵复活"）；
+     * 只有确认写盘全部结束才执行文件操作，超时则拒绝并提示稍后重试。
+     */
+    private suspend fun waitWritesBeforeFileOp(): Boolean {
+        val result = PendingWrites.awaitAllWrites(timeoutMs = 30_000)
+        if (result == PendingWrites.AllWritesResult.TIMEOUT) {
+            _err.value = "后台保存尚未完成，请稍后重试"
+            return false
+        }
+        return true
+    }
+
+    private fun beginFileOp(): Boolean {
+        if (_fileOpBusy.value) return false
+        _fileOpBusy.value = true
+        return true
+    }
+
+    private fun endFileOp() { _fileOpBusy.value = false }
+
+    /**
+     * 删除 → 移入回收站。
+     * 2026-12-21：在 viewModelScope 挂起执行（不阻塞主线程，也不随 HomeScreen 离开组合被取消）；
+     * 只有确认后台写盘全部结束才执行文件移动，超时拒绝，避免旧保存任务在原路径“幽灵复活”。
+     */
+    fun delete(item: Item) {
+        if (!beginFileOp()) return
+        viewModelScope.launch {
+            try {
+                if (!waitWritesBeforeFileOp()) return@launch
+                val ok = withContext(Dispatchers.IO) { recycleBin.moveToRecycle(item.file) }
+                if (ok) { _sel.remove(item.file); refresh() }
+            } finally {
+                endFileOp()
+            }
         }
     }
 
@@ -161,12 +200,20 @@ class HomeViewModel(
     fun isSel(item: Item) = _sel.contains(item.file)
     fun clearSel() { _sel.clear() }
 
-    /** 选中批量删除 → 移入回收站 */
+    /** 选中批量删除 → 移入回收站（viewModelScope 内挂起执行，不随 HomeScreen 销毁取消） */
     fun deleteSel() {
-        PendingWrites.awaitBlocking()   // 同上（2026-10-14）
-        for (f in _sel.toList()) { recycleBin.moveToRecycle(f) }
-        _sel.clear()
-        refresh()
+        if (!beginFileOp()) return
+        viewModelScope.launch {
+            try {
+                if (!waitWritesBeforeFileOp()) return@launch
+                val targets = _sel.toList()
+                withContext(Dispatchers.IO) { for (f in targets) { recycleBin.moveToRecycle(f) } }
+                _sel.clear()
+                refresh()
+            } finally {
+                endFileOp()
+            }
+        }
     }
 
     fun doShare() {
@@ -192,28 +239,43 @@ class HomeViewModel(
         }
     }
 
-    /** 将选中的文件/文件夹移动到目标目录 */
-    fun moveItems(targetDir: File): Boolean {
-        PendingWrites.awaitBlocking()   // 同上（2026-10-14）
+    /** 将选中的文件/文件夹移动到目标目录（viewModelScope 内挂起执行，结束后回调结果） */
+    fun moveItems(targetDir: File, onFinished: (Boolean) -> Unit = {}) {
         val fl = _sel.toList()
-        if (fl.isEmpty()) return false
-        try {
-            for (f in fl) {
-                val dest = File(targetDir, f.name)
-                if (!f.renameTo(dest)) {
-                    _err.value = "移动 ${f.name} 失败"
-                    refresh()
-                    return false
+        if (fl.isEmpty()) { onFinished(false); return }
+        if (!beginFileOp()) { onFinished(false); return }
+        viewModelScope.launch {
+            var moved = false
+            try {
+                if (!waitWritesBeforeFileOp()) return@launch
+                val (ok, error) = withContext(Dispatchers.IO) {
+                    try {
+                        for (f in fl) {
+                            val dest = File(targetDir, f.name)
+                            // 移动前清掉旧路径对应的打开缓存（目标路径的缓存按路径 hash，不会命中旧项）
+                            storageManager.openCache.invalidateFor(f)
+                            if (!f.renameTo(dest)) {
+                                return@withContext false to "移动 ${f.name} 失败"
+                            }
+                        }
+                        true to null
+                    } catch (e: Exception) {
+                        false to "移动失败: ${e.message}"
+                    }
                 }
+                if (!ok) {
+                    error?.let { _err.value = it }
+                    refresh()
+                    return@launch
+                }
+                _sel.clear()
+                _share.value = false
+                refresh()
+                moved = true
+            } finally {
+                endFileOp()
+                onFinished(moved)
             }
-            _sel.clear()
-            _share.value = false
-            refresh()
-            return true
-        } catch (e: Exception) {
-            _err.value = "移动失败: ${e.message}"
-            refresh()
-            return false
         }
     }
 
