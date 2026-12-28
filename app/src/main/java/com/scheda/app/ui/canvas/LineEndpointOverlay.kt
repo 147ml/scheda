@@ -123,7 +123,8 @@ fun LineEndpointOverlay(
         // 用该档的**代表**间距建池（2^n），而不是每帧的精确值：同一档内结果一致，避免重建后吸附点漂移。
         val representativeGap = if (gapBucket == 0) 0f else
             Math.pow(2.0, gapBucket.toDouble()).toFloat()
-        LineSnap.buildPool(snapPool, representativeGap)
+        // 完整吸附池：与 ArcEditOverlay 共用，含圆弧端点/圆心/弧身
+        LineSnap.buildSnapPool(snapPool, representativeGap)
     }
 
     val thresholds = rememberUpdatedState(
@@ -227,10 +228,9 @@ fun LineEndpointOverlay(
                 val probeY = rawY + offsetY
 
                 val th = thresholds.value
-                val (segs, circles) = pool
                 val hit = if (axisLocked) null else LineSnap.snap(
                     px = probeX, py = probeY,
-                    segments = segs, circles = circles,
+                    pool = pool,
                     vertexEnter = th[0], vertexExit = th[1],
                     edgeEnter = th[2], edgeExit = th[3],
                     prevKey = prevKey

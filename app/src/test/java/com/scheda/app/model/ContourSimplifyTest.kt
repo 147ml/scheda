@@ -441,6 +441,27 @@ class ContourSimplifyTest {
         assertFalse(isUnionMergeablePrimitive(shortRingFill))
     }
 
+    @Test
+    fun polylinePrimitiveIsMergeableOnlyWhenClosedWithAtLeastThreeVertices() {
+        val square = listOf(
+            Point2D(0f, 0f), Point2D(40f, 0f), Point2D(40f, 30f), Point2D(0f, 30f)
+        )
+        val closed4 = DrawingPrimitive.PolylinePrimitive(
+            vertices = square, isClosed = true, color = Color.Black, strokeWidth = 2f
+        )
+        val closed3 = closed4.copy(vertices = square.take(3))
+        val open4 = closed4.copy(isClosed = false)
+        val open3 = closed4.copy(vertices = square.take(3), isClosed = false)
+        // isClosed=true 但顶点不足 3 个（无法构成闭合轮廓）→ 不可合并
+        val closed2 = closed4.copy(vertices = square.take(2), isClosed = true)
+        assertTrue(isUnionMergeablePrimitive(closed4))
+        assertTrue(isUnionMergeablePrimitive(closed3))
+        assertFalse(isUnionMergeablePrimitive(open4))
+        assertFalse(isUnionMergeablePrimitive(open3))
+        assertFalse(isUnionMergeablePrimitive(closed2))
+        assertFalse(isUnionMergeablePrimitive(null))
+    }
+
     /** 按 DxfReader 的文本格式拼一个最小 DXF（仅 ENTITIES 段）。 */
     private fun dxfBody(entity: String): String = """
         0
@@ -456,7 +477,7 @@ class ContourSimplifyTest {
 
     @Test
     fun dxfImportedClosedShapesAreRecognizedAsMergeable() {
-        // 1) 带闭合标志的 LWPOLYLINE → FreehandPath(isClosed=true)
+        // 1) 带闭合标志的 LWPOLYLINE → PolylinePrimitive(isClosed=true)
         val closedLw = dxfBody(
             """
             0
@@ -485,12 +506,12 @@ class ContourSimplifyTest {
             10
             """
         )
-        val p1 = DxfReader.parse(closedLw).single() as DrawingPrimitive.FreehandPath
+        val p1 = DxfReader.parse(closedLw).single() as DrawingPrimitive.PolylinePrimitive
         assertTrue(p1.isClosed)
-        assertTrue(isClosedFreehandPath(p1))
+        assertEquals(4, p1.vertices.size)
         assertTrue(isUnionMergeablePrimitive(p1))
 
-        // 2) 未置闭合标志但首尾点重复的 DXF 折线 → 按几何收口识别为闭合
+        // 2) 未置闭合标志但首尾点重复的 DXF 多段线 → 导入规范化去重末点并置 isClosed=true
         val repeatedEnd = dxfBody(
             """
             0
@@ -523,12 +544,12 @@ class ContourSimplifyTest {
             0
             """
         )
-        val p2 = DxfReader.parse(repeatedEnd).single() as DrawingPrimitive.FreehandPath
-        assertFalse(p2.isClosed)
-        assertTrue(isClosedFreehandPath(p2))
+        val p2 = DxfReader.parse(repeatedEnd).single() as DrawingPrimitive.PolylinePrimitive
+        assertTrue(p2.isClosed)
+        assertEquals(4, p2.vertices.size)
         assertTrue(isUnionMergeablePrimitive(p2))
 
-        // 3) 满圆 ARC（首尾点重合的开放 FreehandPath）→ 闭合图形
+        // 3) 满圆 ARC（0→360）→ 折算 CirclePrimitive，仍是可合并的闭合图形
         val fullArc = dxfBody(
             """
             0
@@ -547,9 +568,9 @@ class ContourSimplifyTest {
             360
             """
         )
-        val p3 = DxfReader.parse(fullArc).single() as DrawingPrimitive.FreehandPath
-        assertFalse(p3.isClosed)
-        assertTrue(isClosedFreehandPath(p3))
+        val p3 = DxfReader.parse(fullArc).single() as DrawingPrimitive.CirclePrimitive
+        assertEquals(30f, p3.radiusX, 1e-4f)
+        assertEquals(30f, p3.radiusY, 1e-4f)
         assertTrue(isUnionMergeablePrimitive(p3))
 
         // 4) DXF 圆 → CirclePrimitive 仍可合并

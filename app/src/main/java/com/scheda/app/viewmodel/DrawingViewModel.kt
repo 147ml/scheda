@@ -64,6 +64,8 @@ class DrawingViewModel(
     companion object {
         private const val PREFS_SESSION = "scheda_session"
         private const val KEY_TOOL = "tool"
+        /** 多段线细擦：原子段端点合并容差下界（世界单位，避免圆弧重建误差留下微缝）。 */
+        private const val POLYLINE_ERASE_EPS = 1e-2f
         private const val KEY_COLOR = "color"
         private const val KEY_STROKE = "stroke_width"
         private const val KEY_LINE_TYPE = "line_type"
@@ -91,6 +93,8 @@ class DrawingViewModel(
         private const val KEY_FINE_ERASE = "fine_erase"
         private const val KEY_RECT_SQUARE = "rect_square"
         private const val KEY_CIRCLE_MODE = "circle_mode"
+        private const val KEY_CIRCLE_ARC_MODE = "circle_arc_mode"
+        private const val KEY_POLYLINE_MODE = "polyline_mode"
         private const val KEY_LINE_SNAP = "line_snap"
         private const val KEY_NUM_HORIZONTAL = "num_horizontal_only"
         private const val KEY_NUM_CIRCLED = "num_circled"
@@ -103,6 +107,9 @@ class DrawingViewModel(
         private const val KEY_NARR_VERTICAL = "num_array_vertical" // 旧版竖向标记（仅兼容读取）
         private const val KEY_NARR_ROTATION = "num_array_rotation"
         private const val KEY_NARR_CIRCLED = "num_array_circled"
+        private const val KEY_OFFSET_DIST = "offset_dist"
+        /** 「连成多段线」端点配对容差（屏幕 dp，按 canvasScale 折算世界单位）。 */
+        private const val JOIN_ENDPOINTS_TOLERANCE_DP = 11f
         const val MAX_UNDO_HISTORY = 30
         /** 自动保存防抖窗口：合并拖滑条产生的连续触发 */
         private const val SAVE_DEBOUNCE_MS = 250L
@@ -138,6 +145,23 @@ class DrawingViewModel(
     val trimExtendPreview: TrimExtendPreview? get() = _trimExtendPreview.value
     /** 手指当前落点（命令态）；抬手时按它执行 */
     private var trimExtendPoint: Point2D? = null
+    /** TR/EX 边界池缓存：进入命令态时构建一次，成功执行后失效（只含可见层，ownerIndex = _primitives 下标） */
+    private var trimExtendBoundaryCache: List<TrimGeometry.CutCurve>? = null
+    /** 边界池坐标 AABB 绝对值最大值算出的世界容差（与缓存同生命周期） */
+    private var trimExtendBoundaryEps: Float = 1e-3f
+
+    // ─── OFFSET（偏移）命令态：选中可偏移对象 → 按「偏移」→ 点一侧 → 生成平行/同心副本（源保留，可连续）──
+    private val _offsetMode = mutableStateOf(false)
+    val offsetMode: Boolean get() = _offsetMode.value
+    private val _offsetDistance = mutableFloatStateOf(100f)
+    val offsetDistance: Float get() = _offsetDistance.value
+    /** 命令态预览副本（世界坐标新图元；无命中/无解为 null） */
+    private val _offsetPreview = mutableStateOf<DrawingPrimitive?>(null)
+    val offsetPreview: DrawingPrimitive? get() = _offsetPreview.value
+    /** 手指当前落点（命令态） */
+    private var offsetPoint: Point2D? = null
+    /** 最近一次命中的可偏移目标下标（-1=未命中）；用于提交失败时区分「没点到」与「距离过大」 */
+    private var offsetHitIndex: Int = -1
 
     // ─── S（拉伸）命令态：选中对象 → 按 S → 画框（窗口）→ 拖框内顶点 ───
     private val _stretchStage = mutableStateOf<StretchStage?>(null)
@@ -281,6 +305,7 @@ class DrawingViewModel(
 
     /** 进入图片管理模式：与图元选择互斥——先清掉已有选择，避免选择框/端点球和图片框同屏 */
     private fun beginImageManage() {
+        if (_offsetMode.value) cancelOffsetMode()
         if (_selection.value.selectedIndices.isNotEmpty()) clearSelection()
         _imageManageActive.value = true
     }
@@ -549,14 +574,12 @@ class DrawingViewModel(
         }
         val layerPool = h.layerPool.map { serializer.serializableToLayer(it) }
         val blockDefPool = h.blockDefPool.map { serializer.serializableToBlockDef(it) }
-        // 池条目不携带位图数据（增量格式）：按 id 从 imageData（已删除的图）或文档 images（现存图）回填
-        val liveImageData = liveImages.associate { it.id to it.data }
+        // 池条目不携带位图数据（增量格式）：按 id 从 imageData（已删除的图）或文档 images（现存图）回填；
+        // 旧文件池条目缺 name/visible 字段（name=null）→ resolveUndoImagePool 内先 normalized 补正再 copy
         @Suppress("UNCHECKED_CAST")
-        val imagePool: List<ReferenceImage> = (h.imagePool as List<ReferenceImage?>).mapNotNull { img ->
-            if (img == null) null // Gson 不校验泛型：JSON 数组里的 null 条目直接跳过
-            else if (img.data.isNotEmpty()) img // 旧版格式：条目自带数据
-            else img.copy(data = h.imageData?.get(img.id) ?: liveImageData[img.id] ?: "")
-        }
+        val imagePool: List<ReferenceImage> = resolveUndoImagePool(
+            h.imagePool as List<ReferenceImage?>, h.imageData, liveImages
+        )
         return h.snapshots.map { s ->
             UndoSnapshot(
                 primitives = s.primitiveRefs.mapNotNull { primPool.getOrNull(it) },
@@ -611,7 +634,8 @@ class DrawingViewModel(
     private val undoHistory = mutableListOf<UndoSnapshot>()
     private val redoHistory = mutableListOf<UndoSnapshot>()
     private val _canUndo = mutableStateOf(false)
-    val canUndo: Boolean get() = _canUndo.value
+    /** 多段线草稿期顶栏撤销 = 退一点，因此草稿有点时也允许点击（vm.undo 内部早退）。 */
+    val canUndo: Boolean get() = _canUndo.value || (_polylineDraftSize.intValue > 0)
     private val _canRedo = mutableStateOf(false)
     val canRedo: Boolean get() = _canRedo.value
 
@@ -685,14 +709,604 @@ class DrawingViewModel(
     val rectangleSquareMode: Boolean get() = _rectangleSquareMode.value
     private val _circleCircleMode = mutableStateOf(false)
     val circleCircleMode: Boolean get() = _circleCircleMode.value
+    private val _circleArcMode = mutableStateOf(false)
+    val circleArcMode: Boolean get() = _circleArcMode.value
     private val _lineSnapMode = mutableStateOf(false)
     val lineSnapMode: Boolean get() = _lineSnapMode.value
 
     fun toggleRectangleSquareMode() { _rectangleSquareMode.value = !_rectangleSquareMode.value }
-    fun toggleCircleCircleMode() { _circleCircleMode.value = !_circleCircleMode.value }
+    fun toggleCircleCircleMode() {
+        _circleCircleMode.value = !_circleCircleMode.value
+        // 与圆弧模式互斥：开启正圆时关闭圆弧子模式并清草稿/状态
+        if (_circleCircleMode.value && _circleArcMode.value) {
+            _circleArcMode.value = false
+            clearCircleArcDraft()
+            circleArcStage = CircleArcStage.IDLE
+            val pe = _pendingEdit.value
+            if (pe.isActive() && pe.primitive is DrawingPrimitive.ArcPrimitive) cancelPendingEdit()
+            saveSettings()
+        }
+    }
+    fun toggleCircleArcMode() {
+        _circleArcMode.value = !_circleArcMode.value
+        if (_circleArcMode.value) {
+            // 与正圆互斥：圆弧模式只画正圆弧
+            _circleCircleMode.value = false
+            clearCircleArcDraft()
+            circleArcStage = if (_currentTool.value == ToolType.CIRCLE) CircleArcStage.ARMED else CircleArcStage.IDLE
+        } else {
+            clearCircleArcDraft()
+            circleArcStage = CircleArcStage.IDLE
+            val pe = _pendingEdit.value
+            if (pe.isActive() && pe.primitive is DrawingPrimitive.ArcPrimitive) cancelPendingEdit()
+        }
+        saveSettings()
+    }
     fun toggleLineSnapMode() { _lineSnapMode.value = !_lineSnapMode.value }
 
+    // ─── 多段线创建/顶点编辑────────────────
+    private val _polylineMode = mutableStateOf(false)
+    val polylineMode: Boolean get() = _polylineMode.value
+
+    private val _polylineDraftVisual = mutableStateOf<PolylineDraftVisual?>(null)
+    val polylineDraftVisual: PolylineDraftVisual? get() = _polylineDraftVisual.value
+    private val _polylineDraftSize = mutableIntStateOf(0)
+    val polylineDraftSize: Int get() = _polylineDraftSize.intValue
+    val polylineCloseHot: Boolean get() = _polylineDraftVisual.value?.closeHot == true
+
+    // 草稿全部不持久化（世界坐标；不进 _primitives、不压 undo、不置 hasUnsavedChanges）
+    private val polylineDraft = mutableListOf<Point2D>()
+    private var polylineCursor: Point2D? = null
+    private var polylineDown: Point2D? = null
+    /** 首笔按下期间暂存的已解析首点（用于首笔拖动橡皮筋预览/顶点细点）。 */
+    private var polylineFirstResolved: Point2D? = null
+    private var polylineGestureActive: Boolean = false
+    private var polylineSnap: SnapResult? = null
+    private var polylineSnapKey: String? = null
+    private var polylineCloseHotState: Boolean = false
+    private var polylineLastCommitAt: Long = 0L
+    private var polylineLastCommitPoint: Point2D? = null
+    private var polylineSnapPool: SnapPool? = null
+    private var polylineSnapBucket: Int = Int.MIN_VALUE
+
+    // 顶点编辑态（SELECT 单选多段线）
+    private val _selectedPolylineVertex = mutableStateOf<Int?>(null)
+    val selectedPolylineVertex: Int? get() = _selectedPolylineVertex.value
+    private var polylineHandleUndoPushed: Boolean = false
+
+    /** 当前单选的多段线（无选区/非多段线/多选时 null）；含弧多段线同样开放顶点编辑。 */
+    val singleSelectedEditablePolyline: DrawingPrimitive.PolylinePrimitive?
+        get() {
+            val idx = _selection.value.selectedIndices.singleOrNull() ?: return null
+            return _primitives.getOrNull(idx) as? DrawingPrimitive.PolylinePrimitive
+        }
+
+    fun togglePolylineMode() {
+        _polylineMode.value = !_polylineMode.value
+        syncPolylineToolState()
+        saveSettings()
+    }
+
+    private fun polylineDensity(): Float = appContext.resources.displayMetrics.density
+
+    private fun polylineThresholdsNow(): PolylineDraftRules.Thresholds =
+        PolylineDraftRules.thresholds(_canvasScale.value, polylineDensity())
+
+    private fun polylineGapBucketFor(scale: Float): Int {
+        val cs = scale.coerceAtLeast(CANVAS_SCALE_MIN)
+        val d = polylineDensity()
+        val worldGap = if (d.isFinite() && d > 0f) 6f * d / cs else 0f
+        return if (worldGap <= 0f) 0 else Math.floor(kotlin.math.log2(worldGap.toDouble())).toInt()
+    }
+
+    private fun ensurePolylineSnapPool() {
+        if (polylineSnapPool != null) return
+        val bucket = polylineGapBucketFor(_canvasScale.value)
+        val representativeGap = if (bucket == 0) 0f else Math.pow(2.0, bucket.toDouble()).toFloat()
+        val visible = _primitives.filter { isEditLayerVisible(it.layerId) }
+        polylineSnapPool = LineSnap.buildSnapPool(visible, representativeGap)
+        polylineSnapBucket = bucket
+    }
+
+    private fun clearPolylineSnapPool() {
+        polylineSnapPool = null
+        polylineSnapBucket = Int.MIN_VALUE
+    }
+
+    private fun clearPolylineGestureState() {
+        polylineCursor = null
+        polylineDown = null
+        polylineFirstResolved = null
+        polylineGestureActive = false
+        polylineSnap = null
+        polylineSnapKey = null
+        polylineCloseHotState = false
+    }
+
+    private fun clearPolylineDraftInternal(clearPool: Boolean = true) {
+        polylineDraft.clear()
+        clearPolylineGestureState()
+        polylineLastCommitAt = 0L
+        polylineLastCommitPoint = null
+        if (clearPool) clearPolylineSnapPool()
+        if (_currentPrimitive.value is DrawingPrimitive.PolylinePrimitive) _currentPrimitive.value = null
+        _polylineDraftSize.intValue = 0
+        _polylineDraftVisual.value = null
+    }
+
+    /** 清空草稿 + 吸附池 + 预览（切工具/文档变更/完成/取消）。 */
+    private fun clearPolylineDraft() = clearPolylineDraftInternal(clearPool = true)
+
+    /** 按当前工具/多段线开关同步创建态并清草稿（沿用圆弧模式口径）。 */
+    private fun syncPolylineToolState() {
+        clearPolylineDraft()
+    }
+
+    /** 刷新草稿预览（_currentPrimitive 0.6 开放折线）与只读草稿视觉（细点/吸附环/闭合环）。 */
+    private fun refreshPolylinePreview() {
+        _polylineDraftSize.intValue = polylineDraft.size
+        val firstAnchor = if (polylineDraft.isEmpty() && polylineGestureActive) polylineFirstResolved else null
+        val visualPoints: List<Point2D> = if (firstAnchor != null) listOf(firstAnchor) else polylineDraft.toList()
+        val cursorVisual = polylineCursor
+        _polylineDraftVisual.value = if (visualPoints.isNotEmpty() || cursorVisual != null) {
+            PolylineDraftVisual(
+                points = visualPoints,
+                cursor = cursorVisual,
+                snap = polylineSnap,
+                closeHot = polylineCloseHotState
+            )
+        } else null
+
+        if (!_polylineMode.value || _currentTool.value != ToolType.LINE) {
+            if (_currentPrimitive.value is DrawingPrimitive.PolylinePrimitive) _currentPrimitive.value = null
+            return
+        }
+        val previewPoints = ArrayList<Point2D>(visualPoints.size + 1)
+        previewPoints.addAll(visualPoints)
+        // 闭合热区时不把首点再追加成末点，避免预览提前画出 last→first 闭合线
+        val cursorForPreview = if (polylineCloseHotState && cursorVisual == visualPoints.firstOrNull()) null else cursorVisual
+        if (cursorForPreview != null &&
+            (previewPoints.isEmpty() || PolylineDraftRules.distance(previewPoints.last(), cursorForPreview) > 0.01f)
+        ) {
+            previewPoints.add(cursorForPreview)
+        }
+        if (previewPoints.size < 2) {
+            if (_currentPrimitive.value is DrawingPrimitive.PolylinePrimitive) _currentPrimitive.value = null
+            return
+        }
+        _currentPrimitive.value = DrawingPrimitive.PolylinePrimitive(
+            vertices = previewPoints,
+            bulges = emptyList(),
+            isClosed = false,
+            color = _currentColor.value,
+            strokeWidth = _currentStrokeWidth.value,
+            layerId = _activeLayerId.value,
+            lineStyle = _currentLineStyle.value,
+            lineScaleFactor = 1f
+        )
+    }
+
+    /**
+     * 候选点解析：闭合优先于轴锁，轴锁优先于吸附，吸附优先于 raw；
+     * 阈值每帧按当前 canvasScale 现算，吸附池按草稿首个按下懒建一次。
+     */
+    private fun resolvePolylineCandidate(
+        raw: Point2D,
+        allowAxisLock: Boolean,
+        allowClose: Boolean
+    ): Point2D = resolvePolylineCandidateInternal(
+        raw = raw,
+        draftFirst = polylineDraft.firstOrNull(),
+        draftSize = polylineDraft.size,
+        lastDraft = polylineDraft.lastOrNull(),
+        allowAxisLock = allowAxisLock,
+        allowClose = allowClose
+    )
+
+    private fun resolveSecondPolylinePoint(raw: Point2D, first: Point2D): Point2D =
+        resolvePolylineCandidateInternal(
+            raw = raw,
+            draftFirst = first,
+            draftSize = 1,
+            lastDraft = first,
+            allowAxisLock = true,
+            allowClose = false
+        )
+
+    private fun resolvePolylineCandidateInternal(
+        raw: Point2D,
+        draftFirst: Point2D?,
+        draftSize: Int,
+        lastDraft: Point2D?,
+        allowAxisLock: Boolean,
+        allowClose: Boolean
+    ): Point2D {
+        val th = polylineThresholdsNow()
+        val axis = allowAxisLock && _lineSnapMode.value
+        val effectiveSize = if (allowClose) draftSize else minOf(draftSize, 2)
+        // 第一遍不带吸附：先判闭合/轴锁是否抢占（闭合优先、轴锁与吸附互斥）
+        val pre = PolylineDraftRules.resolveCandidate(
+            raw = raw,
+            draftFirst = draftFirst,
+            draftSize = effectiveSize,
+            lastDraft = lastDraft,
+            axisLock = axis,
+            snapHit = null,
+            thresholds = th
+        )
+        if (pre.closeHot || pre.axisLocked) {
+            polylineCloseHotState = pre.closeHot
+            polylineSnap = null
+            polylineSnapKey = null
+            return pre.point
+        }
+        ensurePolylineSnapPool()
+        val pool = polylineSnapPool ?: SnapPool()
+        val hit = LineSnap.snap(
+            raw.x, raw.y, pool,
+            th.vertexEnter, th.vertexExit, th.edgeEnter, th.edgeExit,
+            polylineSnapKey
+        )
+        val resolved = PolylineDraftRules.resolveCandidate(
+            raw = raw,
+            draftFirst = draftFirst,
+            draftSize = effectiveSize,
+            lastDraft = lastDraft,
+            axisLock = false,
+            snapHit = hit,
+            thresholds = th
+        )
+        polylineSnap = resolved.snap
+        polylineSnapKey = hit?.key
+        polylineCloseHotState = resolved.closeHot
+        return resolved.point
+    }
+
+    private fun startPolylinePrimitive(start: Point2D) {
+        polylineGestureActive = true
+        polylineDown = start
+        ensurePolylineSnapPool()
+        val first = polylineDraft.isEmpty()
+        val candidate = resolvePolylineCandidate(start, allowAxisLock = !first, allowClose = true)
+        polylineCursor = candidate
+        polylineFirstResolved = if (first) candidate else null
+        refreshPolylinePreview()
+    }
+
+    private fun updatePolylinePrimitive(point: Point2D) {
+        if (!polylineGestureActive) return
+        if (polylineDraft.isEmpty()) {
+            // 首笔按下拖动：橡皮筋候选按「第二顶点」口径解析（以首点为轴锁/吸附起点），
+            // 与抬手 commit 的 resolveSecondPolylinePoint 保持同一预览/提交结果。
+            val anchor = polylineFirstResolved ?: polylineDown
+            if (anchor != null) {
+                polylineCursor = resolvePolylineCandidateInternal(
+                    raw = point,
+                    draftFirst = anchor,
+                    draftSize = 1,
+                    lastDraft = anchor,
+                    allowAxisLock = true,
+                    allowClose = false
+                )
+                refreshPolylinePreview()
+                return
+            }
+        }
+        polylineCursor = resolvePolylineCandidate(
+            point,
+            allowAxisLock = polylineDraft.isNotEmpty(),
+            allowClose = true
+        )
+        refreshPolylinePreview()
+    }
+
+    /** 抬手统一判定：逐点/首笔拖动/点起点闭合/点末点/双击/太近忽略；无活跃手势也吞掉。 */
+    private fun commitPolylinePrimitive() {
+        val now = System.currentTimeMillis()
+        val down = polylineDown
+        val p = polylineCursor ?: down
+        if (p == null) {
+            clearPolylineGestureState()
+            refreshPolylinePreview()
+            return
+        }
+        val th = polylineThresholdsNow()
+        if (polylineDraft.isEmpty()) {
+            val firstRaw = down ?: p
+            // 首笔：按下点先经吸附（不轴锁、不闭合）；抬起点是否作为第二顶点由 decideStart 统一判定
+            val first = resolvePolylineCandidate(firstRaw, allowAxisLock = false, allowClose = false)
+            val isDrag = down != null && PolylineDraftRules.distance(down, p) >= th.tapSlop
+            val second = if (isDrag) resolveSecondPolylinePoint(p, first) else null
+            val decision = PolylineDraftRules.decideStart(
+                down = down ?: firstRaw,
+                current = p,
+                firstResolved = first,
+                secondResolved = second,
+                thresholds = th
+            )
+            val firstPoint = decision.firstPoint ?: first
+            polylineDraft.add(firstPoint)
+            decision.secondPoint?.let { polylineDraft.add(it) }
+            polylineLastCommitAt = now
+            polylineLastCommitPoint = polylineDraft.lastOrNull()
+            clearPolylineGestureState()
+            refreshPolylinePreview()
+            return
+        }
+        val decision = PolylineDraftRules.decide(
+            draft = polylineDraft,
+            candidate = p,
+            now = now,
+            lastCommitAt = polylineLastCommitAt,
+            lastCommitPoint = polylineLastCommitPoint,
+            thresholds = th
+        )
+        when (decision.action) {
+            PolylineDraftRules.Action.CloseAndFinish -> {
+                finishPolylineDraft(closed = true)
+                return
+            }
+            PolylineDraftRules.Action.FinishOpen -> {
+                finishPolylineDraft(closed = false)
+                return
+            }
+            PolylineDraftRules.Action.AppendVertex -> {
+                val pt = decision.point ?: p
+                polylineDraft.add(pt)
+                polylineLastCommitAt = now
+                polylineLastCommitPoint = pt
+            }
+            PolylineDraftRules.Action.Ignore -> { /* 太近/不足点数：忽略本次落点 */ }
+            PolylineDraftRules.Action.StartFirst -> { /* 空草稿分支已处理 */ }
+        }
+        clearPolylineGestureState()
+        refreshPolylinePreview()
+    }
+
+    /** 双指缩放等打断：只清候选/吸附/闭合标记，保留已定草稿顶点。 */
+    private fun cancelPolylinePrimitive() {
+        clearPolylineGestureState()
+        if (_currentPrimitive.value is DrawingPrimitive.PolylinePrimitive) _currentPrimitive.value = null
+        refreshPolylinePreview()
+    }
+
+    /** 实时栏「退一点」/返回键/顶栏撤销：弹末点，不压 undo、不落盘。 */
+    fun undoLastPolylineVertex() {
+        if (polylineDraft.isEmpty()) return
+        polylineDraft.removeAt(polylineDraft.lastIndex)
+        clearPolylineGestureState()
+        polylineLastCommitAt = 0L
+        polylineLastCommitPoint = null
+        if (_currentPrimitive.value is DrawingPrimitive.PolylinePrimitive) _currentPrimitive.value = null
+        refreshPolylinePreview()
+    }
+
+    /** 实时栏「完成 / 闭合」：直接提交（pushUndo 一次 + add + dirty + autoSave），不进 PendingEdit。 */
+    fun finishPolylineDraft(closed: Boolean) {
+        if (polylineDraft.size < 2) return
+        val actualClosed = closed && polylineDraft.size >= 3
+        val norm = PolylineMath.normalize(polylineDraft.toList(), emptyList(), actualClosed) ?: return
+        val finalPrimitive = DrawingPrimitive.PolylinePrimitive(
+            vertices = norm.vertices,
+            bulges = norm.bulges,
+            isClosed = norm.isClosed,
+            color = _currentColor.value,
+            strokeWidth = _currentStrokeWidth.value,
+            layerId = _activeLayerId.value,
+            lineStyle = _currentLineStyle.value,
+            lineScaleFactor = 1f
+        )
+        pushUndo()
+        _primitives.add(finalPrimitive)
+        hasUnsavedChanges = true
+        autoSave()
+        clearPolylineDraft()
+    }
+
+    /** 实时栏 ×：取消整条草稿，留在多段线模式；不动 undo/落盘。 */
+    fun cancelPolylineDraft() {
+        clearPolylineDraft()
+    }
+
+    /**
+     * 返回键/顶栏返回：草稿非空时 >1 点弹末点、=1 点取消草稿并消费；
+     * 草稿为空但选中了顶点时清顶点选中并消费；否则返回 false 走原退出链。
+     */
+    fun handlePolylineBack(): Boolean {
+        if (polylineDraft.isNotEmpty()) {
+            if (polylineDraft.size > 1) undoLastPolylineVertex() else cancelPolylineDraft()
+            return true
+        }
+        if (_selectedPolylineVertex.value != null) {
+            _selectedPolylineVertex.value = null
+            polylineHandleUndoPushed = false
+            return true
+        }
+        return false
+    }
+
+    /** 顶点编辑态清理：取消顶点选中并复位拖动撤销去重标记。 */
+    fun clearPolylineEditState() {
+        _selectedPolylineVertex.value = null
+        polylineHandleUndoPushed = false
+    }
+
+    /** 选区/图元变化后同步顶点选中：非单选多段线、>50 点或越界时清空。 */
+    private fun syncSelectedPolylineVertex() {
+        val idx = _selection.value.selectedIndices.singleOrNull()
+        val p = idx?.let { _primitives.getOrNull(it) as? DrawingPrimitive.PolylinePrimitive }
+        if (p == null || !PolylineDraftRules.showsVertexHandles(p.vertices.size)) {
+            _selectedPolylineVertex.value = null
+            return
+        }
+        val cur = _selectedPolylineVertex.value
+        if (cur != null && cur !in p.vertices.indices) _selectedPolylineVertex.value = null
+    }
+
+    private fun refreshPolylineSelectionAfterEdit() {
+        val indices = _selection.value.selectedIndices
+        if (indices.isEmpty()) return
+        _selection.value = _selection.value.copy(
+            bounds = computeSelectionBounds(indices),
+            rotation = computeSelectionRotation(indices),
+            hideMidpoints = hideMidpointsForSelection(_primitives, indices)
+        )
+    }
+
+    /** overlay tap 顶点：仅改顶点选中，不改选区、不压 undo。 */
+    fun selectPolylineVertex(index: Int) {
+        val idx = _selection.value.selectedIndices.singleOrNull()
+        val p = idx?.let { _primitives.getOrNull(it) as? DrawingPrimitive.PolylinePrimitive }
+        if (p == null || !PolylineDraftRules.showsVertexHandles(p.vertices.size) ||
+            index !in p.vertices.indices
+        ) {
+            _selectedPolylineVertex.value = null
+            return
+        }
+        _selectedPolylineVertex.value = index
+    }
+
+    /** 拖动顶点直接写回几何（overlay 回调）：保持样式、一次拖动只压一条 undo，松手 finishSelectionDrag 落盘。 */
+    fun updateSelectedPolylinePrimitive(newPoly: DrawingPrimitive.PolylinePrimitive) {
+        val idx = _selection.value.selectedIndices.singleOrNull() ?: return
+        val cur = _primitives.getOrNull(idx) as? DrawingPrimitive.PolylinePrimitive ?: return
+        if (newPoly.vertices.size != cur.vertices.size) return
+        if (newPoly.vertices.any { !it.x.isFinite() || !it.y.isFinite() }) return
+        val fixed = newPoly.copy(
+            color = cur.color,
+            strokeWidth = cur.strokeWidth,
+            layerId = cur.layerId,
+            lineStyle = cur.lineStyle,
+            lineScaleFactor = cur.lineScaleFactor
+        )
+        if (!polylineHandleUndoPushed) {
+            pushUndo()
+            polylineHandleUndoPushed = true
+        }
+        _primitives[idx] = fixed
+        refreshPolylineSelectionAfterEdit()
+        hasUnsavedChanges = true
+    }
+
+    /** 段中点「+」：插顶点（直段 lerp t；闭合末段追加到末尾），新顶点自动选中。 */
+    fun insertSelectedPolylineVertex(segIndex: Int, t: Float) {
+        val idx = _selection.value.selectedIndices.singleOrNull() ?: return
+        val cur = _primitives.getOrNull(idx) as? DrawingPrimitive.PolylinePrimitive ?: return
+        val updated = PolylineMath.insertVertex(cur, segIndex, t) ?: return
+        pushUndo()
+        _primitives[idx] = updated
+        val newIndex = if (cur.isClosed && segIndex == cur.vertices.size - 1) {
+            cur.vertices.size
+        } else {
+            segIndex + 1
+        }
+        _selectedPolylineVertex.value = newIndex.takeIf { it in updated.vertices.indices }
+        refreshPolylineSelectionAfterEdit()
+        hasUnsavedChanges = true
+        autoSave()
+    }
+
+    /** 实时栏「删点」：删除选中顶点（前后段合并为直段；开放至少保留 2 点）。 */
+    fun deleteSelectedPolylineVertex() {
+        val idx = _selection.value.selectedIndices.singleOrNull() ?: return
+        val cur = _primitives.getOrNull(idx) as? DrawingPrimitive.PolylinePrimitive ?: return
+        val sel = _selectedPolylineVertex.value ?: return
+        if (sel !in cur.vertices.indices) {
+            _selectedPolylineVertex.value = null
+            return
+        }
+        if (cur.vertices.size <= 2) {
+            _fillMessage.value = "至少保留两个顶点"
+            return
+        }
+        val updated = PolylineMath.deleteVertex(cur, sel) ?: return
+        pushUndo()
+        _primitives[idx] = updated
+        _selectedPolylineVertex.value = null
+        refreshPolylineSelectionAfterEdit()
+        hasUnsavedChanges = true
+        autoSave()
+    }
+
+    /** 实时栏「闭合」chip：切换开/闭（开→闭至少 3 点；闭→开保留顶点）。 */
+    fun toggleSelectedPolylineClosed() {
+        val idx = _selection.value.selectedIndices.singleOrNull() ?: return
+        val cur = _primitives.getOrNull(idx) as? DrawingPrimitive.PolylinePrimitive ?: return
+        if (!cur.isClosed && cur.vertices.size < 3) {
+            _fillMessage.value = "至少三个顶点才能闭合"
+            return
+        }
+        val updated = PolylineMath.toggleClosed(cur)
+        if (updated == cur) return
+        pushUndo()
+        _primitives[idx] = updated
+        syncSelectedPolylineVertex()
+        refreshPolylineSelectionAfterEdit()
+        hasUnsavedChanges = true
+        autoSave()
+    }
+
+    // ─── 圆弧工具创建状态机───
+    private enum class CircleArcStage { IDLE, ARMED, WAITING_B, EDITING }
+    private var circleArcStage: CircleArcStage = CircleArcStage.IDLE
+    private var circleArcStart: Point2D? = null
+    private var circleArcCurrent: Point2D? = null
+    private var circleArcGestureActive: Boolean = false
+    private var circleArcGestureDown: Point2D? = null
+
+    /** 清圆弧草稿/预览（保留 stage 由调用方决定）。 */
+    private fun clearCircleArcDraft() {
+        circleArcStart = null
+        circleArcCurrent = null
+        circleArcGestureDown = null
+        circleArcGestureActive = false
+        if (_currentPrimitive.value is DrawingPrimitive.ArcPrimitive) _currentPrimitive.value = null
+    }
+
+    /** 按当前工具 + 圆弧开关同步创建态并清草稿；待确认圆弧仍激活时保持 EDITING。 */
+    private fun syncCircleArcToolState() {
+        clearCircleArcDraft()
+        val arcPending = _circleArcMode.value && _currentTool.value == ToolType.CIRCLE &&
+            _pendingEdit.value.isActive() && _pendingEdit.value.primitive is DrawingPrimitive.ArcPrimitive
+        circleArcStage = when {
+            arcPending -> CircleArcStage.EDITING
+            _circleArcMode.value && _currentTool.value == ToolType.CIRCLE -> CircleArcStage.ARMED
+            else -> CircleArcStage.IDLE
+        }
+    }
+
+    /** 待确认结束（确认/取消）后同步圆弧状态：圆弧模式连续画弧，回 ARMED 并清草稿。 */
+    private fun syncCircleArcAfterPending() {
+        clearCircleArcDraft()
+        circleArcStage = if (_circleArcMode.value && _currentTool.value == ToolType.CIRCLE) {
+            CircleArcStage.ARMED
+        } else {
+            CircleArcStage.IDLE
+        }
+    }
+
+    /** 文档/图层级批量变更时清理圆弧草稿；若待确认图形是圆弧则一并丢弃并复位正交会话。 */
+    private fun clearCircleArcStateOnDocumentMutation() {
+        clearCircleArcDraft()
+        // 多段线草稿同样属于文档级临时态：图层操作/清空/换文档等一律丢弃并清吸附池
+        clearPolylineDraft()
+        clearPolylineEditState()
+        val pe = _pendingEdit.value
+        if (pe.primitive is DrawingPrimitive.ArcPrimitive) {
+            _pendingEdit.value = PendingEdit()
+            _orthoPe.axis = -1; _orthoPe.accX = 0f; _orthoPe.accY = 0f
+        }
+        circleArcStage = if (_circleArcMode.value && _currentTool.value == ToolType.CIRCLE) {
+            CircleArcStage.ARMED
+        } else {
+            CircleArcStage.IDLE
+        }
+    }
+
     fun enterTemporaryEraser() {
+        // 多段线草稿非空：长按不进入临时橡皮（避免草稿态与 _previousTool 串脏）
+        if (polylineDraft.isNotEmpty()) return
+        if (_offsetMode.value) cancelOffsetMode()
         if (!_quickEraseEnabled.value) return
         if (_currentTool.value == ToolType.ERASER) return
         // 有待确认图形时不激活临时橡皮擦（主画布与块编辑器两套独立状态都要挡）
@@ -700,12 +1314,17 @@ class DrawingViewModel(
         if (_blockEditorPendingEdit.value.isActive()) return
         // 数字阵列编辑中不激活（避免擦掉组成员破坏整组重建的索引假设）
         if (_numArrayActive.value) return
+        // 临时橡皮擦绕过 setTool：同样先退出 TR/EX 命令态（避免命令态残留）
+        if (_trimExtendMode.value != null) cancelTrimExtend()
         _isTemporaryEraser.value = true
         _previousToolBeforeEraser = _currentTool.value
         // 取消当前正在画的基元
         if (_currentPrimitive.value != null) {
             _currentPrimitive.value = null
         }
+        // 切临时橡皮前清圆弧草稿并退出圆弧创建态（避免工具条显示橡皮但画布仍在画弧状态）
+        clearCircleArcDraft()
+        circleArcStage = CircleArcStage.IDLE
         _blockEditorCurrent.value = null
         _currentTool.value = ToolType.ERASER
         // 临时橡皮擦只切工具：擦掉的图元由擦除逻辑清选择；未擦掉任何东西时抬手恢复原工具，
@@ -718,6 +1337,14 @@ class DrawingViewModel(
         if (!_isTemporaryEraser.value) return
         _isTemporaryEraser.value = false
         _currentTool.value = _previousToolBeforeEraser
+        // 恢复原工具后按圆弧开关同步创建态（草稿保持为空）
+        clearCircleArcDraft()
+        circleArcStage = if (_circleArcMode.value && _currentTool.value == ToolType.CIRCLE) {
+            CircleArcStage.ARMED
+        } else {
+            CircleArcStage.IDLE
+        }
+        syncPolylineToolState()
     }
 
     // ─── 图块 ─────────────────────────────────────────────
@@ -751,6 +1378,8 @@ class DrawingViewModel(
     private val _blockEditorSelection = mutableStateOf(SelectionState())
     val blockEditorSelection: SelectionState get() = _blockEditorSelection.value
     private var blockEditorEndpointUndoPushed = false
+    /** 块编辑器：一次圆弧手柄拖动会话只压一次撤销（松手由 blockEditorFinishSelectionDrag 复位） */
+    private var blockEditorArcHandleUndoPushed = false
     // ── 块编辑器选择变换会话状态（与主画布完全隔离；算法共用 SelectionTransformOps）──
     /** 变换会话快照：首次变换时建立并压一条撤销，松手由 blockEditorFinalizeTransform 烘焙 */
     private var _blockEditorTransformState: SelectionTransformSnapshot? = null
@@ -776,6 +1405,7 @@ class DrawingViewModel(
         _blockEditorSelection.value = SelectionState()
         _blockEditorSelectedIndex.value = -1
         blockEditorEndpointUndoPushed = false
+        blockEditorArcHandleUndoPushed = false
         // 选择没了，未收尾的变换会话必须一起清（否则下次选中会用旧快照烘焙）
         _blockEditorTransformState = null
         _blockEditorRectMidpointActive = false
@@ -793,6 +1423,7 @@ class DrawingViewModel(
         _blockEditorRectDragHandleWorld.value = null
         _blockEditorOrthoFreeRot.reset()
         blockEditorEndpointUndoPushed = false
+        blockEditorArcHandleUndoPushed = false
         _blockEditorSelection.value = if (valid.isNotEmpty()) SelectionState(
             selectedIndices = valid,
             bounds = blockEditorSelectionBounds(valid),
@@ -852,6 +1483,8 @@ class DrawingViewModel(
         if (_numArrayActive.value) return
         // TR/EX 命令态中切工具：先退出命令态
         if (_trimExtendMode.value != null) cancelTrimExtend()
+        // OFFSET 命令态中切工具：先退出命令态
+        if (_offsetMode.value) cancelOffsetMode()
         // S（拉伸）命令态中切工具：先退出命令态
         if (_stretchStage.value != null) cancelStretch()
         // 有待确认图形(PFO)时：立即取消 PFO/输入，再切换到新工具
@@ -883,6 +1516,10 @@ class DrawingViewModel(
         _previousTool.value = _currentTool.value
         _currentTool.value = tool
         _isTemporaryEraser.value = false  // 手动切工具退出临时模式
+        // 圆弧创建态：切工具后清草稿并同步（回 CIRCLE+圆弧 → ARMED，否则 IDLE；待确认已在上方取消）
+        syncCircleArcToolState()
+        // 多段线创建态：切工具必清草稿 + 吸附池
+        syncPolylineToolState()
         // 切换工具时清除选择和残留的变换状态
         if (tool != ToolType.SELECT) {
             clearSelection()
@@ -951,6 +1588,8 @@ class DrawingViewModel(
         is DrawingPrimitive.RectanglePrimitive -> p.copy(strokeWidth = w)
         is DrawingPrimitive.CirclePrimitive -> p.copy(strokeWidth = w)
         is DrawingPrimitive.LinePrimitive -> p.copy(strokeWidth = w)
+        is DrawingPrimitive.ArcPrimitive -> p.copy(strokeWidth = w)
+        is DrawingPrimitive.PolylinePrimitive -> p.copy(strokeWidth = w)
         is DrawingPrimitive.BlockRefPrimitive -> p.copy(strokeWidth = w)
         else -> null
     }
@@ -971,6 +1610,8 @@ class DrawingViewModel(
                     is DrawingPrimitive.RectanglePrimitive -> return p.strokeWidth
                     is DrawingPrimitive.CirclePrimitive -> return p.strokeWidth
                     is DrawingPrimitive.LinePrimitive -> return p.strokeWidth
+                    is DrawingPrimitive.ArcPrimitive -> return p.strokeWidth
+                    is DrawingPrimitive.PolylinePrimitive -> return p.strokeWidth
                     is DrawingPrimitive.BlockRefPrimitive -> return p.strokeWidth
                     else -> {}
                 }
@@ -984,6 +1625,8 @@ class DrawingViewModel(
                         is DrawingPrimitive.RectanglePrimitive -> maxW = maxOf(maxW, p.strokeWidth)
                         is DrawingPrimitive.CirclePrimitive -> maxW = maxOf(maxW, p.strokeWidth)
                         is DrawingPrimitive.LinePrimitive -> maxW = maxOf(maxW, p.strokeWidth)
+                        is DrawingPrimitive.ArcPrimitive -> maxW = maxOf(maxW, p.strokeWidth)
+                        is DrawingPrimitive.PolylinePrimitive -> maxW = maxOf(maxW, p.strokeWidth)
                         is DrawingPrimitive.BlockRefPrimitive -> maxW = maxOf(maxW, p.strokeWidth)
                         else -> {}
                     }
@@ -1010,8 +1653,10 @@ class DrawingViewModel(
         saveSettings()
     }
     fun setActiveLayer(id: Int) {
+        if (_offsetMode.value) cancelOffsetMode()
         val target = _layers.find { it.id == id } ?: return
         if (!target.isVisible) return  // 隐藏层不能设为活动层，避免盲画/盲擦
+        if (id != _activeLayerId.value) clearPolylineDraft()
         _activeLayerId.value = id
     }
     fun setGlobalLineScale(s: Float) { _globalLineScale.value = s.coerceIn(0.25f, 4f); saveSettings() }
@@ -1298,6 +1943,10 @@ class DrawingViewModel(
         _canvasOffsetX.value += pan.x
         _canvasOffsetY.value += pan.y
         _canvasScale.value = newScale
+        // 草稿期缩放：阈值每帧按新 canvasScale 现算；跨越手绘抽稀 2^n 档时丢弃吸附池，下次按下重建
+        if (polylineSnapPool != null && polylineGapBucketFor(newScale) != polylineSnapBucket) {
+            clearPolylineSnapPool()
+        }
     }
 
     fun transformBlockEditorCanvas(zoom: Float, centroid: Offset, pan: Offset) {
@@ -1405,6 +2054,9 @@ class DrawingViewModel(
         }
         is DrawingPrimitive.FreehandPath ->
             if (!isClosedFreehandPath(p)) null else polygonContains(p.points, x, y)
+        is DrawingPrimitive.PolylinePrimitive ->
+            if (p.isClosed && p.vertices.size >= 3) PolylineMath.pointInPolygon(p, x, y) else null
+        is DrawingPrimitive.ArcPrimitive -> null
         else -> null
     }
 
@@ -1466,6 +2118,17 @@ class DrawingViewModel(
                 }
             }
         }
+        is DrawingPrimitive.PolylinePrimitive -> {
+            if (!p.isClosed || p.vertices.size < 3) null else {
+                val samples = PolylineMath.outlineSamples(p)
+                if (samples.size < 3) null else android.graphics.Path().apply {
+                    moveTo(samples[0].x, samples[0].y)
+                    for (i in 1 until samples.size) lineTo(samples[i].x, samples[i].y)
+                    close()
+                }
+            }
+        }
+        is DrawingPrimitive.ArcPrimitive -> null
         else -> null
     }
 
@@ -1659,6 +2322,178 @@ class DrawingViewModel(
         _fillMessage.value = null
     }
 
+    // ═══════════════════════════════════════════════════════
+    //  圆弧工具创建状态机
+    // ═══════════════════════════════════════════════════════
+
+    private fun arcMinChordNow(): Float =
+        arcMinChordWorld(_canvasScale.value, appContext.resources.displayMetrics.density)
+
+    private fun arcTapSlopNow(): Float =
+        arcTapSlopWorld(_canvasScale.value, appContext.resources.displayMetrics.density)
+
+    /** 按 A→当前点刷新默认半圆（bulge=+1）预览；弦长不足或无 A 时清空预览。 */
+    private fun refreshCircleArcPreview() {
+        val a = circleArcStart
+        val b = circleArcCurrent
+        val spec = if (a != null && b != null) {
+            ArcMath.arcFromEndsBulge(a.x, a.y, b.x, b.y, 1f, arcMinChordNow())
+        } else null
+        if (spec == null) {
+            _currentPrimitive.value = null
+            return
+        }
+        _currentPrimitive.value = DrawingPrimitive.ArcPrimitive(
+            centerX = spec.centerX, centerY = spec.centerY,
+            rx = spec.rx, ry = spec.ry, rotation = spec.rotation,
+            startAngle = spec.startAngle, sweepAngle = spec.sweepAngle,
+            color = _currentColor.value, strokeWidth = _currentStrokeWidth.value,
+            layerId = _activeLayerId.value, lineStyle = _currentLineStyle.value
+        )
+    }
+
+    private fun startCircleArcPrimitive(start: Point2D) {
+        if (circleArcStage == CircleArcStage.IDLE) circleArcStage = CircleArcStage.ARMED
+        circleArcGestureActive = true
+        circleArcGestureDown = start
+        when (circleArcStage) {
+            CircleArcStage.WAITING_B -> {
+                // 保留已定的 A，本次按下作为候补 B（点按或拖拽皆可）
+            }
+            CircleArcStage.ARMED, CircleArcStage.EDITING, CircleArcStage.IDLE -> {
+                circleArcStart = start
+                circleArcStage = CircleArcStage.ARMED
+            }
+        }
+        circleArcCurrent = start
+        refreshCircleArcPreview()
+    }
+
+    private fun updateCircleArcPrimitive(point: Point2D) {
+        if (!circleArcGestureActive) return
+        circleArcCurrent = point
+        refreshCircleArcPreview()
+    }
+
+    private fun commitCircleArcPrimitive() {
+        if (!circleArcGestureActive) return
+        circleArcGestureActive = false
+        val b = circleArcCurrent ?: circleArcGestureDown
+        circleArcGestureDown = null
+        val minChord = arcMinChordNow()
+        val tapSlop = arcTapSlopNow()
+        when (circleArcStage) {
+            CircleArcStage.ARMED -> {
+                val a = circleArcStart
+                if (a == null || b == null) {
+                    circleArcStart = null
+                    circleArcCurrent = null
+                    _currentPrimitive.value = null
+                    return
+                }
+                val chord = kotlin.math.hypot((b.x - a.x).toDouble(), (b.y - a.y).toDouble()).toFloat()
+                if (chord < tapSlop) {
+                    // 点按定 A：进入 WAITING_B 等第二点（保留 A，清预览/候补）
+                    circleArcStage = CircleArcStage.WAITING_B
+                    circleArcCurrent = null
+                    _currentPrimitive.value = null
+                    return
+                }
+                if (chord < minChord) {
+                    // 太短不生成：留在 ARMED 并清草稿
+                    circleArcStart = null
+                    circleArcCurrent = null
+                    _currentPrimitive.value = null
+                    return
+                }
+                createCircleArcPending(a, b)
+            }
+            CircleArcStage.WAITING_B -> {
+                val a = circleArcStart
+                if (a == null) {
+                    // 异常兜底：没有 A 就回 ARMED 重新起弧
+                    circleArcStage = CircleArcStage.ARMED
+                    circleArcCurrent = null
+                    _currentPrimitive.value = null
+                    return
+                }
+                if (b == null) {
+                    circleArcCurrent = null
+                    _currentPrimitive.value = null
+                    return
+                }
+                val chord = kotlin.math.hypot((b.x - a.x).toDouble(), (b.y - a.y).toDouble()).toFloat()
+                if (chord < minChord) {
+                    // 太短：留在 WAITING_B，保留 A 并清候补/预览
+                    circleArcCurrent = null
+                    _currentPrimitive.value = null
+                    return
+                }
+                createCircleArcPending(a, b)
+            }
+            else -> {
+                // EDITING/IDLE：不生成（待确认由 PCO 处理）
+                circleArcCurrent = null
+                _currentPrimitive.value = null
+            }
+        }
+    }
+
+    /** 由 A/B 生成默认半圆 ArcPrimitive 并进入 PendingEdit；生成失败安全回 ARMED/WAITING_B。 */
+    private fun createCircleArcPending(a: Point2D, b: Point2D) {
+        val stageBefore = circleArcStage
+        val spec = ArcMath.arcFromEndsBulge(a.x, a.y, b.x, b.y, 1f, arcMinChordNow())
+        val arc = if (spec != null) {
+            DrawingPrimitive.ArcPrimitive(
+                centerX = spec.centerX, centerY = spec.centerY,
+                rx = spec.rx, ry = spec.ry, rotation = spec.rotation,
+                startAngle = spec.startAngle, sweepAngle = spec.sweepAngle,
+                color = _currentColor.value, strokeWidth = _currentStrokeWidth.value,
+                layerId = _activeLayerId.value, lineStyle = _currentLineStyle.value
+            )
+        } else null
+        if (arc == null) {
+            circleArcStage = if (stageBefore == CircleArcStage.WAITING_B) {
+                CircleArcStage.WAITING_B
+            } else {
+                CircleArcStage.ARMED
+            }
+            if (circleArcStage == CircleArcStage.ARMED) circleArcStart = null
+            circleArcCurrent = null
+            circleArcGestureActive = false
+            _currentPrimitive.value = null
+            return
+        }
+        val arr = arc.computeBounds(boundsMeasurePaint)
+        val bounds = if (arr != null) Bounds(arr[0], arr[1], arr[2], arr[3]) else Bounds(0f, 0f, 100f, 100f)
+        _pendingEdit.value = PendingEdit(
+            active = true, primitive = arc, bounds = bounds,
+            rotation = 0f, scaleX = 1f, scaleY = 1f,
+            offsetX = 0f, offsetY = 0f,
+            pivotX = (bounds.minX + bounds.maxX) / 2f,
+            pivotY = (bounds.minY + bounds.maxY) / 2f
+        )
+        hasUnsavedChanges = true
+        circleArcStage = CircleArcStage.EDITING
+        circleArcStart = null
+        circleArcCurrent = null
+        circleArcGestureActive = false
+        _currentPrimitive.value = null
+    }
+
+    private fun cancelCircleArcPrimitive() {
+        clearCircleArcDraft()
+        circleArcStage = if (_pendingEdit.value.isActive()) CircleArcStage.EDITING else CircleArcStage.ARMED
+    }
+
+    /**
+     * 清圆弧草稿/预览并同步创建态（MainScreen 返回键/顶栏返回调用；pending 由调用方先 confirmPendingEdit）。
+     * 只清草稿与预览，不丢弃已确认图元；调用后画布上无圆弧预览残留。
+     */
+    fun cancelCircleArcDraft() {
+        syncCircleArcToolState()
+    }
+
     fun startPrimitive(start: Point2D) {
         val activeLayer = _layers.find { it.id == _activeLayerId.value }
         if (activeLayer?.isLocked == true) return
@@ -1666,6 +2501,12 @@ class DrawingViewModel(
         if (_trimExtendMode.value != null) {
             trimExtendPoint = start
             _trimExtendPreview.value = computeTrimExtendPreview(start)
+            return
+        }
+        // OFFSET 命令态：按下只算预览（命中选区里最近的可偏移图元 + 侧判定），抬手（commitPrimitive）才提交
+        if (_offsetMode.value) {
+            offsetPoint = start
+            _offsetPreview.value = computeOffsetPreview(start)
             return
         }
         // S（拉伸）命令态：WINDOW=画框 / DRAG=拖动
@@ -1687,6 +2528,18 @@ class DrawingViewModel(
         // 图片管理模式中：单指不做事（画布仅双指平移缩放 + PFO 手柄，图片不可点选）
         if (_imageManageActive.value) return
         if (_pendingEdit.value.isActive()) return
+
+        // 多段线模式（LINE 子模式）：逐点创建状态机，按下解析首点/候选并刷新草稿预览
+        if (_polylineMode.value && _currentTool.value == ToolType.LINE) {
+            startPolylinePrimitive(start)
+            return
+        }
+
+        // 圆弧模式（CIRCLE 子模式）：按下记 A/候补 B，拖动预览默认半圆，抬手在 commitPrimitive 分流
+        if (_circleArcMode.value && _currentTool.value == ToolType.CIRCLE) {
+            startCircleArcPrimitive(start)
+            return
+        }
 
         when (_currentTool.value) {
             ToolType.ERASER -> {
@@ -1807,8 +2660,23 @@ class DrawingViewModel(
             _trimExtendPreview.value = computeTrimExtendPreview(point)
             return
         }
+        if (_offsetMode.value) {
+            offsetPoint = point
+            _offsetPreview.value = computeOffsetPreview(point)
+            return
+        }
         if (_stretchStage.value != null) {
             stretchTouchMove(point)
+            return
+        }
+        // 多段线模式：拖动只更新候选点与吸附/轴锁/闭合提示
+        if (_polylineMode.value && _currentTool.value == ToolType.LINE) {
+            updatePolylinePrimitive(point)
+            return
+        }
+        // 圆弧模式：拖动只更新候补点与预览
+        if (_circleArcMode.value && _currentTool.value == ToolType.CIRCLE) {
+            updateCircleArcPrimitive(point)
             return
         }
         if (_currentTool.value == ToolType.ERASER) {
@@ -1864,7 +2732,18 @@ class DrawingViewModel(
     fun commitPrimitive() {
         arrayDragLast = null
         if (_trimExtendMode.value != null) { commitTrimExtend(); return }
+        if (_offsetMode.value) { commitOffset(); return }
         if (_stretchStage.value != null) { stretchTouchEnd(); return }
+        // 多段线模式：即使没有活跃手势也吞掉提交，不落入普通图形创建/选择结束分支
+        if (_polylineMode.value && _currentTool.value == ToolType.LINE) {
+            commitPolylinePrimitive()
+            return
+        }
+        // 圆弧模式：即使当前没有活跃手势也吞掉提交，不落入普通图形创建/选择结束分支
+        if (_circleArcMode.value && _currentTool.value == ToolType.CIRCLE) {
+            commitCircleArcPrimitive()
+            return
+        }
         if (_currentTool.value == ToolType.SELECT) { endSelection(); return }
         if (_currentTool.value == ToolType.ERASER) {
             // 点按（全程未移动）：在落下点补一次擦除
@@ -1926,6 +2805,23 @@ class DrawingViewModel(
         if (_trimExtendMode.value != null) {
             _trimExtendPreview.value = null
             trimExtendPoint = null
+            return
+        }
+        // OFFSET 命令态：双指缩放等打断只清预览，命令态保持
+        if (_offsetMode.value) {
+            _offsetPreview.value = null
+            offsetPoint = null
+            offsetHitIndex = -1
+            return
+        }
+        // 多段线模式：双指缩放等打断只清候选/吸附/闭合标记，保留已定草稿
+        if (_polylineMode.value && _currentTool.value == ToolType.LINE) {
+            cancelPolylinePrimitive()
+            return
+        }
+        // 圆弧模式：双指缩放等打断清草稿/预览并回到 ARMED（待确认激活则保持 EDITING）
+        if (_circleArcMode.value && _currentTool.value == ToolType.CIRCLE) {
+            cancelCircleArcPrimitive()
             return
         }
         // 数字阵列编辑中：双指缩放等打断不影响已生成的整组数字
@@ -2007,12 +2903,16 @@ class DrawingViewModel(
         }
         // 正交移动会话状态复位（待确认结束，防与后续手势串扰）
         _orthoPe.axis = -1; _orthoPe.accX = 0f; _orthoPe.accY = 0f
+        // 圆弧待确认结束：保持圆弧模式连续画弧（回 ARMED 并清草稿），否则 IDLE
+        syncCircleArcAfterPending()
         autoSave()
     }
 
     fun cancelPendingEdit() {
         _pendingEdit.value = PendingEdit()
         _orthoPe.axis = -1; _orthoPe.accX = 0f; _orthoPe.accY = 0f
+        // 圆弧待确认取消：保持圆弧模式连续画弧（回 ARMED 并清草稿），否则 IDLE
+        syncCircleArcAfterPending()
     }
 
     fun updatePendingOffset(dx: Float, dy: Float) {
@@ -2247,6 +3147,33 @@ class DrawingViewModel(
         if (!isMeaningfulDrag) {
             // 点击：尝试选中最近的基元
             val tapPoint = Point2D(s.selStartX, s.selStartY)
+            // 单选多段线点在手柄热区内：由 PolylineEditOverlay 处理，不改选区（防事件穿透把选中项取消）
+            val singlePolyIdx = s.selectedIndices.singleOrNull()
+            val selectedPoly = singlePolyIdx?.let {
+                _primitives.getOrNull(it) as? DrawingPrimitive.PolylinePrimitive
+            }
+            if (selectedPoly != null &&
+                PolylineDraftRules.showsVertexHandles(selectedPoly.vertices.size)
+            ) {
+                val density = polylineDensity()
+                val vertexTol = PolylineDraftRules.vertexHitRadiusWorld(_canvasScale.value, density)
+                val midTol = PolylineDraftRules.midpointHitRadiusWorld(_canvasScale.value, density)
+                val onVertex = selectedPoly.vertices.any {
+                    PolylineDraftRules.distance(it, tapPoint) <= vertexTol
+                }
+                var onMidHandle = false
+                if (!onVertex) {
+                    val sc = selectedPoly.segmentCount
+                    for (seg in 0 until sc) {
+                        val mid = PolylineMath.segmentPointAt(selectedPoly, seg, 0.5f) ?: continue
+                        if (PolylineDraftRules.distance(mid, tapPoint) <= midTol) {
+                            onMidHandle = true
+                            break
+                        }
+                    }
+                }
+                if (onVertex || onMidHandle) return
+            }
             val tol = 40f / _canvasScale.value
             var bestIdx = -1; var bestDist = Float.MAX_VALUE
             for ((i, p) in _primitives.withIndex()) {
@@ -2266,32 +3193,26 @@ class DrawingViewModel(
             val newSelected = if (tappedIdx >= 0) {
                 if (tappedIdx in prevSelected) prevSelected - tappedIdx else prevSelected + tappedIdx
             } else prevSelected
-            val hideMpTap = newSelected.isNotEmpty() && newSelected.all { i ->
-                val p = _primitives.getOrNull(i)
-                p is DrawingPrimitive.TextPrimitive || p is DrawingPrimitive.NumberLabelPrimitive
-            }
             _selection.value = SelectionState(
                 selectedIndices = newSelected,
                 bounds = computeSelectionBounds(newSelected),
                 rotation = if (tappedIdx >= 0) computeSelectionRotation(newSelected) else s.rotation,
                 direction = if (lr) SelectDirection.FULLY_COVER else SelectDirection.INSIDE_TOUCH,
-                hideMidpoints = hideMpTap
+                hideMidpoints = hideMidpointsForSelection(_primitives, newSelected)
             )
+            syncSelectedPolylineVertex()
             return
         }
         // 点击空白 → 保留旧选择；空拖 → 保留旧选择；选到东西 → 合并到旧选择
         val allSelected = if (dragSelected.isNotEmpty()) prevSelected + dragSelected else prevSelected
-        val hideMp = allSelected.isNotEmpty() && allSelected.all { i ->
-            val p = _primitives.getOrNull(i)
-            p is DrawingPrimitive.TextPrimitive || p is DrawingPrimitive.NumberLabelPrimitive
-        }
         _selection.value = SelectionState(
             selectedIndices = allSelected,
             bounds = computeSelectionBounds(allSelected),
             rotation = computeSelectionRotation(allSelected),
             direction = if (lr) SelectDirection.FULLY_COVER else SelectDirection.INSIDE_TOUCH,
-            hideMidpoints = hideMp
+            hideMidpoints = hideMidpointsForSelection(_primitives, allSelected)
         )
+        syncSelectedPolylineVertex()
     }
 
     /** Compute rotation for selection frame.
@@ -2353,6 +3274,7 @@ class DrawingViewModel(
 
     fun clearSelection() {
         if (_trimExtendMode.value != null) cancelTrimExtend()
+        if (_offsetMode.value) cancelOffsetMode()
         if (_stretchStage.value != null) cancelStretch()
         _selection.value = SelectionState(
             selScaleX = 1f, selScaleY = 1f, selOffsetX = 0f, selOffsetY = 0f
@@ -2360,6 +3282,8 @@ class DrawingViewModel(
         _transformState = null
         selectionAdjustUndoPushed = false
         lineEndpointUndoPushed = false
+        arcHandleUndoPushed = false
+        clearPolylineEditState()
         clearRectDragLocks()
     }
 
@@ -2367,33 +3291,66 @@ class DrawingViewModel(
     //  TR / EX 命令态（选中直线 → 点浮动条 TR / EX → 画布上点位置执行，可连续操作）
     // ═══════════════════════════════════════════════════════
 
-    /** 进入 TR（修剪）/ EX（延伸）命令态：选区里要有直线。 */
+    /** 进入 TR（修剪）/ EX（延伸）命令态：选区里要有对应类型的可操作目标。 */
     fun beginTrimExtend(mode: TrimExtendMode) {
-        if (_selection.value.selectedIndices.none { _primitives.getOrNull(it) is DrawingPrimitive.LinePrimitive }) {
-            _fillMessage.value = "请先选中直线"
+        if (_offsetMode.value) cancelOffsetMode()
+        val hasTarget = _selection.value.selectedIndices.any { i ->
+            val p = _primitives.getOrNull(i) ?: return@any false
+            when (mode) {
+                TrimExtendMode.TRIM -> TrimGeometry.isTrimTarget(p)
+                TrimExtendMode.EXTEND -> TrimGeometry.isExtendableTarget(p)
+            }
+        }
+        if (!hasTarget) {
+            _fillMessage.value = when (mode) {
+                TrimExtendMode.TRIM -> "请先选中可修剪的图形"
+                TrimExtendMode.EXTEND -> "请先选中可延伸的图形（直线/圆弧/开放手绘/多段线）"
+            }
             return
         }
         _trimExtendMode.value = mode
         _trimExtendPreview.value = null
         trimExtendPoint = null
+        // 进入命令态时构建一次边界池；成功后失效（别每次 touch move 重建全池）
+        trimExtendBoundaryCache = null
+        ensureTrimExtendBoundaryPool()
     }
 
     fun cancelTrimExtend() {
         _trimExtendMode.value = null
         _trimExtendPreview.value = null
         trimExtendPoint = null
+        trimExtendBoundaryCache = null
     }
 
-    /** 命令态命中结果：图元索引 + 世界坐标距离（用于单线与边界批量命中的优先级判定）。 */
+    /** 命令态命中结果：图元索引 + 世界坐标距离（用于单目标与边界批量命中的优先级判定）。 */
     private data class TrimExtendHit(val index: Int, val distance: Float)
 
-    /** 命令态命中：选区里离落点最近的那条直线（容差同点选：屏幕 40px）。 */
+    /** EX 点边界批量的一条方案：目标索引 + TrimGeometry 延伸结果。 */
+    private data class TrimExtendBatchPlan(
+        val targetIndex: Int,
+        val outcome: TrimGeometry.ExtendOutcome
+    )
+
+    /** 到目标的命中距离：直线/旋转矩形四边/圆椭圆/圆弧/多段线走 distanceTo，手绘走渲染中心线（闭合边也算）。 */
+    private fun trimExtendHitDistance(p: DrawingPrimitive, point: Point2D): Float = when (p) {
+        is DrawingPrimitive.FreehandPath -> closedFreehandHitDistance(p, point)
+        is DrawingPrimitive.LinePrimitive,
+        is DrawingPrimitive.RectanglePrimitive,
+        is DrawingPrimitive.CirclePrimitive,
+        is DrawingPrimitive.ArcPrimitive,
+        is DrawingPrimitive.PolylinePrimitive -> p.distanceTo(point)
+        else -> Float.MAX_VALUE
+    }
+
+    /** 命令态目标命中：扫选区里 isTrimTarget 的图元，容差同点选（屏幕 40px），最近者胜。 */
     private fun trimExtendTargetHit(point: Point2D): TrimExtendHit? {
         var bestIdx = -1
         var bestDist = Float.MAX_VALUE
         for (i in _selection.value.selectedIndices) {
-            val p = _primitives.getOrNull(i) as? DrawingPrimitive.LinePrimitive ?: continue
-            val d = p.distanceTo(point)
+            val p = _primitives.getOrNull(i) ?: continue
+            if (!TrimGeometry.isTrimTarget(p)) continue
+            val d = trimExtendHitDistance(p, point)
             if (d < bestDist) { bestDist = d; bestIdx = i }
         }
         val tol = 40f / canvasScale
@@ -2402,75 +3359,106 @@ class DrawingViewModel(
 
     private fun trimExtendTargetIndex(point: Point2D): Int? = trimExtendTargetHit(point)?.index
 
-    /** 能进入 TR/EX 边界池的图元类型（与 TrimExtend/LineSnap 的线段/椭圆池口径一致）。 */
-    private fun isTrimExtendBoundaryPrimitive(p: DrawingPrimitive): Boolean = when (p) {
-        is DrawingPrimitive.LinePrimitive,
-        is DrawingPrimitive.RectanglePrimitive,
-        is DrawingPrimitive.FreehandPath,
-        is DrawingPrimitive.CirclePrimitive -> true
-        else -> false
-    }
-
-    /** 点选边界对象的命中距离：与选择点选同口径（闭合手绘补闭合边；旋转矩形按旋转后四边）。 */
-    private fun trimExtendBoundaryHitDistance(p: DrawingPrimitive, point: Point2D): Float = when (p) {
-        is DrawingPrimitive.FreehandPath -> closedFreehandHitDistance(p, point)
-        is DrawingPrimitive.RectanglePrimitive -> {
-            val (segs, _) = LineSnap.buildPool(listOf(p))
-            if (segs.isEmpty()) Float.MAX_VALUE
-            else segs.minOf { s ->
-                DrawingPrimitive.distToSegment(point, Point2D(s.ax, s.ay), Point2D(s.bx, s.by))
+    /**
+     * 构建 TR/EX 边界池：只收可见层图元，逐图元查表式调 TrimGeometry.cutCurvesOf，
+     * ownerIndex = 该图元在 _primitives 的下标；epsLen 用参与坐标 AABB 绝对值的最大值计算。
+     */
+    private fun ensureTrimExtendBoundaryPool(): List<TrimGeometry.CutCurve> {
+        trimExtendBoundaryCache?.let { return it }
+        val curves = ArrayList<TrimGeometry.CutCurve>()
+        var minX = Float.POSITIVE_INFINITY; var minY = Float.POSITIVE_INFINITY
+        var maxX = Float.NEGATIVE_INFINITY; var maxY = Float.NEGATIVE_INFINITY
+        fun include(x: Float, y: Float) {
+            if (!x.isFinite() || !y.isFinite()) return
+            if (x < minX) minX = x
+            if (x > maxX) maxX = x
+            if (y < minY) minY = y
+            if (y > maxY) maxY = y
+        }
+        for ((i, p) in _primitives.withIndex()) {
+            if (!isEditLayerVisible(p.layerId)) continue
+            val cc = TrimGeometry.cutCurvesOf(p, i)
+            if (cc.isEmpty()) continue
+            curves += cc
+            for (c in cc) {
+                when (c) {
+                    is TrimGeometry.CutCurve.Seg -> {
+                        include(c.a.x, c.a.y)
+                        include(c.b.x, c.b.y)
+                    }
+                    is TrimGeometry.CutCurve.EllipticArc -> {
+                        val r = maxOf(abs(c.rx), abs(c.ry))
+                        include(c.cx - r, c.cy - r)
+                        include(c.cx + r, c.cy + r)
+                    }
+                }
             }
         }
-        is DrawingPrimitive.LinePrimitive, is DrawingPrimitive.CirclePrimitive -> p.distanceTo(point)
-        else -> Float.MAX_VALUE
+        val coordMag = if (minX <= maxX && minY <= maxY) {
+            maxOf(abs(minX), abs(maxX), abs(minY), abs(maxY))
+        } else 1f
+        trimExtendBoundaryEps = TrimGeometry.epsLen(coordMag)
+        trimExtendBoundaryCache = curves
+        return curves
     }
 
+    /** 目标图元可用的边界：同一缓存池里排除目标自身。 */
+    private fun trimExtendBoundariesFor(targetIndex: Int): List<TrimGeometry.CutCurve> =
+        ensureTrimExtendBoundaryPool().filter { it.ownerIndex != targetIndex }
+
     /**
-     * 命令态落点在边界对象上（而非选中直线旁）时命中的最近边界图元索引：
-     * 容差同点选（屏幕 40px），只认可见层里能参与边界池的对象。
-     * [excludeSelectedLines]=true 用于 EX 点边界批量：选区里的直线是要操作的目标，不作点选边界
-     * （选中的圆/矩形/手绘仍可当边界），避免与「点选中直线延伸自身」撞语义。
+     * 命令态落点在边界对象上（而非选中目标旁）时命中的最近边界图元索引：
+     * 容差同点选（屏幕 40px），只认可见层里能参与边界池的图元类型。
+     * [excludeSelectedTargets]=true 用于 EX 点边界批量：选区里可延伸的目标不作点选边界
+     * （选中的圆/矩形/闭合手绘仍可当边界），避免与「点选中目标延伸自身」撞语义。
      */
-    private fun trimExtendBoundaryHit(point: Point2D, excludeSelectedLines: Boolean = false): TrimExtendHit? {
+    private fun trimExtendBoundaryHit(point: Point2D, excludeSelectedTargets: Boolean = false): TrimExtendHit? {
         val tol = 40f / canvasScale
-        val selected = if (excludeSelectedLines) _selection.value.selectedIndices else emptySet()
+        val selected = if (excludeSelectedTargets) _selection.value.selectedIndices else emptySet()
         var bestIdx = -1
         var bestDist = Float.MAX_VALUE
         for ((i, p) in _primitives.withIndex()) {
-            if (!isTrimExtendBoundaryPrimitive(p)) continue
+            if (!TrimGeometry.isTrimTarget(p)) continue
             if (!isEditLayerVisible(p.layerId)) continue
-            if (p is DrawingPrimitive.LinePrimitive && i in selected) continue
-            val d = trimExtendBoundaryHitDistance(p, point)
+            if (excludeSelectedTargets && i in selected && TrimGeometry.isExtendableTarget(p)) continue
+            val d = trimExtendHitDistance(p, point)
             if (d < bestDist) { bestDist = d; bestIdx = i }
         }
         return if (bestIdx >= 0 && bestDist <= tol) TrimExtendHit(bestIdx, bestDist) else null
     }
 
-    private fun trimExtendBoundaryIndex(point: Point2D, excludeSelectedLines: Boolean = false): Int? =
-        trimExtendBoundaryHit(point, excludeSelectedLines)?.index
+    private fun trimExtendBoundaryIndex(point: Point2D, excludeSelectedTargets: Boolean = false): Int? =
+        trimExtendBoundaryHit(point, excludeSelectedTargets)?.index
 
     /**
-     * EX：落点命中边界对象时，把选区里所有能延伸到该边界的直线都算出来（按选中索引升序）。
-     * 不再只挑最近一条；没有选中直线 / 一条都碰不到该边界返回空列表。
+     * EX：落点命中边界对象时，把选区里所有 isExtendableTarget 目标逐条延伸到该边界
+     * （按选中索引升序）；一条都碰不到该边界返回空列表。
      */
-    private fun collectBoundaryExtends(boundaryIdx: Int): List<TrimExtend.IndexedExtendPlan> {
+    private fun collectBoundaryExtends(boundaryIdx: Int): List<TrimExtendBatchPlan> {
         val boundary = _primitives.getOrNull(boundaryIdx) ?: return emptyList()
-        val (segs, circles) = LineSnap.buildPool(listOf(boundary))
-        val targets = _selection.value.selectedIndices.sorted().mapNotNull { i ->
-            val line = _primitives.getOrNull(i) as? DrawingPrimitive.LinePrimitive ?: return@mapNotNull null
-            i to line
+        if (!isEditLayerVisible(boundary.layerId)) return emptyList()
+        // 直接取缓存池里该边界图元的 CutCurve，避免每个 touch move 重复折线化
+        val boundaryCurves = ensureTrimExtendBoundaryPool().filter { it.ownerIndex == boundaryIdx }
+        if (boundaryCurves.isEmpty()) return emptyList()
+        val eps = trimExtendBoundaryEps
+        return _selection.value.selectedIndices.sorted().mapNotNull { i ->
+            val target = _primitives.getOrNull(i) ?: return@mapNotNull null
+            if (!TrimGeometry.isExtendableTarget(target)) return@mapNotNull null
+            val outcome = TrimGeometry.extendToBoundary(target, boundaryCurves, eps) ?: return@mapNotNull null
+            TrimExtendBatchPlan(i, outcome)
         }
-        return TrimExtend.extendAllToBoundary(targets, segs, circles)
     }
 
     /**
-     * EX 点边界批量优先判定：落点命中非选中直线边界对象、且比到选中直线更近（或没命中选中直线）时，
-     * 返回该边界图元索引；否则返回 null（继续走「点选中直线的那一半」单线口径）。
+     * EX 点边界批量优先判定：落点命中非选中可延伸目标的边界对象、且比到选中可延伸目标更近
+     * （或没命中可延伸目标）时，返回该边界图元索引；否则返回 null（走单目标口径）。
      */
     private fun preferredClickedBoundaryIndex(point: Point2D): Int? {
-        val boundaryHit = trimExtendBoundaryHit(point, excludeSelectedLines = true) ?: return null
+        val boundaryHit = trimExtendBoundaryHit(point, excludeSelectedTargets = true) ?: return null
         val targetHit = trimExtendTargetHit(point)
-        if (targetHit != null && targetHit.distance <= boundaryHit.distance) return null
+        val target = targetHit?.let { _primitives.getOrNull(it.index) }
+        if (targetHit != null && target != null && TrimGeometry.isExtendableTarget(target) &&
+            targetHit.distance <= boundaryHit.distance) return null
         return boundaryHit.index
     }
 
@@ -2485,7 +3473,7 @@ class DrawingViewModel(
         )
     }
 
-    /** 原地替换多条直线（索引不变）后刷新选区包围盒/旋转。 */
+    /** 原地替换目标图元（索引不变）后刷新选区包围盒/旋转。 */
     private fun refreshSelectionFrame() {
         val sel = _selection.value
         _selection.value = sel.copy(
@@ -2494,40 +3482,47 @@ class DrawingViewModel(
         )
     }
 
-    /** 命令态预览（手指落下/移动时算）：TR = 要剪掉的那段；EX = 从原端点到边界的延长线。 */
+    /** 折线世界长度（EX 批量预览挑最短一条用）。 */
+    private fun polylineLength(pts: List<Point2D>): Float {
+        var total = 0f
+        for (i in 1 until pts.size) {
+            val dx = pts[i].x - pts[i - 1].x
+            val dy = pts[i].y - pts[i - 1].y
+            total += sqrt(dx * dx + dy * dy)
+        }
+        return total
+    }
+
+    /** 命令态预览（手指落下/移动时算）：TR = 要剪掉的段（可能多段）；EX = 延长到边界的折线。 */
     private fun computeTrimExtendPreview(point: Point2D): TrimExtendPreview? {
         val mode = _trimExtendMode.value ?: return null
         if (mode == TrimExtendMode.EXTEND) {
             val boundaryIdx = preferredClickedBoundaryIndex(point)
             if (boundaryIdx != null) {
                 val batch = collectBoundaryExtends(boundaryIdx)
-                val plan = batch.minByOrNull {
-                    lenOf(it.plan.to.x - it.plan.from.x, it.plan.to.y - it.plan.from.y)
-                }?.plan ?: return null
-                return TrimExtendPreview(mode, plan.from.x, plan.from.y, plan.to.x, plan.to.y)
+                val plan = batch.minByOrNull { polylineLength(it.outcome.addedPreview) } ?: return null
+                return TrimExtendPreview(mode, listOf(plan.outcome.addedPreview))
             }
         }
-        val idx = trimExtendTargetIndex(point)
-        if (idx != null) {
-            val line = _primitives.getOrNull(idx) as? DrawingPrimitive.LinePrimitive ?: return null
-            val (segs, circles) = TrimExtend.buildBoundaries(_primitives, idx)
-            return when (mode) {
-                TrimExtendMode.TRIM -> {
-                    val plan = TrimExtend.trimAt(line, point, segs, circles) ?: return null
-                    TrimExtendPreview(mode, plan.removedFrom.x, plan.removedFrom.y, plan.removedTo.x, plan.removedTo.y)
-                }
-                TrimExtendMode.EXTEND -> {
-                    val plan = TrimExtend.extendAt(line, point, segs, circles) ?: return null
-                    TrimExtendPreview(mode, plan.from.x, plan.from.y, plan.to.x, plan.to.y)
-                }
+        val idx = trimExtendTargetIndex(point) ?: return null
+        val target = _primitives.getOrNull(idx) ?: return null
+        val boundaries = trimExtendBoundariesFor(idx)
+        val eps = trimExtendBoundaryEps
+        return when (mode) {
+            TrimExtendMode.TRIM -> {
+                val outcome = TrimGeometry.trimAt(target, point, boundaries, eps) ?: return null
+                TrimExtendPreview(mode, listOf(outcome.removedPreview))
+            }
+            TrimExtendMode.EXTEND -> {
+                val outcome = TrimGeometry.extendAt(target, point, boundaries, eps) ?: return null
+                TrimExtendPreview(mode, listOf(outcome.addedPreview))
             }
         }
-        return null
     }
 
     /**
      * 命令态抬手：按落点执行一次修剪/延伸 → 压一条撤销；执行完成或失败都不退出命令态、不清选区，
-     * 选区索引跟着图元替换重映射，可继续点选下一条线（或同一条线的另一段）。
+     * 选区索引跟着图元替换重映射，可继续点选下一个目标（或同一目标另一段）。
      */
     private fun commitTrimExtend() {
         val mode = _trimExtendMode.value ?: return
@@ -2535,7 +3530,7 @@ class DrawingViewModel(
         trimExtendPoint = null
         _trimExtendPreview.value = null
         if (point == null) return
-        // EX 优先处理「点中非选中直线边界对象」：批量延伸选区里所有能到达该边界的直线，一次一条撤销
+        // EX 优先处理「点中非选中可延伸目标的边界对象」：批量延伸选区里所有可延伸目标，一次一条撤销
         if (mode == TrimExtendMode.EXTEND) {
             val boundaryIdx = preferredClickedBoundaryIndex(point)
             if (boundaryIdx != null) {
@@ -2544,65 +3539,154 @@ class DrawingViewModel(
                     pushUndo()
                     for (item in plans) {
                         if (item.targetIndex in _primitives.indices) {
-                            _primitives[item.targetIndex] = item.plan.replacement
+                            _primitives[item.targetIndex] = item.outcome.replacement
                         }
                     }
+                    for (item in plans) remapSelectionAfterReplace(item.targetIndex, 1)
                     refreshSelectionFrame()
                     hasUnsavedChanges = true
+                    trimExtendBoundaryCache = null
                     autoSave()
                     return
                 }
-                val hasCandidateLine = _selection.value.selectedIndices.any {
-                    _primitives.getOrNull(it) is DrawingPrimitive.LinePrimitive
+                val hasExtendable = _selection.value.selectedIndices.any { i ->
+                    _primitives.getOrNull(i)?.let { TrimGeometry.isExtendableTarget(it) } == true
                 }
-                _fillMessage.value = if (!hasCandidateLine) "请先选中直线" else "这个方向没有可延伸到的边界"
+                _fillMessage.value = if (!hasExtendable) {
+                    "请先选中可延伸的图形（直线/圆弧/开放手绘/多段线）"
+                } else {
+                    "这个方向没有可延伸到的边界"
+                }
                 return
             }
         }
-        val idx = trimExtendTargetIndex(point)
-        val line = idx?.let { _primitives.getOrNull(it) as? DrawingPrimitive.LinePrimitive }
-        if (idx != null && line != null) {
-            val (segs, circles) = TrimExtend.buildBoundaries(_primitives, idx)
+        val idx = trimExtendTargetHit(point)?.index
+        val target = idx?.let { _primitives.getOrNull(it) }
+        if (idx != null && target != null) {
+            val boundaries = trimExtendBoundariesFor(idx)
+            val eps = trimExtendBoundaryEps
             when (mode) {
                 TrimExtendMode.TRIM -> {
-                    val plan = TrimExtend.trimAt(line, point, segs, circles)
-                    if (plan == null) {
+                    val outcome = TrimGeometry.trimAt(target, point, boundaries, eps)
+                    if (outcome == null) {
                         _fillMessage.value = "这里没有可修剪的（线没交到边界）"
                         return
                     }
                     pushUndo()
                     _primitives.removeAt(idx)
-                    _primitives.addAll(idx, plan.replacements)
-                    remapSelectionAfterReplace(idx, plan.replacements.size)
+                    _primitives.addAll(idx, outcome.replacements)
+                    remapSelectionAfterReplace(idx, outcome.replacements.size)
                 }
                 TrimExtendMode.EXTEND -> {
-                    val plan = TrimExtend.extendAt(line, point, segs, circles)
-                    if (plan == null) {
+                    val outcome = TrimGeometry.extendAt(target, point, boundaries, eps)
+                    if (outcome == null) {
                         _fillMessage.value = "这个方向没有可延伸到的边界"
                         return
                     }
                     pushUndo()
-                    _primitives[idx] = plan.replacement
+                    _primitives[idx] = outcome.replacement
                     remapSelectionAfterReplace(idx, 1)
                 }
             }
             hasUnsavedChanges = true
+            trimExtendBoundaryCache = null
             autoSave()
             return
         }
-        // 落点不在选中直线旁：EX 给提示但不退出命令态/不清选区
+        // 落点不在选中目标旁：EX 给提示但不退出命令态/不清选区
         if (mode == TrimExtendMode.EXTEND) {
-            val hasCandidateLine = _selection.value.selectedIndices.any {
-                _primitives.getOrNull(it) is DrawingPrimitive.LinePrimitive
+            val hasExtendable = _selection.value.selectedIndices.any { i ->
+                _primitives.getOrNull(i)?.let { TrimGeometry.isExtendableTarget(it) } == true
             }
             _fillMessage.value = when {
-                !hasCandidateLine -> "请先选中直线"
+                !hasExtendable -> "请先选中可延伸的图形（直线/圆弧/开放手绘/多段线）"
                 trimExtendBoundaryIndex(point) == null -> "请点要延伸的那一端或边界对象"
                 else -> "这个方向没有可延伸到的边界"
             }
             return
         }
-        // 修剪落点在空白处（没点到选中的直线）：不改动、留在命令态
+        // 修剪落点在空白处（没点到选中的目标）：不改动、留在命令态
+    }
+
+    // ═══════════════════════════════════════════════════════
+    //  OFFSET 偏移命令态（选中可偏移对象 → 点「偏移」→ 点要偏的一侧生成副本，可连续）
+    // ═══════════════════════════════════════════════════════
+
+    /** 进入偏移命令态：选区里要有可偏移对象（直线/正圆/正圆弧/矩形/多段线，含弧段多段线可偏移）。 */
+    fun beginOffsetMode() {
+        val hasTarget = _selection.value.selectedIndices.any { i ->
+            _primitives.getOrNull(i)?.let { OffsetOps.isOffsettable(it) } == true
+        }
+        if (!hasTarget) {
+            _fillMessage.value = "请先选中可偏移的图形（直线/正圆/圆弧/矩形/多段线）"
+            return
+        }
+        if (_trimExtendMode.value != null) cancelTrimExtend()
+        if (_stretchStage.value != null) cancelStretch()
+        _offsetMode.value = true
+        _offsetPreview.value = null
+        offsetPoint = null
+        offsetHitIndex = -1
+    }
+
+    /** 退出偏移命令态（取消按钮 / 返回键 / 切工具 / 清选区 / 撤销重做 / 图层操作 / 清空 / 选择动作 / 临时橡皮）。 */
+    fun cancelOffsetMode() {
+        _offsetMode.value = false
+        _offsetPreview.value = null
+        offsetPoint = null
+        offsetHitIndex = -1
+    }
+
+    /** 设置偏移距离（世界单位 > 0，非法/≤0 忽略）；持久化到会话设置。 */
+    fun setOffsetDistance(value: Float) {
+        if (!value.isFinite() || value <= 0f) return
+        _offsetDistance.value = value
+        saveSettings()
+    }
+
+    private data class OffsetHit(val index: Int, val distance: Float)
+
+    /** 命令态命中：扫选区里 isOffsettable 的图元，容差同点选（屏幕 40px），最近者胜。 */
+    private fun offsetTargetHit(point: Point2D): OffsetHit? {
+        var bestIdx = -1
+        var bestDist = Float.MAX_VALUE
+        for (i in _selection.value.selectedIndices) {
+            val p = _primitives.getOrNull(i) ?: continue
+            if (!OffsetOps.isOffsettable(p)) continue
+            val d = p.distanceTo(point)
+            if (d < bestDist) { bestDist = d; bestIdx = i }
+        }
+        val tol = 40f / canvasScale
+        return if (bestIdx >= 0 && bestDist <= tol) OffsetHit(bestIdx, bestDist) else null
+    }
+
+    /** 命令态预览（手指落下/移动时算）：命中目标 → 按落点所在一侧偏移 distance；无命中/无解 → null。 */
+    private fun computeOffsetPreview(point: Point2D): DrawingPrimitive? {
+        val hit = offsetTargetHit(point)
+        offsetHitIndex = hit?.index ?: -1
+        val target = hit?.let { _primitives.getOrNull(it.index) } ?: return null
+        return OffsetOps.offsetBy(target, point, _offsetDistance.value)
+    }
+
+    /**
+     * 命令态抬手：有预览 → 压一条撤销、把新副本追加到 _primitives 末尾（避免选区索引平移）、
+     * 源对象与选区保持（可连续偏移同一源）；不自动选中新对象；提交后仍留在命令态。
+     */
+    private fun commitOffset() {
+        val point = offsetPoint
+        offsetPoint = null
+        val preview = _offsetPreview.value
+        _offsetPreview.value = null
+        val hitIdx = offsetHitIndex
+        offsetHitIndex = -1
+        if (preview == null) {
+            _fillMessage.value = if (point != null && hitIdx >= 0) "偏移距离过大，无法向该侧偏移" else "请点对象的一侧"
+            return
+        }
+        pushUndo()
+        _primitives.add(preview)
+        hasUnsavedChanges = true
+        autoSave()
     }
 
     // ═══════════════════════════════════════════════════════
@@ -2611,6 +3695,7 @@ class DrawingViewModel(
 
     /** 进入 S（拉伸）命令态：选区里要有可拉伸的对象（旋转矩形不在其内）。 */
     fun beginStretch() {
+        if (_offsetMode.value) cancelOffsetMode()
         val ok = _selection.value.selectedIndices.any { i ->
             _primitives.getOrNull(i)?.let { StretchOps.isStretchable(it) } == true
         }
@@ -2778,6 +3863,7 @@ class DrawingViewModel(
             bounds = computeSelectionBounds(indices),
             rotation = computeSelectionRotation(indices)
         )
+        syncSelectedPolylineVertex()
     }
 
     fun moveSelectedPrimitives(dx: Float, dy: Float) {
@@ -2796,6 +3882,8 @@ class DrawingViewModel(
 
     /** 一次端点拖动会话只压一次撤销快照（松手由 finishSelectionDrag 复位） */
     private var lineEndpointUndoPushed = false
+    /** 一次圆弧手柄拖动会话只压一次撤销快照（松手由 finishSelectionDrag 复位） */
+    private var arcHandleUndoPushed = false
 
     /**
      * 单选直线拖动端点：直接改图元几何（不走 selection 变换参数），另一端固定。
@@ -2817,9 +3905,38 @@ class DrawingViewModel(
         hasUnsavedChanges = true
     }
 
+    /**
+     * 单选圆弧手柄直接写回（ArcEditOverlay 回调）：保留原图元样式字段，只改几何；
+     * 一次拖动会话只压一条撤销（松手由 finishSelectionDrag 复位并落盘）。
+     */
+    fun updateSelectedArcPrimitive(newArc: DrawingPrimitive.ArcPrimitive) {
+        val idx = _selection.value.selectedIndices.singleOrNull() ?: return
+        val cur = _primitives.getOrNull(idx) as? DrawingPrimitive.ArcPrimitive ?: return
+        val spec = newArc.toArcSpec()
+        // 非法几何 / 整圆脏数据不写回，保持上一有效帧
+        if (!ArcMath.isRenderable(spec) || ArcMath.isFullTurn(spec)) return
+        val fixed = newArc.copy(
+            color = cur.color,
+            strokeWidth = cur.strokeWidth,
+            layerId = cur.layerId,
+            lineStyle = cur.lineStyle,
+            lineScaleFactor = cur.lineScaleFactor
+        )
+        if (!arcHandleUndoPushed) { pushUndo(); arcHandleUndoPushed = true }
+        _primitives[idx] = fixed
+        // 几何改了，选择框/朝向必须跟着刷新（后续阵列/缩放/旋转按新包围盒计算）
+        _selection.value = _selection.value.copy(
+            bounds = computeSelectionBounds(setOf(idx)),
+            rotation = computeSelectionRotation(setOf(idx))
+        )
+        hasUnsavedChanges = true
+    }
+
     /** 一次选择拖动结束：端点会话标记复位；有未收尾的变换会话先烘焙，再落盘。 */
     fun finishSelectionDrag() {
         lineEndpointUndoPushed = false
+        arcHandleUndoPushed = false
+        polylineHandleUndoPushed = false
         if (_transformState != null) {
             finalizeSelectionTransform()
             return
@@ -3011,6 +4128,8 @@ class DrawingViewModel(
     // ═══════════════════════════════════════════════════════
 
     fun executeSelectionAction(action: SelectionAction) {
+        // 选择动作会改写选区/删除图元（索引变化）：先退出偏移命令态，避免选区悬空错位
+        if (_offsetMode.value) cancelOffsetMode()
         when (action) {
             SelectionAction.PROPERTIES -> {
                 if (_selection.value.selectedIndices.isEmpty()) return
@@ -3036,6 +4155,7 @@ class DrawingViewModel(
         if (_trimExtendMode.value != null) cancelTrimExtend()
         val indices = _selection.value.selectedIndices
         if (indices.isEmpty()) return
+        clearPolylineEditState()
         pushUndo()
         when (action) {
             SelectionAction.DELETE -> {
@@ -3048,7 +4168,8 @@ class DrawingViewModel(
                 for (cp in _clipboard) _primitives.add(cp.shiftPrimitive(30f, 30f))
                 val newIndices = (beforeSize until _primitives.size).toSet()
                 _selection.value = SelectionState(selectedIndices = newIndices, bounds = computeSelectionBounds(newIndices),
-                    rotation = computeSelectionRotation(newIndices))
+                    rotation = computeSelectionRotation(newIndices),
+                    hideMidpoints = hideMidpointsForSelection(_primitives, newIndices))
                 autoSave(); return
             }
             SelectionAction.CUT -> {
@@ -3062,7 +4183,8 @@ class DrawingViewModel(
                 val newIndices = pasteClipboard()
                 if (newIndices.isNotEmpty()) {
                     _selection.value = SelectionState(selectedIndices = newIndices, bounds = computeSelectionBounds(newIndices),
-                        rotation = computeSelectionRotation(newIndices))
+                        rotation = computeSelectionRotation(newIndices),
+                        hideMidpoints = hideMidpointsForSelection(_primitives, newIndices))
                 }
                 autoSave(); return
             }
@@ -3181,6 +4303,57 @@ class DrawingViewModel(
         autoSave()
     }
 
+    /** 「连成多段线」端点配对容差：屏幕 11dp 折算到世界单位（随画布缩放）。 */
+    private fun joinEndpointToleranceWorld(): Float {
+        val cs = _canvasScale.value.coerceAtLeast(CANVAS_SCALE_MIN)
+        val d = polylineDensity()
+        return if (d.isFinite() && d > 0f) JOIN_ENDPOINTS_TOLERANCE_DP * d / cs else 0f
+    }
+
+    /**
+     * 「连成多段线」：把选中的多条首尾相接的直线 / 正圆弧 / 开放多段线合成为一条多段线。
+     *
+     * 与「合并」同一替换模式：在最小选中下标处插入结果、删除其余选中图元，
+     * 结果成为唯一选中项（刷新 bounds / rotation / hideMidpoints）。成功压一条撤销并落盘；
+     * 失败只走一次性提示 [_fillMessage]，不弹窗、不改动画布数据。
+     */
+    fun joinSelectedIntoPolyline() {
+        val indices = _selection.value.selectedIndices
+        if (indices.size < 2) return
+        if (!PolylineJoin.canJoinPolyline(_primitives.toList(), indices)) {
+            _fillMessage.value = PolylineJoin.FAIL_UNSUPPORTED
+            return
+        }
+        val sorted = indices.sorted()
+        val selected = sorted.mapNotNull { _primitives.getOrNull(it) }
+        if (selected.size != sorted.size) {
+            _fillMessage.value = PolylineJoin.FAIL_UNSUPPORTED
+            return
+        }
+        val outcome = PolylineJoin.join(selected, joinEndpointToleranceWorld())
+        if (outcome is JoinOutcome.Failure) {
+            _fillMessage.value = outcome.reason
+            return
+        }
+        val joined = (outcome as JoinOutcome.Success).polyline
+
+        val insertIndex = sorted.first()
+        pushUndo()
+        for (i in sorted.sortedDescending()) _primitives.removeAt(i)
+        _primitives.add(insertIndex, joined)
+        val newIndices = setOf(insertIndex)
+        _selection.value = SelectionState(
+            selectedIndices = newIndices,
+            bounds = computeSelectionBounds(newIndices),
+            rotation = computeSelectionRotation(newIndices),
+            hideMidpoints = hideMidpointsForSelection(_primitives, newIndices)
+        )
+        clearPolylineEditState()
+        _fillMessage.value = null
+        hasUnsavedChanges = true
+        autoSave()
+    }
+
     /**
      * 「炸开」：把选中的块引用替换为其块定义内容图元（单层；嵌套块仍保留为块引用）。
      *
@@ -3202,15 +4375,11 @@ class DrawingViewModel(
         pushUndo()
         _primitives.clear()
         _primitives.addAll(result.primitives)
-        val hideMp = result.selectedIndices.isNotEmpty() && result.selectedIndices.all { i ->
-            val p = result.primitives.getOrNull(i)
-            p is DrawingPrimitive.TextPrimitive || p is DrawingPrimitive.NumberLabelPrimitive
-        }
         _selection.value = SelectionState(
             selectedIndices = result.selectedIndices,
             bounds = computeSelectionBounds(result.selectedIndices),
             rotation = computeSelectionRotation(result.selectedIndices),
-            hideMidpoints = hideMp
+            hideMidpoints = hideMidpointsForSelection(result.primitives, result.selectedIndices)
         )
         _fillMessage.value = if (result.skippedCount > 0) {
             "已炸开；${result.skippedCount} 个块定义缺失或为空，已保持原样"
@@ -3353,6 +4522,8 @@ class DrawingViewModel(
                 is DrawingPrimitive.RectanglePrimitive -> p.copy(lineStyle = ns)
                 is DrawingPrimitive.CirclePrimitive -> p.copy(lineStyle = ns)
                 is DrawingPrimitive.LinePrimitive -> p.copy(lineStyle = ns)
+                is DrawingPrimitive.ArcPrimitive -> p.copy(lineStyle = ns)
+                is DrawingPrimitive.PolylinePrimitive -> p.copy(lineStyle = ns)
                 is DrawingPrimitive.BlockRefPrimitive -> p.copy(lineStyle = ns)
                 else -> p
             }
@@ -3381,6 +4552,8 @@ class DrawingViewModel(
                 is DrawingPrimitive.RectanglePrimitive -> p.copy(lineStyle = ls)
                 is DrawingPrimitive.CirclePrimitive -> p.copy(lineStyle = ls)
                 is DrawingPrimitive.LinePrimitive -> p.copy(lineStyle = ls)
+                is DrawingPrimitive.ArcPrimitive -> p.copy(lineStyle = ls)
+                is DrawingPrimitive.PolylinePrimitive -> p.copy(lineStyle = ls)
                 is DrawingPrimitive.BlockRefPrimitive -> p.copy(lineStyle = ls)
                 else -> p
             }
@@ -3516,6 +4689,8 @@ class DrawingViewModel(
 
     fun enterBlockDraft() {
         _blockDraft.value = BlockDraft(); _currentTool.value = ToolType.FREEHAND
+        syncCircleArcToolState()
+        syncPolylineToolState()
     }
 
     fun addToBlockDraft(points: List<Point2D>) {
@@ -3532,16 +4707,26 @@ class DrawingViewModel(
         val bounds = computeBlockBounds(draft.primitives)
         _blockDefs.add(BlockDef(id = id, name = name, primitives = draft.primitives.toList(), snapPoints = draft.snapPoints.toList(), bounds = bounds))
         _blockDraft.value = null; _currentTool.value = ToolType.SELECT
+        syncCircleArcToolState()
+        syncPolylineToolState()
         return true
     }
 
-    fun cancelBlockDraft() { _blockDraft.value = null; _editingBlockId.value = null; _currentTool.value = ToolType.SELECT }
+    fun cancelBlockDraft() {
+        _blockDraft.value = null; _editingBlockId.value = null; _currentTool.value = ToolType.SELECT
+        syncCircleArcToolState()
+        syncPolylineToolState()
+    }
 
     // ─── DXF 导入 ───
     /** 已确认待放置的导入基元：主画布下一次点击时以点击点为包围盒中心放置 */
     private val _pendingImportPrims = mutableStateOf<List<DrawingPrimitive>?>(null)
     val pendingImportPrims: List<DrawingPrimitive>? get() = _pendingImportPrims.value
-    fun setPendingImport(prims: List<DrawingPrimitive>) { _pendingImportPrims.value = prims }
+    fun setPendingImport(prims: List<DrawingPrimitive>) {
+        clearPolylineDraft()
+        clearPolylineEditState()
+        _pendingImportPrims.value = prims
+    }
     fun clearPendingImport() { _pendingImportPrims.value = null }
 
     /** 进入块编辑器前的统一收口：清掉主画布临时模式/选区，避免串数据或 setTool 被阵列模式挡住。 */
@@ -3552,6 +4737,12 @@ class DrawingViewModel(
         blockEditorPendingFillStart = null
         if (_pendingEdit.value.isActive()) cancelPendingEdit()
         _currentPrimitive.value = null
+        // 进入块编辑器会复用主画布工具/选择状态：清主画布圆弧草稿并退出圆弧创建态（块编辑器不提供画弧）
+        clearCircleArcDraft()
+        circleArcStage = CircleArcStage.IDLE
+        // 多段线 v1 块编辑器不支持创建/顶点编辑：清草稿与顶点选中
+        syncPolylineToolState()
+        clearPolylineEditState()
         // clearSelection 同时退出主画布 TR/EX / S 命令态并清主画布选区
         clearSelection()
     }
@@ -3561,6 +4752,8 @@ class DrawingViewModel(
         enterBlockEditor()
         for (p in prims) _blockEditorPrimitives.add(p.withLayerId(1))
         _currentTool.value = ToolType.SELECT
+        syncCircleArcToolState()
+        syncPolylineToolState()
         clearBlockEditorSelection()
         blockEditorFitPending = true
     }
@@ -3643,6 +4836,8 @@ class DrawingViewModel(
         _blockEditorUndoHistory.clear(); _blockEditorRedoHistory.clear()
         _canBlockEditorUndo.value = false; _canBlockEditorRedo.value = false
         _currentTool.value = ToolType.FREEHAND
+        syncCircleArcToolState()
+        syncPolylineToolState()
         // 已有图块可能来自 DXF 导入/大坐标/视口平移：按内容适配一次视图，避免内容在屏外导致选不中
         blockEditorFitPending = true
         return true
@@ -3737,6 +4932,8 @@ class DrawingViewModel(
         _canBlockEditorUndo.value = false; _canBlockEditorRedo.value = false
         blockEditorFitPending = false
         _currentTool.value = ToolType.FREEHAND
+        syncCircleArcToolState()
+        syncPolylineToolState()
     }
 
     fun blockEditorStartPrimitive(start: Point2D) {
@@ -3798,6 +4995,20 @@ class DrawingViewModel(
                                         cutEndMarkers(seg, p.points.first(), p.points.last(), p.isClosed)))
                             }
                         }
+                    }
+                }
+                is DrawingPrimitive.PolylinePrimitive -> {
+                    if (!eraserHitBounds(p, point, rSq)) continue
+                    if (!PolylineMath.eraserHit(p, point, sqrt(rSq))) continue
+                    if (_fineEraseEnabled.value) {
+                        val pieces = PolylineMath.splitAtCircle(p, point, rSq, POLYLINE_ERASE_EPS)
+                        // 仅内部命中、圆内没有路径片段（闭合多段线）：细擦保持原对象不动
+                        if (!(pieces.size == 1 && pieces[0] === p)) {
+                            toRemove.add(i)
+                            toAdd.addAll(pieces)
+                        }
+                    } else {
+                        toRemove.add(i)
                     }
                 }
                 else -> {
@@ -4220,9 +5431,36 @@ class DrawingViewModel(
         )
     }
 
+    /**
+     * 块编辑器：单选圆弧手柄直接写回（ArcEditOverlay 回调）。保留原图元样式，只改几何；
+     * 一次拖动只压一条撤销（松手由 blockEditorFinishSelectionDrag 复位；块编辑器不落盘）。
+     */
+    fun blockEditorUpdateSelectedArcPrimitive(newArc: DrawingPrimitive.ArcPrimitive) {
+        val idx = _blockEditorSelection.value.selectedIndices.singleOrNull() ?: return
+        val cur = _blockEditorPrimitives.getOrNull(idx) as? DrawingPrimitive.ArcPrimitive ?: return
+        val spec = newArc.toArcSpec()
+        if (!ArcMath.isRenderable(spec) || ArcMath.isFullTurn(spec)) return
+        val fixed = newArc.copy(
+            color = cur.color,
+            strokeWidth = cur.strokeWidth,
+            layerId = cur.layerId,
+            lineStyle = cur.lineStyle,
+            lineScaleFactor = cur.lineScaleFactor
+        )
+        if (!blockEditorArcHandleUndoPushed) {
+            blockEditorPushUndo(); blockEditorArcHandleUndoPushed = true
+        }
+        _blockEditorPrimitives[idx] = fixed
+        _blockEditorSelection.value = _blockEditorSelection.value.copy(
+            bounds = blockEditorSelectionBounds(setOf(idx)),
+            rotation = intrinsicRotationOf(_blockEditorPrimitives, setOf(idx))
+        )
+    }
+
     /** 一次拖动结束：端点会话标记复位；有未收尾的变换会话先烘焙。块编辑器不落盘（保存/退出统一处理）。 */
     fun blockEditorFinishSelectionDrag() {
         blockEditorEndpointUndoPushed = false
+        blockEditorArcHandleUndoPushed = false
         if (_blockEditorTransformState != null) {
             blockEditorFinalizeTransform()
         }
@@ -4272,6 +5510,7 @@ class DrawingViewModel(
         if (_blockEditorUndoHistory.isEmpty()) return
         _blockEditorCurrent.value = null
         _blockEditorPendingEdit.value = PendingEdit()
+        blockEditorArcHandleUndoPushed = false
         clearBlockEditorSelection()
         _blockEditorRedoHistory.add(_blockEditorPrimitives.toList())
         _blockEditorPrimitives.clear()
@@ -4284,6 +5523,7 @@ class DrawingViewModel(
         if (_blockEditorRedoHistory.isEmpty()) return
         _blockEditorCurrent.value = null
         _blockEditorPendingEdit.value = PendingEdit()
+        blockEditorArcHandleUndoPushed = false
         clearBlockEditorSelection()
         _blockEditorUndoHistory.add(_blockEditorPrimitives.toList())
         if (_blockEditorUndoHistory.size > MAX_UNDO_HISTORY) _blockEditorUndoHistory.removeAt(0)
@@ -4298,6 +5538,8 @@ class DrawingViewModel(
     // ═══════════════════════════════════════════════════════
 
     fun addLayer(name: String) {
+        if (_offsetMode.value) cancelOffsetMode()
+        clearCircleArcStateOnDocumentMutation()
         pushUndo()
         val newId = (_layers.maxOfOrNull { it.id } ?: 0) + 1
         // 新图层插入到当前选中图层之上
@@ -4310,7 +5552,9 @@ class DrawingViewModel(
     fun addLayerWithName(name: String) { addLayer(name) }
 
     fun duplicateLayer(id: Int) {
+        if (_offsetMode.value) cancelOffsetMode()
         val src = _layers.find { it.id == id } ?: return
+        clearCircleArcStateOnDocumentMutation()
         pushUndo()
         val newId = (_layers.maxOfOrNull { it.id } ?: 0) + 1
         val srcIdx = _layers.indexOfFirst { it.id == id }
@@ -4327,6 +5571,8 @@ class DrawingViewModel(
     }
 
     fun mergeLayers(srcId: Int, dstId: Int) {
+        if (_offsetMode.value) cancelOffsetMode()
+        clearCircleArcStateOnDocumentMutation()
         pushUndo()
         for (i in _primitives.indices) {
             val p = _primitives[i]
@@ -4336,6 +5582,7 @@ class DrawingViewModel(
     }
 
     fun toggleLayerVisibility(id: Int) {
+        if (_offsetMode.value) cancelOffsetMode()
         if (id == 0) return  // 图层0不可隐藏
         val idx = _layers.indexOfFirst { it.id == id }
         if (idx < 0) return
@@ -4345,10 +5592,12 @@ class DrawingViewModel(
             val fallback = _layers.withIndex()
                 .filter { it.value.id != id && it.value.isVisible }
                 .minByOrNull { abs(it.index - idx) } ?: return
+            clearCircleArcStateOnDocumentMutation()
             pushUndo()
             _layers[idx] = layer.copy(isVisible = false)
             _activeLayerId.value = fallback.value.id
         } else {
+            clearCircleArcStateOnDocumentMutation()
             pushUndo()
             _layers[idx] = layer.copy(isVisible = !layer.isVisible)
         }
@@ -4369,10 +5618,12 @@ class DrawingViewModel(
     }
 
     fun deleteLayer(id: Int) {
+        if (_offsetMode.value) cancelOffsetMode()
         if (id == 0) return  // 图层0不可删除
         if (_layers.size <= 1) return
         if (_trimExtendMode.value != null) cancelTrimExtend()
         if (_stretchStage.value != null) cancelStretch()
+        clearCircleArcStateOnDocumentMutation()
         pushUndo()
         removeLayerInternal(id)
     }
@@ -4385,16 +5636,19 @@ class DrawingViewModel(
     }
 
     fun moveLayer(fromIndex: Int, toIndex: Int) {
+        if (_offsetMode.value) cancelOffsetMode()
         val zeroIdx = _layers.indexOfLast { it.id == 0 }
         // 不允许移动图层0，也不允许移动到图层0之后
         if (fromIndex == zeroIdx || toIndex > zeroIdx || toIndex < 0) return
         if (fromIndex == toIndex) return
+        clearCircleArcStateOnDocumentMutation()
         pushUndo()
         val layer = _layers.removeAt(fromIndex)
         _layers.add(toIndex, layer)
     }
 
     fun mergeLayerDown(id: Int) {
+        if (_offsetMode.value) cancelOffsetMode()
         if (id == 0) return  // 图层0不能向下合并
         val idx = _layers.indexOfFirst { it.id == id }
         if (idx < 0) return
@@ -4403,6 +5657,7 @@ class DrawingViewModel(
         if (belowIdx >= _layers.size) return
         val belowId = _layers[belowIdx].id
         // 记撤销
+        clearCircleArcStateOnDocumentMutation()
         pushUndo()
         // 把当前层的所有基元移到下层
         for (i in _primitives.indices) {
@@ -4414,6 +5669,8 @@ class DrawingViewModel(
     }
 
     fun renameLayer(id: Int, name: String) {
+        if (_offsetMode.value) cancelOffsetMode()
+        clearCircleArcStateOnDocumentMutation()
         pushUndo()
         val idx = _layers.indexOfFirst { it.id == id }
         if (idx >= 0) _layers[idx] = _layers[idx].copy(name = name)
@@ -4424,28 +5681,52 @@ class DrawingViewModel(
     // ═══════════════════════════════════════════════════════
 
     fun undo() {
+        // 多段线草稿期：顶栏撤销 = 退一点（不动 undoHistory、不落盘）
+        if (polylineDraft.isNotEmpty()) {
+            undoLastPolylineVertex()
+            return
+        }
+        if (_offsetMode.value) cancelOffsetMode()
         if (undoHistory.isEmpty()) return
         if (_trimExtendMode.value != null) cancelTrimExtend()
         if (_stretchStage.value != null) cancelStretch()
         _currentPrimitive.value = null; _pendingEdit.value = PendingEdit()
+        // 撤销恢复后清圆弧草稿/待确认并同步创建态（圆弧模式连续画弧），复位手柄撤销去重标记
+        syncCircleArcToolState()
+        syncPolylineToolState()
+        arcHandleUndoPushed = false
+        lineEndpointUndoPushed = false
         redoHistory.add(takeSnapshot())
         restoreSnapshot(undoHistory.removeLast())
         _canUndo.value = undoHistory.isNotEmpty(); _canRedo.value = true
         _transformState = null; _eraserUndoPushed = false
+        clearPolylineEditState()
     }
 
     fun redo() {
+        // 多段线草稿期：重做 no-op（草稿尚未落盘）
+        if (polylineDraft.isNotEmpty()) return
+        if (_offsetMode.value) cancelOffsetMode()
         if (redoHistory.isEmpty()) return
         if (_trimExtendMode.value != null) cancelTrimExtend()
         if (_stretchStage.value != null) cancelStretch()
         _currentPrimitive.value = null; _pendingEdit.value = PendingEdit()
+        // 重做恢复后清圆弧草稿/待确认并同步创建态，复位手柄撤销去重标记
+        syncCircleArcToolState()
+        syncPolylineToolState()
+        arcHandleUndoPushed = false
+        lineEndpointUndoPushed = false
         undoHistory.add(takeSnapshot())
         restoreSnapshot(redoHistory.removeLast())
         _canUndo.value = true; _canRedo.value = redoHistory.isNotEmpty()
         _transformState = null; _eraserUndoPushed = false
+        clearPolylineEditState()
     }
 
     fun clearAll() {
+        if (_offsetMode.value) cancelOffsetMode()
+        // 清空动作同时丢弃圆弧草稿；待确认弧一并丢弃并复位正交会话
+        clearCircleArcStateOnDocumentMutation()
         if (_primitives.isEmpty()) return
         if (_trimExtendMode.value != null) cancelTrimExtend()
         pushUndo()
@@ -5062,6 +6343,11 @@ class DrawingViewModel(
         clearSelection()
         _pendingEdit.value = PendingEdit()
         _currentPrimitive.value = null
+        // 新图纸不继承圆弧草稿/待确认；按圆弧开关 + 当前工具同步创建态
+        syncCircleArcToolState()
+        // 新图纸不继承多段线草稿/吸附池与顶点选中
+        syncPolylineToolState()
+        clearPolylineEditState()
         _imageManageActive.value = false
         _imgSelectedId.value = null
     }
@@ -5147,6 +6433,8 @@ class DrawingViewModel(
                 is DrawingPrimitive.RectanglePrimitive -> eraseRect(p, worldPoint, rSq, toRemove, toAdd)
                 is DrawingPrimitive.CirclePrimitive -> eraseCircle(p, worldPoint, rSq, toRemove, toAdd)
                 is DrawingPrimitive.LinePrimitive -> eraseLine(p, worldPoint, rSq, toRemove, toAdd)
+                is DrawingPrimitive.ArcPrimitive -> eraseArc(p, worldPoint, rSq, toRemove)
+                is DrawingPrimitive.PolylinePrimitive -> erasePolyline(p, worldPoint, rSq, toRemove, toAdd)
                 is DrawingPrimitive.NumberLabelPrimitive -> {
                     // 文字/数字大小不受线型比例影响，命中检测与渲染一致（strokeScale=1）
                     if (textHitByEraser(p.x, p.y, p.value.toString(), p.fontSize, p.rotation, worldPoint, rSq, 1f)) toRemove.add(p)
@@ -5426,6 +6714,40 @@ class DrawingViewModel(
         }
     }
 
+    /**
+     * 圆弧擦除（P0 整段删除，与圆/椭圆的粗擦一致）：按 [ArcMath.fencePolyline] 采样折线
+     * 与橡皮圆求交/含点判定，命中即整条移除；P1 再像 eraseCircle 一样按交点切分成子弧段。
+     */
+    private fun eraseArc(p: DrawingPrimitive.ArcPrimitive, center: Point2D, rSq: Float,
+                         toRemove: MutableList<DrawingPrimitive>) {
+        val pts = ArcMath.fencePolyline(p.toArcSpec())
+        if (pts.isNotEmpty() && shapeHitByEraser(pts, center, rSq, isClosed = false)) {
+            toRemove.add(p)
+        }
+    }
+
+    /**
+     * 多段线擦除：
+     *  - 命中判定见 [PolylineMath.eraserHit]（笔触到路径距离 ≤ radius，或闭合多段线内部命中）；
+     *  - `_fineEraseEnabled=true` 细擦：`PolylineMath.splitAtCircle` 按擦除圆切段，圆内片段丢弃，
+     *    圆外片段生成开放多段线（弧段重算 bulge、最短残段过滤同 splitFreehand）；
+     *    仅内部命中而路径未进圆（闭合多段线）时保持原对象不动；
+     *  - `_fineEraseEnabled=false` 粗擦（口径）：整条删除。
+     * 外层循环已做图层检查与 eraserHitBounds 粗筛。
+     */
+    private fun erasePolyline(p: DrawingPrimitive.PolylinePrimitive, center: Point2D, rSq: Float,
+                              toRemove: MutableList<DrawingPrimitive>, toAdd: MutableList<DrawingPrimitive>) {
+        if (!PolylineMath.eraserHit(p, center, sqrt(rSq))) return
+        if (_fineEraseEnabled.value) {
+            val pieces = PolylineMath.splitAtCircle(p, center, rSq, POLYLINE_ERASE_EPS)
+            if (pieces.size == 1 && pieces[0] === p) return
+            toRemove.add(p)
+            toAdd.addAll(pieces)
+        } else {
+            toRemove.add(p)
+        }
+    }
+
     private fun eraseRangeLabel(p: DrawingPrimitive.RangeLabelPrimitive, center: Point2D, rSq: Float,
                                 toRemove: MutableList<DrawingPrimitive>) {
         val arrowLen = maxOf(80f * p.arrowSpan, 20f)
@@ -5597,6 +6919,8 @@ class DrawingViewModel(
             putBoolean(KEY_FINE_ERASE, _fineEraseEnabled.value)
             putBoolean(KEY_RECT_SQUARE, _rectangleSquareMode.value)
             putBoolean(KEY_CIRCLE_MODE, _circleCircleMode.value)
+            putBoolean(KEY_CIRCLE_ARC_MODE, _circleArcMode.value)
+            putBoolean(KEY_POLYLINE_MODE, _polylineMode.value)
             putBoolean(KEY_LINE_SNAP, _lineSnapMode.value)
             putBoolean(KEY_LANDSCAPE, _isLandscape.value)
             putBoolean(KEY_ORTHO, _orthoMode.value)
@@ -5606,6 +6930,7 @@ class DrawingViewModel(
             putFloat(KEY_NARR_GAP, _numArrayLabel.value.gap)
             putFloat(KEY_NARR_ROTATION, _numArrayLabel.value.rotationDeg)
             putBoolean(KEY_NARR_CIRCLED, _numArrayLabel.value.circled)
+            putFloat(KEY_OFFSET_DIST, _offsetDistance.value)
             apply()
         }
     }
@@ -5644,6 +6969,19 @@ class DrawingViewModel(
         _fineEraseEnabled.value = p.getBoolean(KEY_FINE_ERASE, true)
         _rectangleSquareMode.value = p.getBoolean(KEY_RECT_SQUARE, false)
         _circleCircleMode.value = p.getBoolean(KEY_CIRCLE_MODE, false)
+        _circleArcMode.value = p.getBoolean(KEY_CIRCLE_ARC_MODE, false)
+        // 多段线开关持久化；工具不是 LINE 时保留开关但惰性（与圆弧模式一致），草稿不持久化
+        _polylineMode.value = p.getBoolean(KEY_POLYLINE_MODE, false)
+        clearPolylineDraft()
+        clearPolylineEditState()
+        // 圆弧模式与正圆互斥；重进画布处于圆弧模式但草稿为空，圆形工具下置 ARMED
+        if (_circleArcMode.value) {
+            _circleCircleMode.value = false
+            clearCircleArcDraft()
+            circleArcStage = if (_currentTool.value == ToolType.CIRCLE) CircleArcStage.ARMED else CircleArcStage.IDLE
+        } else {
+            circleArcStage = CircleArcStage.IDLE
+        }
         _lineSnapMode.value = p.getBoolean(KEY_LINE_SNAP, false)
         _isLandscape.value = p.getBoolean(KEY_LANDSCAPE, false)
         _orthoMode.value = p.getBoolean(KEY_ORTHO, false)
@@ -5654,5 +6992,7 @@ class DrawingViewModel(
             gap = p.getFloat(KEY_NARR_GAP, 100f),
             rotationDeg = p.getFloat(KEY_NARR_ROTATION, if (p.getBoolean(KEY_NARR_VERTICAL, false)) 90f else 0f),
             circled = p.getBoolean(KEY_NARR_CIRCLED, false))
+        val savedOffsetDist = p.getFloat(KEY_OFFSET_DIST, 100f)
+        _offsetDistance.value = if (savedOffsetDist.isFinite() && savedOffsetDist > 0f) savedOffsetDist else 100f
     }
 }

@@ -63,6 +63,8 @@ fun blockContentCentroid(prims: List<DrawingPrimitive>): Point2D? {
                 floatArrayOf(prim.x - hw, prim.y - hh, prim.x + hw, prim.y + hh)
             }
             is DrawingPrimitive.FillRegionPrimitive -> prim.computeBounds(null)
+            is DrawingPrimitive.ArcPrimitive -> prim.computeBounds(null)
+            is DrawingPrimitive.PolylinePrimitive -> prim.computeBounds(null)
             else -> null
         }
         if (b != null) { cx += (b[0] + b[2]) / 2f; cy += (b[1] + b[3]) / 2f; count++ }

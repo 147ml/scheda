@@ -16,6 +16,7 @@ import com.scheda.app.model.Layer
 import com.scheda.app.model.LineStyle
 import com.scheda.app.model.PendingEdit
 import com.scheda.app.model.Point2D
+import com.scheda.app.model.PolylineDraftVisual
 import com.scheda.app.model.ReferenceImage
 import com.scheda.app.model.SelectionState
 import com.scheda.app.model.StretchOps
@@ -52,6 +53,8 @@ fun GestureHost(
     selectedIndices: Set<Int> = emptySet(),
     isTransforming: Boolean = false,
     trimExtendPreview: TrimExtendPreview? = null,
+    offsetPreview: DrawingPrimitive? = null,
+    polylineDraftVisual: PolylineDraftVisual? = null,
     stretchTargets: List<StretchOps.Target> = emptyList(),
     globalLineScale: Float = 1f,
     blockDefs: List<BlockDef> = emptyList(),
@@ -93,6 +96,14 @@ fun GestureHost(
     onTransformEnd: () -> Unit = {},
     /** 选择态：单选直线拖端点（直接写回几何） */
     onMoveSelectedLineEndpoint: (isStart: Boolean, x: Float, y: Float) -> Unit = { _, _, _ -> },
+    /** 选择态：单选圆弧拖端点/弧中点（直接写回几何） */
+    onUpdateSelectedArc: (DrawingPrimitive.ArcPrimitive) -> Unit = {},
+    /** 选择态：单选多段线顶点/段中点编辑（直段；块编辑器传 enablePolylineVertexEdit=false） */
+    enablePolylineVertexEdit: Boolean = true,
+    selectedPolylineVertex: Int? = null,
+    onSelectPolylineVertex: (Int) -> Unit = {},
+    onUpdateSelectedPolyline: (DrawingPrimitive.PolylinePrimitive) -> Unit = {},
+    onInsertPolylineVertex: (segIndex: Int, t: Float) -> Unit = { _, _ -> },
     /** 选择态：一次拖动结束（结束变换会话 + 落盘） */
     onSelectionDragEnd: () -> Unit = {},
     // ── 正交步进旋转（旋转角手柄点击 90°）──
@@ -133,6 +144,8 @@ fun GestureHost(
                 selectedIndices = selectedIndices,
                 isTransforming = isTransforming,
                 trimExtendPreview = trimExtendPreview,
+                offsetPreview = offsetPreview,
+                polylineDraftVisual = polylineDraftVisual,
                 stretchTargets = stretchTargets,
                 globalLineScale = globalLineScale,
                 blockDefs = blockDefs,
@@ -176,6 +189,12 @@ fun GestureHost(
             onRectMidpointDrag = onRectMidpointDrag,
             rectDragHandleWorld = rectDragHandleWorld,
             onMoveSelectedLineEndpoint = onMoveSelectedLineEndpoint,
+            onUpdateSelectedArc = onUpdateSelectedArc,
+            enablePolylineVertexEdit = enablePolylineVertexEdit,
+            selectedPolylineVertex = selectedPolylineVertex,
+            onSelectPolylineVertex = onSelectPolylineVertex,
+            onUpdateSelectedPolyline = onUpdateSelectedPolyline,
+            onInsertPolylineVertex = onInsertPolylineVertex,
             onSelectionDragEnd = onSelectionDragEnd,
             onTransformEnd = {
                 isHandleActive = false

@@ -1,6 +1,9 @@
 package com.scheda.app.export
 
 import androidx.compose.ui.graphics.Color
+import com.scheda.app.model.ARC_FULL_TURN_EPS
+import com.scheda.app.model.ARC_MIN_SWEEP
+import com.scheda.app.model.ArcMath
 import com.scheda.app.model.DrawingPrimitive
 import com.scheda.app.model.FONT_WORLD_MAX_ABS
 import com.scheda.app.model.Bounds
@@ -8,6 +11,8 @@ import com.scheda.app.model.LineStyle
 import com.scheda.app.model.LineType
 import com.scheda.app.model.PendingEdit
 import com.scheda.app.model.Point2D
+import com.scheda.app.model.PolylineMath
+import com.scheda.app.model.TrimGeometry
 import java.io.File
 import kotlin.math.abs
 import kotlin.math.atan
@@ -45,6 +50,15 @@ import kotlin.math.tan
  * 其余不支持的实体（DIMENSION / 3D 等）直接跳过。
  */
 object DxfReader {
+
+    private const val TWO_PI = 6.283185307179586
+
+    /** DXF 逆时针扫角归一 [0, 2π)：a2-a1 按 2π 取模，≤0 视为正向绕回（0→2π 整圈）。 */
+    private fun dxfCcwSweep(a1: Double, a2: Double): Double {
+        var s = (a2 - a1) % TWO_PI
+        if (s <= 0.0) s += TWO_PI
+        return s
+    }
 
     fun read(file: File): List<DrawingPrimitive> {
         val bytes = file.readBytes()
@@ -136,9 +150,12 @@ object DxfReader {
             val rec = records[idx]
             val type = rec.firstOrNull()?.second
             if (type == "POLYLINE") {
-                // 顺序消费 VERTEX 直到 SEQEND
+                // 顺序消费 VERTEX 直到 SEQEND；3D 多段线 / 3D 网格 / 多面网格（70 含 8/16/64）跳过
+                val flags = gi(rec, 70) ?: 0
+                val closed = (flags and 1) != 0
+                val skipUnsupported3d = (flags and (8 or 16 or 64)) != 0
                 val pts = mutableListOf<Point2D>()
-                val closed = ((gi(rec, 70) ?: 0) and 1) != 0
+                val dxfBulges = mutableListOf<Float>()
                 idx++
                 while (idx < records.size && records[idx].firstOrNull()?.second != "SEQEND") {
                     val v = records[idx]
@@ -146,10 +163,17 @@ object DxfReader {
                         val x = (gd(v, 10) ?: 0.0).toFloat()
                         val y = -(gd(v, 20) ?: 0.0).toFloat()
                         pts.add(Point2D(x, y))
+                        // 42 bulge 在 VERTEX 上可选：dxf 口径，转 app 时取反（见 polylinePrimitive）
+                        dxfBulges.add((gd(v, 42) ?: 0.0).toFloat())
                     }
                     idx++
                 }
-                if (pts.size >= 2) out.add(polyline(pts, closed, styleOf(rec, layers, ltypes, ltscale)))
+                if (!skipUnsupported3d && pts.size >= 2) {
+                    val p = polylinePrimitive(
+                        pts, dxfBulges, closed, styleOf(rec, layers, ltypes, ltscale)
+                    )
+                    if (p != null) out.add(p)
+                }
             } else {
                 out.addAll(entityToPrimitives(rec, blocks, layers, ltypes, ltscale, 0))
             }
@@ -236,13 +260,95 @@ object DxfReader {
         return EntityStyle(entityColor(rec), width, lineStyle)
     }
 
-    private fun polyline(pts: List<Point2D>, closed: Boolean, style: EntityStyle): DrawingPrimitive.FreehandPath =
-        DrawingPrimitive.FreehandPath(
-            points = pts, isClosed = closed, color = style.color, strokeWidth = style.strokeWidth,
+    /**
+     * 多段线（LWPOLYLINE / POLYLINE+VERTEX）→ [DrawingPrimitive.PolylinePrimitive]。
+     *
+     * 口径：
+     * - **DXF 42 bulge 与 app 符号相反**：`dxf_bulge = -app_bulge`，导入时取反；
+     * - DXF y 翻转为 appY = -dxfY（顶点已由调用方翻转）；
+     * - 闭合 `70 & 1`；闭合/未闭合但 >=3 点且首尾重合（距离 <= eps）：去末点及其出段 bulge，
+     *   并置 isClosed = true（未闭合首尾重复在 DXF 中常用来表达闭环）；
+     * - 末尾交给 [PolylineMath.normalize] 统一规范化；<2 点或非法顶点返回 null（调用方跳过）。
+     */
+    private fun polylinePrimitive(
+        vertices: List<Point2D>,
+        dxfBulges: List<Float>,
+        closed: Boolean,
+        style: EntityStyle
+    ): DrawingPrimitive.PolylinePrimitive? {
+        if (vertices.size < 2) return null
+        var coordMag = 1f
+        for (v in vertices) {
+            if (v.x.isFinite()) coordMag = maxOf(coordMag, abs(v.x))
+            if (v.y.isFinite()) coordMag = maxOf(coordMag, abs(v.y))
+        }
+        val eps = TrimGeometry.epsLen(coordMag)
+
+        val appBulges = List(vertices.size) { i ->
+            val dxfBulge = if (i < dxfBulges.size) dxfBulges[i] else 0f
+            if (dxfBulge.isFinite()) -dxfBulge else 0f
+        }
+        var verts = vertices
+        var bulges = appBulges
+        var isClosed = closed
+        if (verts.size >= 3 && dist2D(verts.first(), verts.last()) <= eps) {
+            // 去掉重复末点及其出段 bulge；前一点出段 bulge 成为新的闭合段
+            verts = verts.dropLast(1)
+            bulges = bulges.dropLast(1)
+            isClosed = true
+        }
+        val normalized = PolylineMath.normalize(verts, bulges, isClosed) ?: return null
+        if (normalized.vertices.size < 2) return null
+        return DrawingPrimitive.PolylinePrimitive(
+            vertices = normalized.vertices,
+            bulges = normalized.bulges,
+            isClosed = normalized.isClosed,
+            color = style.color,
+            strokeWidth = style.strokeWidth,
+            layerId = 1,
             lineStyle = style.lineStyle,
-            // 全部角点标记为尖角：CAD 折线按直线段渲染，不做平滑
-            sharpCorners = pts.indices.toSet()
+            lineScaleFactor = 1f
         )
+    }
+
+    private fun dist2D(a: Point2D, b: Point2D): Float =
+        hypot((a.x - b.x).toDouble(), (a.y - b.y).toDouble()).toFloat()
+
+    /** 多段线顺序扫描：10 开启新顶点、20 写当前顶点 y（app 翻转）、42 写当前顶点 dxf bulge */
+    private fun parseLwPolyline(
+        rec: List<Pair<Int, String>>,
+        style: EntityStyle
+    ): DrawingPrimitive.PolylinePrimitive? {
+        val closed = ((gi(rec, 70) ?: 0) and 1) != 0
+        val xs = mutableListOf<Float>()
+        val ys = mutableListOf<Float>()
+        val dxfBulges = mutableListOf<Float>()
+        var current = -1
+        for ((code, raw) in rec) {
+            when (code) {
+                10 -> {
+                    val x = raw.trim().toFloatOrNull()
+                    xs.add(x ?: 0f)
+                    ys.add(0f)
+                    dxfBulges.add(0f)
+                    current = xs.size - 1
+                }
+                20 -> if (current >= 0) {
+                    val y = raw.trim().toFloatOrNull()
+                    ys[current] = if (y != null) -y else 0f
+                }
+                42 -> if (current >= 0) {
+                    val b = raw.trim().toFloatOrNull()
+                    dxfBulges[current] = b ?: 0f
+                }
+                // 忽略 38 高程、40/41/43 宽度、90 顶点数（宽容）；其余组码也与多段线几何无关
+                else -> {}
+            }
+        }
+        if (xs.size < 2) return null
+        val vertices = xs.indices.map { index -> Point2D(xs[index], ys[index]) }
+        return polylinePrimitive(vertices, dxfBulges, closed, style)
+    }
 
     /** 换回原线宽：INSERT 的块缩放只该改几何，不该改线宽（applyTransform 会乘 avgScale） */
     private fun keepOriginalStrokeWidth(p: DrawingPrimitive, original: Float): DrawingPrimitive = when (p) {
@@ -250,7 +356,37 @@ object DxfReader {
         is DrawingPrimitive.LinePrimitive -> p.copy(strokeWidth = original)
         is DrawingPrimitive.RectanglePrimitive -> p.copy(strokeWidth = original)
         is DrawingPrimitive.CirclePrimitive -> p.copy(strokeWidth = original)
+        is DrawingPrimitive.ArcPrimitive -> p.copy(strokeWidth = original)
+        is DrawingPrimitive.PolylinePrimitive -> p.copy(strokeWidth = original)
         else -> p
+    }
+
+    /**
+     * INSERT 内图元变换：等比缩放/旋转/平移，以及正圆弧或轴对齐椭圆弧的非等比缩放，
+     * 都走 [DrawingPrimitive.ArcPrimitive.applyTransform]（ArcMath.applyPendingTransform）得到精确 Arc；
+     * 非等比缩放 + 已旋转椭圆弧会被剪切成一般椭圆、无法用 Arc 字段表达，按约定回退为变换后的离散
+     * FreehandPath（视觉与 CAD 一致）。多段线统一走 [DrawingPrimitive.PolylinePrimitive.applyTransform]
+     * （内部 [PolylineMath.mapAffine]：相似/反射保持 bulge，含弧非等比缩放拍平为直段）。
+     */
+    private fun applyInsertTransform(p: DrawingPrimitive, edit: PendingEdit): DrawingPrimitive {
+        if (p is DrawingPrimitive.ArcPrimitive) {
+            val sx = edit.scaleX; val sy = edit.scaleY
+            val nonUniform = abs(abs(sx) - abs(sy)) > 1e-6f * maxOf(1f, maxOf(abs(sx), abs(sy)))
+            if (!ArcMath.isCircular(p.rx, p.ry) && abs(p.rotation) > 1e-5f && nonUniform) {
+                // 最多 0.5° 一段并取偶数段，保证中点/起止点等分采样密度足够
+                val rawSteps = maxOf(8, ceil(abs(p.sweepAngle) / (Math.PI / 360.0)).toInt())
+                val steps = if (rawSteps % 2 == 0) rawSteps else rawSteps + 1
+                val pts = ArcMath.samplePolyline(p.toArcSpec(), steps)
+                val freehand = DrawingPrimitive.FreehandPath(
+                    points = pts, isClosed = false,
+                    color = p.color, strokeWidth = p.strokeWidth,
+                    layerId = p.layerId, lineStyle = p.lineStyle,
+                    lineScaleFactor = p.lineScaleFactor
+                )
+                return freehand.applyTransform(edit)
+            }
+        }
+        return p.applyTransform(edit)
     }
 
     // ── HATCH 实心填充解析（几何先按 OCS 平面解析，输出前统一转 app 坐标） ──
@@ -739,17 +875,8 @@ object DxfReader {
                     x1, y1, x2, y2, color, style.strokeWidth, lineStyle = style.lineStyle))
             }
             "LWPOLYLINE" -> {
-                val pts = rec.filter { it.first == 10 || it.first == 20 }
-                    .let { pairs ->
-                        val xs = pairs.filter { it.first == 10 }.map { it.second.trim().toFloatOrNull() ?: 0f }
-                        val ys = pairs.filter { it.first == 20 }.map { -(it.second.trim().toFloatOrNull() ?: 0f) }
-                        xs.zip(ys) { x, y -> Point2D(x, y) }
-                    }
-                if (pts.size < 2) emptyList()
-                else {
-                    val closed = ((gi(rec, 70) ?: 0) and 1) != 0
-                    listOf(polyline(pts, closed, style))
-                }
+                val p = parseLwPolyline(rec, style)
+                if (p != null) listOf<DrawingPrimitive>(p) else emptyList()
             }
             "SPLINE" -> {
                 // 样条：用控制点(11/21)折线近似（自家导出文件的回导路径）
@@ -777,40 +904,84 @@ object DxfReader {
                     lineStyle = style.lineStyle))
             }
             "ARC" -> {
-                val cx = (gd(rec, 10) ?: 0.0).toFloat(); val cy = -(gd(rec, 20) ?: 0.0).toFloat()
+                val cx = (gd(rec, 10) ?: 0.0).toFloat()
+                val dxfCy = (gd(rec, 20) ?: 0.0).toFloat()
+                val cy = -dxfCy
                 val r = (gd(rec, 40) ?: 0.0).toFloat()
-                val a1 = Math.toRadians(gd(rec, 50) ?: 0.0)
-                val a2 = Math.toRadians(gd(rec, 51) ?: 0.0)
-                if (r <= 0f) emptyList()
+                if (!cx.isFinite() || !cy.isFinite() || !r.isFinite() || r <= 0f) emptyList()
                 else {
-                    // DXF 空间逆时针扫掠；app 侧 y = -cy_dxf - r·sin(a)，方向随之取反
-                    var sweep = a2 - a1
-                    while (sweep <= 0) sweep += 2 * Math.PI
-                    val n = maxOf(8, (sweep / (Math.PI / 16)).toInt() + 1)
-                    val ptsFlip = (0..n).map { k ->
-                        val a = a1 + sweep * k / n
-                        Point2D((cx + r * cos(a)).toFloat(), cy - (r * sin(a)).toFloat())
+                    // 缺失角度按旧 while(sweep<=0) 语义：默认 0/0 → 满圆
+                    val a1Deg = (gd(rec, 50) ?: 0.0).let { if (it.isFinite()) it else 0.0 }
+                    val a2Deg = (gd(rec, 51) ?: 0.0).let { if (it.isFinite()) it else 0.0 }
+                    val ccw = dxfCcwSweep(Math.toRadians(a1Deg), Math.toRadians(a2Deg))
+                    if (ccw >= TWO_PI - ARC_FULL_TURN_EPS.toDouble()) {
+                        // 满圆 / 0→360 / 起止相同：折算 CirclePrimitive（与 CIRCLE 分支同口径）
+                        listOf(DrawingPrimitive.CirclePrimitive(
+                            centerX = cx, centerY = cy, endX = cx + r, endY = cy,
+                            rx = r, ry = r, color = color, strokeWidth = style.strokeWidth,
+                            lineStyle = style.lineStyle))
+                    } else if (ccw < ARC_MIN_SWEEP.toDouble()) emptyList()
+                    else {
+                        // DXF 逆时针扫掠；app 侧 y 翻转、θ = -φ，sweep 取负
+                        val spec = ArcMath.fromDxfArc(cx, dxfCy, r, a1Deg.toFloat(), a2Deg.toFloat())
+                        if (spec == null) emptyList()
+                        else listOf(DrawingPrimitive.ArcPrimitive(
+                            centerX = spec.centerX, centerY = spec.centerY,
+                            rx = spec.rx, ry = spec.ry, rotation = spec.rotation,
+                            startAngle = spec.startAngle, sweepAngle = spec.sweepAngle,
+                            color = color, strokeWidth = style.strokeWidth,
+                            lineStyle = style.lineStyle))
                     }
-                    listOf(DrawingPrimitive.FreehandPath(
-                        points = ptsFlip, color = color, strokeWidth = style.strokeWidth,
-                        lineStyle = style.lineStyle))
                 }
             }
             "ELLIPSE" -> {
-                val cx = (gd(rec, 10) ?: 0.0).toFloat(); val cy = -(gd(rec, 20) ?: 0.0).toFloat()
+                val cx = (gd(rec, 10) ?: 0.0).toFloat()
+                val dxfCy = (gd(rec, 20) ?: 0.0).toFloat()
+                val cy = -dxfCy
                 val mx = (gd(rec, 11) ?: 0.0).toFloat(); val my = (gd(rec, 21) ?: 0.0).toFloat()
                 val ratio = (gd(rec, 40) ?: 1.0).toFloat()
                 val major = hypot(mx.toDouble(), my.toDouble()).toFloat()
-                if (major <= 0f) emptyList()
+                if (!cx.isFinite() || !cy.isFinite() || !mx.isFinite() || !my.isFinite() ||
+                    !ratio.isFinite() || ratio <= 0f || !major.isFinite() || major <= 0f
+                ) emptyList()
                 else {
-                    val rx = major; val ry = major * ratio
-                    val rot = -atan2(my, mx)
-                    listOf(DrawingPrimitive.CirclePrimitive(
-                        centerX = cx, centerY = cy,
-                        endX = cx + rx * cos(rot) - ry * sin(rot),
-                        endY = cy + rx * sin(rot) + ry * cos(rot),
-                        rotation = rot, rx = rx, ry = ry,
-                        color = color, strokeWidth = style.strokeWidth, lineStyle = style.lineStyle))
+                    fun fullEllipse(): List<DrawingPrimitive> {
+                        val rx = major; val ry = major * ratio
+                        if (!ry.isFinite() || ry <= 0f) return emptyList()
+                        val rot = -atan2(my, mx)
+                        return listOf(DrawingPrimitive.CirclePrimitive(
+                            centerX = cx, centerY = cy,
+                            endX = cx + rx * cos(rot) - ry * sin(rot),
+                            endY = cy + rx * sin(rot) + ry * cos(rot),
+                            rotation = rot, rx = rx, ry = ry,
+                            color = color, strokeWidth = style.strokeWidth, lineStyle = style.lineStyle))
+                    }
+                    val spRaw = gd(rec, 41)?.takeIf { it.isFinite() }
+                    val epRaw = gd(rec, 42)?.takeIf { it.isFinite() }
+                    if (spRaw == null || epRaw == null) {
+                        // 无 41/42：保持旧行为，整椭圆 → CirclePrimitive
+                        fullEllipse()
+                    } else {
+                        val delta = dxfCcwSweep(spRaw, epRaw)
+                        val nearZeroRaw = abs((epRaw - spRaw) % TWO_PI) < 1e-6
+                        if (delta >= TWO_PI - ARC_FULL_TURN_EPS.toDouble() || nearZeroRaw) {
+                            // 0..2π 或 41≈42：整圈 → 仍 CirclePrimitive（旧回归）
+                            fullEllipse()
+                        } else if (delta < ARC_MIN_SWEEP.toDouble()) emptyList()
+                        else {
+                            // 部分弧：App θ = -t（DXF 参数 t），sweep 取负
+                            val spec = ArcMath.fromDxfEllipse(
+                                cx, dxfCy, mx, my, ratio, spRaw.toFloat(), epRaw.toFloat()
+                            )
+                            if (spec == null) emptyList()
+                            else listOf(DrawingPrimitive.ArcPrimitive(
+                                centerX = spec.centerX, centerY = spec.centerY,
+                                rx = spec.rx, ry = spec.ry, rotation = spec.rotation,
+                                startAngle = spec.startAngle, sweepAngle = spec.sweepAngle,
+                                color = color, strokeWidth = style.strokeWidth,
+                                lineStyle = style.lineStyle))
+                        }
+                    }
                 }
             }
             "TEXT", "MTEXT" -> {
@@ -851,7 +1022,7 @@ object DxfReader {
                     if (sub.firstOrNull()?.second == "INSERT" && depth >= 1) continue
                     for (p in entityToPrimitives(sub, blocks, layers, ltypes, ltscale, depth + 1)) {
                         // 块引用缩放只改几何（CAD 口径）：applyTransform 会把线宽乘缩放系数，这里恢复原线宽
-                        out.add(keepOriginalStrokeWidth(p.applyTransform(edit), p.strokeWidth))
+                        out.add(keepOriginalStrokeWidth(applyInsertTransform(p, edit), p.strokeWidth))
                     }
                 }
                 out

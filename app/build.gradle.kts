@@ -12,8 +12,8 @@ android {
         applicationId = "com.scheda.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 100
-        versionName = "3.14.0"
+        versionCode = 106
+        versionName = "3.17.0"
 
         ndk {
             // 发布包只带 arm64-v8a（x86_64 仅供模拟器调试）。

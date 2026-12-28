@@ -306,6 +306,106 @@ internal fun dragLineEndpoint(
 }
 
 // ═══════════════════════════════════════════════════════════
+//  圆弧手柄（主画布 / 块编辑器 / ArcEditOverlay 共用）
+// ═══════════════════════════════════════════════════════════
+
+/** 圆弧三个手柄的存储坐标（世界坐标，未含 pendingEdit offset）：端点 A/B + 弧上中点 M。 */
+internal data class ArcHandlePoints(
+    val start: Point2D,
+    val mid: Point2D,
+    val end: Point2D
+)
+
+/** 圆弧手柄世界点：端点 A=P(startAngle)、弧中点 M=P(start+sweep/2)、端点 B=P(start+sweep)。 */
+internal fun arcHandlePoints(p: DrawingPrimitive.ArcPrimitive): ArcHandlePoints {
+    val spec = p.toArcSpec()
+    return ArcHandlePoints(
+        start = ArcMath.startPoint(spec),
+        mid = ArcMath.midPoint(spec),
+        end = ArcMath.endPoint(spec)
+    )
+}
+
+/**
+ * 拖圆弧端点（正圆弧）：保持包含角（bulge）与另一端固定，返回新图元（保留样式字段）。
+ * 弦长小于 [minChord] 或非正圆弧返回 null（保持上一有效帧）。
+ */
+internal fun dragSelectedArcEndpoint(
+    p: DrawingPrimitive.ArcPrimitive,
+    isStart: Boolean,
+    x: Float,
+    y: Float,
+    minChord: Float
+): DrawingPrimitive.ArcPrimitive? {
+    val out = ArcMath.dragArcEndpoint(p.toArcSpec(), isStart, x, y, minChord) ?: return null
+    return p.copy(
+        centerX = out.centerX, centerY = out.centerY,
+        rx = out.rx, ry = out.ry, rotation = out.rotation,
+        startAngle = out.startAngle, sweepAngle = out.sweepAngle
+    )
+}
+
+/**
+ * 拖圆弧弧中点手柄（正圆弧）：两端点固定、中垂线投影改半径/曲率（含死区翻面与 Δ_max 限幅），
+ * 返回新图元（保留样式字段）；非法/非正圆弧返回 null。
+ */
+internal fun dragSelectedArcMidHandle(
+    p: DrawingPrimitive.ArcPrimitive,
+    x: Float,
+    y: Float,
+    minSagitta: Float,
+    maxSweep: Float = ARC_MAX_HANDLE_SWEEP,
+    minChord: Float = 1e-3f
+): DrawingPrimitive.ArcPrimitive? {
+    val out = ArcMath.dragArcMidHandle(p.toArcSpec(), x, y, minSagitta, maxSweep, minChord) ?: return null
+    return p.copy(
+        centerX = out.centerX, centerY = out.centerY,
+        rx = out.rx, ry = out.ry, rotation = out.rotation,
+        startAngle = out.startAngle, sweepAngle = out.sweepAngle
+    )
+}
+
+/**
+ * 新建/端点拖拽共用最小弦长世界值：`max(8, 12dp/canvasScale)`。
+ * [density] 为 Android displayMetrics.density（dp→px 倍数）；遮罩层与 VM 同口径。
+ */
+internal fun arcMinChordWorld(canvasScale: Float, density: Float): Float {
+    val cs = canvasScale.coerceAtLeast(CANVAS_SCALE_MIN)
+    val dpWorld = if (density.isFinite() && density > 0f) 12f * density / cs else 0f
+    return maxOf(8f, dpWorld)
+}
+
+/** 创建期点按/拖拽判定阈值（屏幕 3dp 折算世界单位）。 */
+internal fun arcTapSlopWorld(canvasScale: Float, density: Float): Float {
+    val cs = canvasScale.coerceAtLeast(CANVAS_SCALE_MIN)
+    return if (density.isFinite() && density > 0f) 3f * density / cs else 0f
+}
+
+/** 单选圆弧是否可走 ArcEditOverlay：仅正圆弧（非完整脏整圆）；椭圆弧/整圆走通用 PFO。 */
+internal fun isArcHandleEditable(p: DrawingPrimitive?): Boolean {
+    if (p !is DrawingPrimitive.ArcPrimitive) return false
+    return ArcMath.isCircular(p.rx, p.ry) && !ArcMath.isFullTurn(p.toArcSpec())
+}
+
+/**
+ * 选区中点手柄隐藏口径：修字/数字整组、选区包含任意 Arc（椭圆弧 P0 禁非等比中点缩放），
+ * 或单选多段线。
+ */
+internal fun hideMidpointsForSelection(
+    primitives: List<DrawingPrimitive>,
+    indices: Set<Int>
+): Boolean {
+    if (indices.isEmpty()) return false
+    if (indices.any { primitives.getOrNull(it) is DrawingPrimitive.ArcPrimitive }) return true
+    val single = indices.singleOrNull()
+    if (single != null && primitives.getOrNull(single) is DrawingPrimitive.PolylinePrimitive) return true
+    return indices.all { i ->
+        val p = primitives.getOrNull(i)
+        p is DrawingPrimitive.TextPrimitive || p is DrawingPrimitive.NumberLabelPrimitive
+    }
+}
+
+// ═══════════════════════════════════════════════════════════
 //  松手烘焙
 // ═══════════════════════════════════════════════════════════
 

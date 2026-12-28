@@ -109,6 +109,8 @@ fun isUnionMergeablePrimitive(p: DrawingPrimitive?): Boolean = when (p) {
     is DrawingPrimitive.CirclePrimitive -> true
     is DrawingPrimitive.FreehandPath -> isClosedFreehandPath(p)
     is DrawingPrimitive.FillRegionPrimitive -> p.contours.any { it.size >= 3 }
+    is DrawingPrimitive.ArcPrimitive -> false
+    is DrawingPrimitive.PolylinePrimitive -> p.isClosed && p.vertices.size >= 3
     else -> false
 }
 

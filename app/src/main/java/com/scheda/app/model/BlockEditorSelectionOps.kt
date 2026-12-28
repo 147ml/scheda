@@ -41,6 +41,7 @@ object BlockEditorSelectionOps {
                     if (b == null) p.distanceTo(point) else distanceToBounds(point, b)
                 }
                 is DrawingPrimitive.FreehandPath -> closedFreehandHitDistance(p, point)
+                is DrawingPrimitive.ArcPrimitive -> p.distanceTo(point)
                 else -> p.distanceTo(point)
             }
             if (dist < bestDist) { bestDist = dist; bestIdx = i }
@@ -112,6 +113,7 @@ object BlockEditorSelectionOps {
                     }
                 // 矩形的 computeBounds 不含旋转；选框是不旋转的 AABB，必须用含旋转的世界范围
                 is DrawingPrimitive.RectanglePrimitive -> p.worldBounds()
+                is DrawingPrimitive.ArcPrimitive -> p.computeBounds(measurePaint)
                 else -> p.computeBounds(measurePaint)
             } ?: continue
             minX = minOf(minX, b[0], b[2]); minY = minOf(minY, b[1], b[3])
@@ -120,12 +122,9 @@ object BlockEditorSelectionOps {
         return if (minX != Float.MAX_VALUE) Bounds(minX, minY, maxX, maxY) else null
     }
 
-    /** 文字/数字类选区不出中点手柄（与主画布点选口径一致）。 */
+    /** 文字/数字类选区不出中点手柄；含 Arc 的选区也隐藏（P0 禁非等比中点缩放，与主画布口径一致）。 */
     fun hideMidpointsFor(primitives: List<DrawingPrimitive>, indices: Set<Int>): Boolean =
-        indices.isNotEmpty() && indices.all { i ->
-            val p = primitives.getOrNull(i)
-            p is DrawingPrimitive.TextPrimitive || p is DrawingPrimitive.NumberLabelPrimitive
-        }
+        hideMidpointsForSelection(primitives, indices)
 
     /** 图块引用真实内容的世界包围盒（与 BlockRender 同一映射 blockMapPoint）。 */
     fun blockRefWorldBounds(

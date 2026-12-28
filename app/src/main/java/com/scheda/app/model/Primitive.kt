@@ -301,38 +301,55 @@ sealed class DrawingPrimitive(
                 return ss(ax, ay, bx, by, l, t, l, b) || ss(ax, ay, bx, by, r, t, r, b) ||
                        ss(ax, ay, bx, by, l, t, r, t) || ss(ax, ay, bx, by, l, b, r, b)
             }
+            val pts = rotatedWorldCorners()
+            if (pts.isEmpty()) return false
             for (i in 0 until 4) {
                 val j = (i + 1) % 4
-                if (segHit(corners[i].x, corners[i].y, corners[j].x, corners[j].y)) return true
+                if (segHit(pts[i].x, pts[i].y, pts[j].x, pts[j].y)) return true
             }
             return false
         }
 
         override fun distanceTo(point: Point2D): Float {
-            val pts = rectToPoints()
-            return (pts + pts.first()).zipWithNext().minOf { (a, b) -> distToSegment(point, a, b) }
-        }
-
-        private fun rectToPoints(): List<Point2D> {
-            val xs = corners.map { it.x }; val ys = corners.map { it.y }
-            val w = xs.max() - xs.min(); val h = ys.max() - ys.min()
-            if (w < 0.01f && h < 0.01f) return listOf(corners.first())
-            if (!w.isFinite() || !h.isFinite() || w > 1e8f || h > 1e8f) return emptyList()
-            val segX = maxOf(4, minOf(200, (w / 20f + 0.5f).toInt()))
-            val segY = maxOf(4, minOf(200, (h / 20f + 0.5f).toInt()))
-            val pts = mutableListOf<Point2D>()
+            val pts = rotatedWorldCorners()
+            if (pts.isEmpty()) return Float.MAX_VALUE
+            var best = Float.MAX_VALUE
             for (i in 0 until 4) {
                 val j = (i + 1) % 4
-                val segs = if (i % 2 == 0) segX else segY
-                for (k in 0 until segs) {
-                    val t = k.toFloat() / segs
-                    pts.add(Point2D(
-                        corners[i].x + t * (corners[j].x - corners[i].x),
-                        corners[i].y + t * (corners[j].y - corners[i].y)
-                    ))
-                }
+                val d = distToSegment(point, pts[i], pts[j])
+                if (d < best) best = d
             }
-            return pts
+            return best
+        }
+
+        /**
+         * 世界坐标四角 [TL,TR,BR,BL]：与 drawRectanglePrimitive 同口径（AABB 中心旋转 rotation）。
+         * 空/非有限/超大退化返回空列表。
+         */
+        private fun rotatedWorldCorners(): List<Point2D> {
+            if (corners.isEmpty()) return emptyList()
+            var minX = Float.MAX_VALUE; var minY = Float.MAX_VALUE
+            var maxX = -Float.MAX_VALUE; var maxY = -Float.MAX_VALUE
+            for (p in corners) {
+                if (!p.x.isFinite() || !p.y.isFinite()) return emptyList()
+                if (p.x < minX) minX = p.x
+                if (p.x > maxX) maxX = p.x
+                if (p.y < minY) minY = p.y
+                if (p.y > maxY) maxY = p.y
+            }
+            val w = maxX - minX; val h = maxY - minY
+            if (!w.isFinite() || !h.isFinite() || w > 1e8f || h > 1e8f) return emptyList()
+            val cx = (minX + maxX) / 2f; val cy = (minY + maxY) / 2f
+            val rot = if (rotation.isFinite()) rotation else 0f
+            val cr = cos(rot); val sr = sin(rot)
+            fun corner(x: Float, y: Float): Point2D {
+                val dx = x - cx; val dy = y - cy
+                return Point2D(cx + dx * cr - dy * sr, cy + dx * sr + dy * cr)
+            }
+            return listOf(
+                corner(minX, minY), corner(maxX, minY),
+                corner(maxX, maxY), corner(minX, maxY)
+            )
         }
 
         override fun applyTransform(pe: PendingEdit): DrawingPrimitive {
@@ -603,6 +620,204 @@ sealed class DrawingPrimitive(
             1 + 2 * n
         } else 1
         override fun dxfHandleCount(): Int = dxfEntityCount()
+    }
+
+    /**
+     * 圆弧图元（正圆弧 / 椭圆弧统一；参数口径见 [ArcMath]）。
+     *
+     *     P(θ) = C + R(rotation) · (rx·cosθ, ry·sinθ)
+     *
+     * θ 从 [startAngle] 按 [sweepAngle] 符号方向扫到 startAngle + sweepAngle。
+     * 屏幕 y 向下：θ 增大视觉顺时针、正 sweep 屏幕顺时针。正圆弧（rx≈ry）
+     * 规范 [rotation]=0 并把方位并入 [startAngle]；不变量 `0 < |sweepAngle| < 2π - eps`
+     * （整圆/整椭圆继续用 [CirclePrimitive]）。所有几何计算委托 [ArcMath]，不在字段缓存 Path。
+     */
+    data class ArcPrimitive(
+        val centerX: Float, val centerY: Float,
+        /** 半轴长（必须 > 0；rx≈ry 即正圆弧） */
+        val rx: Float, val ry: Float,
+        /** 椭圆轴旋转（弧度，屏幕顺时针为正）；正圆弧规范为 0 */
+        val rotation: Float = 0f,
+        /** 起始参数角（弧度，局部系，规范归一 [0,2π)） */
+        val startAngle: Float = 0f,
+        /** 有符号扫角（弧度）；正=θ 增大=屏幕顺时针；不取模 */
+        val sweepAngle: Float = 0f,
+        override val color: Color,
+        override val strokeWidth: Float,
+        override val layerId: Int = 1,
+        override val lineStyle: LineStyle = LineStyle(),
+        override val lineScaleFactor: Float = 1f
+    ) : DrawingPrimitive(color, strokeWidth, layerId, lineStyle, lineScaleFactor) {
+
+        val radiusX: Float get() = abs(rx)
+        val radiusY: Float get() = abs(ry)
+
+        fun toArcSpec(): ArcSpec =
+            ArcSpec(centerX, centerY, rx, ry, rotation, startAngle, sweepAngle)
+
+        override val intrinsicRotation: Float get() = rotation
+        override val typeName: String get() = "圆弧"
+
+        override fun computeBounds(measurePaint: Paint?): FloatArray? =
+            ArcMath.bounds(toArcSpec())
+
+        override fun fenceHitsGeometry(fence: Bounds): Boolean {
+            val spec = toArcSpec()
+            if (!ArcMath.isRenderable(spec)) return false
+            fun segmentHitsRect(ax: Float, ay: Float, bx: Float, by: Float): Boolean {
+                if (ax >= fence.minX && ax <= fence.maxX && ay >= fence.minY && ay <= fence.maxY) return true
+                if (bx >= fence.minX && bx <= fence.maxX && by >= fence.minY && by <= fence.maxY) return true
+                val minX = minOf(ax, bx); val maxX = maxOf(ax, bx)
+                val minY = minOf(ay, by); val maxY = maxOf(ay, by)
+                if (maxX < fence.minX || minX > fence.maxX || maxY < fence.minY || minY > fence.maxY) return false
+                fun ccw(px: Float, py: Float, qx: Float, qy: Float, rx: Float, ry: Float): Int {
+                    val cross = (qx - px) * (ry - py) - (qy - py) * (rx - px)
+                    return if (cross > 0) 1 else if (cross < 0) -1 else 0
+                }
+                fun segSeg(p1x: Float, p1y: Float, p2x: Float, p2y: Float,
+                           q1x: Float, q1y: Float, q2x: Float, q2y: Float): Boolean {
+                    val o1 = ccw(p1x, p1y, p2x, p2y, q1x, q1y)
+                    val o2 = ccw(p1x, p1y, p2x, p2y, q2x, q2y)
+                    val o3 = ccw(q1x, q1y, q2x, q2y, p1x, p1y)
+                    val o4 = ccw(q1x, q1y, q2x, q2y, p2x, p2y)
+                    return o1 != o2 && o3 != o4
+                }
+                val l = fence.minX; val r = fence.maxX; val t = fence.minY; val b = fence.maxY
+                return segSeg(ax, ay, bx, by, l, t, l, b) ||
+                       segSeg(ax, ay, bx, by, r, t, r, b) ||
+                       segSeg(ax, ay, bx, by, l, t, r, t) ||
+                       segSeg(ax, ay, bx, by, l, b, r, b)
+            }
+            val pts = ArcMath.fencePolyline(spec)
+            if (pts.isEmpty()) return false
+            if (pts.any { it.x >= fence.minX && it.x <= fence.maxX && it.y >= fence.minY && it.y <= fence.maxY }) {
+                return true
+            }
+            for (i in 0 until pts.size - 1) {
+                if (segmentHitsRect(pts[i].x, pts[i].y, pts[i + 1].x, pts[i + 1].y)) return true
+            }
+            return false
+        }
+
+        override fun distanceTo(point: Point2D): Float =
+            ArcMath.distanceTo(toArcSpec(), point)
+
+        override fun applyTransform(pe: PendingEdit): DrawingPrimitive {
+            val out = ArcMath.applyPendingTransform(toArcSpec(), pe) ?: return this
+            return copy(
+                centerX = out.centerX, centerY = out.centerY,
+                rx = out.rx, ry = out.ry,
+                rotation = out.rotation,
+                startAngle = out.startAngle,
+                sweepAngle = out.sweepAngle
+            )
+        }
+
+        override fun shiftPrimitive(dx: Float, dy: Float): DrawingPrimitive =
+            copy(centerX = centerX + dx, centerY = centerY + dy)
+
+        override fun deepCopy(): DrawingPrimitive = copy()
+
+        override fun mirrorPrimitive(cx: Float, cy: Float, flipY: Boolean): DrawingPrimitive {
+            val out = ArcMath.mirror(toArcSpec(), cx, cy, flipY) ?: return copy()
+            return copy(
+                centerX = out.centerX, centerY = out.centerY,
+                rx = out.rx, ry = out.ry,
+                rotation = out.rotation,
+                startAngle = out.startAngle,
+                sweepAngle = out.sweepAngle
+            )
+        }
+
+        override fun withColor(color: Color): DrawingPrimitive = copy(color = color)
+        override fun withLayerId(id: Int): DrawingPrimitive = copy(layerId = id)
+        override fun withLineScaleFactor(factor: Float): DrawingPrimitive = copy(lineScaleFactor = factor)
+
+        /** 首版弧 LIGHTNING 在 DXF 退化为实线弧（单实体），与 Python 导出实际一致 */
+        override fun dxfEntityCount(): Int = 1
+        override fun dxfHandleCount(): Int = 1
+    }
+
+    /**
+     * 多段线（CAD LWPOLYLINE 语义）：顶点点列 + 每顶点出段 bulge + 显式闭合。
+     *
+     * 不变量（规范形态由 [PolylineMath.normalize] 保证）：
+     *  - `vertices.size >= 2`；闭合不含重复首尾点，闭合 <3 点降为开放；
+     *  - `bulges.size == vertices.size`，`bulges[i]` 描述段 `i → (i+1)%n`；
+     *    空列表等价全直线，开放路径末位恒 0；`|b| < 1e-4` 视为直线，读取时钳到 ±399；
+     *  - 不可变契约：全 val、只读 List，禁止缓存 Path/采样等可变字段，编辑一律 copy()。
+     */
+    data class PolylinePrimitive(
+        val vertices: List<Point2D>,
+        val bulges: List<Float> = emptyList(),
+        val isClosed: Boolean = false,
+        override val color: Color,
+        override val strokeWidth: Float,
+        override val layerId: Int = 1,
+        override val lineStyle: LineStyle = LineStyle(),
+        override val lineScaleFactor: Float = 1f
+    ) : DrawingPrimitive(color, strokeWidth, layerId, lineStyle, lineScaleFactor) {
+
+        /** 容错读取：越界/非有限返回 0；开放路径最后一位无出段，调用方按 [segmentCount] 遍历自然忽略。 */
+        fun bulgeAt(i: Int): Float = PolylineMath.bulgeAt(bulges, i)
+
+        val segmentCount: Int get() = PolylineMath.segmentCount(this)
+
+        override val typeName: String get() = "多段线"
+        override val intrinsicRotation: Float get() = 0f
+
+        override fun computeBounds(measurePaint: Paint?): FloatArray? =
+            PolylineMath.bounds(this)?.let { b ->
+                val pad = if (strokeWidth.isFinite()) strokeWidth else 0f
+                floatArrayOf(b[0] - pad, b[1] - pad, b[2] + pad, b[3] + pad)
+            }
+
+        override fun fenceHitsGeometry(fence: Bounds): Boolean = PolylineMath.fenceHits(this, fence)
+
+        override fun distanceTo(point: Point2D): Float = PolylineMath.distanceTo(this, point)
+
+        override fun applyTransform(pe: PendingEdit): DrawingPrimitive {
+            val dx = pe.offsetX
+            val dy = pe.offsetY
+            val sx = pe.scaleX
+            val sy = pe.scaleY
+            val rot = pe.rotation
+            val px = pe.pivotX
+            val py = pe.pivotY
+            if (!dx.isFinite() || !dy.isFinite() || !sx.isFinite() || !sy.isFinite() ||
+                !rot.isFinite() || !px.isFinite() || !py.isFinite()
+            ) return this
+            if (dx == 0f && dy == 0f && rot == 0f && sx == 1f && sy == 1f) return this
+            val cosR = cos(rot.toDouble()).toFloat()
+            val sinR = sin(rot.toDouble()).toFloat()
+            val a = sx * cosR
+            val b = -sy * sinR
+            val c = sx * sinR
+            val d = sy * cosR
+            if (!a.isFinite() || !b.isFinite() || !c.isFinite() || !d.isFinite()) return this
+            val det = a * d - b * c
+            if (!det.isFinite() || abs(det) < 1e-12f) return this
+            val tx = px + dx - (a * px + b * py)
+            val ty = py + dy - (c * px + d * py)
+            if (!tx.isFinite() || !ty.isFinite()) return this
+            return PolylineMath.mapAffine(this, a, b, c, d, tx, ty)
+        }
+
+        override fun shiftPrimitive(dx: Float, dy: Float): DrawingPrimitive =
+            PolylineMath.shift(this, dx, dy)
+
+        override fun deepCopy(): DrawingPrimitive = copy()
+
+        override fun mirrorPrimitive(cx: Float, cy: Float, flipY: Boolean): DrawingPrimitive =
+            PolylineMath.mirror(this, cx, cy, flipY)
+
+        override fun withColor(color: Color): DrawingPrimitive = copy(color = color)
+        override fun withLayerId(id: Int): DrawingPrimitive = copy(layerId = id)
+        override fun withLineScaleFactor(factor: Float): DrawingPrimitive = copy(lineScaleFactor = factor)
+
+        /** 单个 LWPOLYLINE；LIGHTNING 首版降级实线同 Arc 先例，仍记 1。 */
+        override fun dxfEntityCount(): Int = 1
+        override fun dxfHandleCount(): Int = 1
     }
 
     /** 直线 */

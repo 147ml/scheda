@@ -105,6 +105,27 @@ class BlockExplodeTest {
         lineStyle = LineStyle(), lineScaleFactor = 1.5f
     )
 
+    private fun arc(
+        cx: Float, cy: Float, rx: Float, ry: Float,
+        rotation: Float = 0f, start: Float = 0f, sweep: Float = 1f,
+        sw: Float = 5f, lf: Float = 1f, layer: Int = 1,
+        color: Color = black, style: LineStyle = LineStyle()
+    ) = DrawingPrimitive.ArcPrimitive(
+        centerX = cx, centerY = cy, rx = rx, ry = ry, rotation = rotation,
+        startAngle = start, sweepAngle = sweep, color = color, strokeWidth = sw,
+        layerId = layer, lineStyle = style, lineScaleFactor = lf
+    )
+
+    private fun polyline(
+        vertices: List<Point2D>, bulges: List<Float> = emptyList(),
+        isClosed: Boolean = false, sw: Float = 5f, lf: Float = 1f, layer: Int = 1,
+        color: Color = black, style: LineStyle = LineStyle()
+    ) = DrawingPrimitive.PolylinePrimitive(
+        vertices = vertices, bulges = bulges, isClosed = isClosed,
+        color = color, strokeWidth = sw, layerId = layer,
+        lineStyle = style, lineScaleFactor = lf
+    )
+
     private fun def(id: String, prims: List<DrawingPrimitive>) =
         BlockDef(id = id, name = id, primitives = prims, snapPoints = emptyList())
 
@@ -279,6 +300,24 @@ class BlockExplodeTest {
                         assertEquals(orig.contours[r][k].y, g.contours[r][k].y, eps)
                     }
                 }
+            }
+            is DrawingPrimitive.ArcPrimitive -> {
+                val g = got as DrawingPrimitive.ArcPrimitive
+                assertEquals(orig.centerX, g.centerX, eps); assertEquals(orig.centerY, g.centerY, eps)
+                assertEquals(orig.rx, g.rx, eps); assertEquals(orig.ry, g.ry, eps)
+                assertEquals(orig.rotation, g.rotation, eps)
+                assertEquals(orig.startAngle, g.startAngle, eps)
+                assertEquals(orig.sweepAngle, g.sweepAngle, eps)
+            }
+            is DrawingPrimitive.PolylinePrimitive -> {
+                val g = got as DrawingPrimitive.PolylinePrimitive
+                assertEquals(orig.vertices.size, g.vertices.size)
+                for (k in orig.vertices.indices) {
+                    assertEquals(orig.vertices[k].x, g.vertices[k].x, eps)
+                    assertEquals(orig.vertices[k].y, g.vertices[k].y, eps)
+                }
+                assertEquals(orig.bulges, g.bulges)
+                assertEquals(orig.isClosed, g.isClosed)
             }
             is DrawingPrimitive.BlockRefPrimitive -> throw AssertionError("基本块用例不含块引用")
         }
@@ -829,6 +868,392 @@ class BlockExplodeTest {
             val expected = blockMapPoint(50f, 60f, r, c)
             assertEquals(expected.x, out.centerX, 1e-2f)
             assertEquals(expected.y, out.centerY, 1e-2f)
+        }
+    }
+
+    // ── 9. 块内圆弧：平移/旋转/缩放/镜像/负缩放/样式/嵌套 ──
+
+    /** 圆弧炸开断言：圆心走 blockMapPoint，半轴 ×|scale|，参数化逐点满足 blockMapPoint 映射。 */
+    private fun assertArcMapped(
+        msg: String,
+        orig: DrawingPrimitive.ArcPrimitive,
+        got: DrawingPrimitive.ArcPrimitive,
+        ref: DrawingPrimitive.BlockRefPrimitive,
+        centroid: Point2D,
+        eps: Float = 0.05f
+    ) {
+        val expectedCenter = blockMapPoint(orig.centerX, orig.centerY, ref, centroid)
+        assertEquals("$msg centerX", expectedCenter.x, got.centerX, eps)
+        assertEquals("$msg centerY", expectedCenter.y, got.centerY, eps)
+        assertEquals("$msg rx", abs(orig.rx) * abs(ref.scale), got.rx, eps)
+        assertEquals("$msg ry", abs(orig.ry) * abs(ref.scale), got.ry, eps)
+        val origSpec = orig.toArcSpec()
+        val gotSpec = got.toArcSpec()
+        val steps = 16
+        for (k in 0..steps) {
+            val u = k.toFloat() / steps
+            val p = ArcMath.pointAt(origSpec, u)
+            val expected = blockMapPoint(p.x, p.y, ref, centroid)
+            val actual = ArcMath.pointAt(gotSpec, u)
+            assertEquals("$msg u=$u x", expected.x, actual.x, eps)
+            assertEquals("$msg u=$u y", expected.y, actual.y, eps)
+        }
+    }
+
+    @Test
+    fun `块内圆弧_恒等平移旋转缩放与正圆椭圆`() {
+        val circular = arc(
+            20f, 30f, 12f, 12f, rotation = 0f, start = 0.4f, sweep = 1.2f,
+            sw = 4f, lf = 1.5f, layer = 7, color = red, style = dashed
+        )
+        val ellipse = arc(
+            60f, -10f, 20f, 8f, rotation = 0.5f, start = 0.7f, sweep = -2.1f,
+            sw = 6f, lf = 0.8f, layer = 8, color = blue
+        )
+        val prims = listOf(circular, ellipse)
+        val c = centroidOf(prims)
+
+        // 恒等映射（锚点=形心、无旋转/缩放/翻转、引用线宽=基准线宽）：除 layerId 外逐字段保真
+        val identityRef = ref(
+            "arcId", c.x, c.y, scale = 1f, rotation = 0f, layerId = 42,
+            strokeWidth = blockStrokeReference(prims), lineScaleFactor = 1f
+        )
+        val identityOut = explodeBlockRef(identityRef, def("arcId", prims))!!
+        assertEquals(2, identityOut.size)
+        for (i in prims.indices) {
+            assertEquals(42, identityOut[i].layerId)
+            assertPrimitiveEqualTo(prims[i], identityOut[i])
+        }
+
+        // 平移 + 旋转 + 缩放
+        val transformRefs = listOf(
+            ref("arcT", 200f, 300f, scale = 1f, rotation = 0f, layerId = 42,
+                strokeWidth = blockStrokeReference(prims), lineScaleFactor = 1f),
+            ref("arcT", 320f, -40f, scale = 1.5f, rotation = 37f * pi / 180f, layerId = 42,
+                strokeWidth = 6f, lineScaleFactor = 1.8f),
+            ref("arcT", -80f, 55f, scale = 0.6f, rotation = -1.1f, layerId = 42,
+                strokeWidth = 5f, lineScaleFactor = 0.9f),
+            ref("arcT", 10f, 20f, scale = 2.25f, rotation = 2.8f, layerId = 42,
+                strokeWidth = 9f, lineScaleFactor = 1.2f)
+        )
+        for (r in transformRefs) {
+            val out = explodeBlockRef(r, def("arcT", prims))!!
+            assertEquals(2, out.size)
+            for (i in prims.indices) {
+                val orig = prims[i] as DrawingPrimitive.ArcPrimitive
+                val got = out[i] as DrawingPrimitive.ArcPrimitive
+                assertArcMapped("scale=${r.scale} rot=${r.rotation} idx=$i", orig, got, r, c)
+                assertEquals(42, got.layerId)
+                assertEquals(orig.color, got.color)
+                assertEquals(orig.lineStyle, got.lineStyle)
+            }
+        }
+    }
+
+    @Test
+    fun `块内圆弧_flipX_flipY_双翻转与负缩放`() {
+        val circular = arc(
+            20f, 30f, 12f, 12f, rotation = 0f, start = 0.4f, sweep = -1.2f,
+            sw = 4f, lf = 1.5f, layer = 7, color = red, style = dashed
+        )
+        val ellipse = arc(
+            60f, -10f, 20f, 8f, rotation = 0.5f, start = 0.7f, sweep = 2.1f,
+            sw = 6f, lf = 0.8f, layer = 8, color = blue
+        )
+        val prims = listOf(circular, ellipse)
+        val c = centroidOf(prims)
+        val refs = listOf(
+            ref("arcF", 120f, 80f, scale = 1.3f, rotation = 0.4f, flipX = true, flipY = false, layerId = 42),
+            ref("arcF", 120f, 80f, scale = 0.8f, rotation = -0.35f, flipX = false, flipY = true, layerId = 42),
+            ref("arcF", 120f, 80f, scale = 1.1f, rotation = 0.9f, flipX = true, flipY = true, layerId = 42),
+            ref("arcF", 120f, 80f, scale = -1.4f, rotation = 0.7f, flipX = false, flipY = false, layerId = 42),
+            ref("arcF", 120f, 80f, scale = -1.4f, rotation = 0.7f, flipX = true, flipY = false, layerId = 42),
+            ref("arcF", 120f, 80f, scale = -0.9f, rotation = -0.5f, flipX = false, flipY = true, layerId = 42),
+            ref("arcF", 120f, 80f, scale = -1.2f, rotation = 0.25f, flipX = true, flipY = true, layerId = 42)
+        )
+        for (r in refs) {
+            val out = explodeBlockRef(r, def("arcF", prims))!!
+            for (i in prims.indices) {
+                val orig = prims[i] as DrawingPrimitive.ArcPrimitive
+                val got = out[i] as DrawingPrimitive.ArcPrimitive
+                val msg = "scale=${r.scale} rot=${r.rotation} fx=${r.flipX} fy=${r.flipY} idx=$i"
+                assertArcMapped(msg, orig, got, r, c)
+                assertEquals(msg, 42, got.layerId)
+            }
+        }
+    }
+
+    @Test
+    fun `块内圆弧_线宽线宽系数与图层口径`() {
+        val arcPrim = arc(
+            5f, 12f, 10f, 6f, rotation = 0.3f, start = 0.2f, sweep = 1.4f,
+            sw = 4f, lf = 1.5f, layer = 7, color = red, style = dashed
+        )
+        val prims = listOf(arcPrim)
+        val c = centroidOf(prims)
+        val refSw = 8f
+        val refLf = 1.3f
+        val scale = 2f
+        val r = ref(
+            "arcStyle", 200f, 300f, scale = scale, rotation = 0.5f,
+            layerId = 42, strokeWidth = refSw, lineScaleFactor = refLf
+        )
+        val lwScale = blockLineWidthScale(prims, refSw) // 8 / 4 = 2
+        assertEquals(2f, lwScale, 1e-4f)
+        val out = explodeBlockRef(r, def("arcStyle", prims))!!.single() as DrawingPrimitive.ArcPrimitive
+        assertEquals(arcPrim.strokeWidth * lwScale / scale, out.strokeWidth, 1e-4f)
+        assertEquals(arcPrim.lineScaleFactor * refLf * scale, out.lineScaleFactor, 1e-4f)
+        assertEquals(4f, out.strokeWidth, 1e-4f)
+        assertEquals(3.9f, out.lineScaleFactor, 1e-4f)
+        assertEquals(42, out.layerId)
+        assertEquals(red, out.color)
+        assertEquals(dashed, out.lineStyle)
+        assertArcMapped("style", arcPrim, out, r, c)
+    }
+
+    @Test
+    fun `嵌套块内圆弧两层炸开等价复合映射`() {
+        val innerArc = arc(
+            12f, -8f, 15f, 9f, rotation = 0.35f, start = 0.6f, sweep = -1.8f,
+            sw = 4f, lf = 1.2f, layer = 5, color = blue, style = dashed
+        )
+        val innerDef = def("arcInner", listOf(innerArc))
+        val cInner = centroidOf(innerDef.primitives)
+        val nestedPrim = DrawingPrimitive.BlockRefPrimitive(
+            blockDefId = "arcInner", x = 40f, y = -30f, scale = 1.7f, rotation = 0.6f,
+            color = green, strokeWidth = 3f, layerId = 6, lineStyle = dashed,
+            snapPointIndex = 2, lineScaleFactor = 1.4f, flipX = true, flipY = false
+        )
+        val extraLine = line(100f, 0f, 120f, 20f, sw = 6f, lf = 1f, layer = 7, color = red)
+        val outerDef = def("arcOuter", listOf(nestedPrim, extraLine))
+        val cOuter = centroidOf(outerDef.primitives)
+        val outerFlips = listOf(false to false, true to false, false to true, true to true)
+        for ((ofx, ofy) in outerFlips) {
+            for (outerScale in listOf(1.5f, -1.5f)) {
+                val outerRef = ref(
+                    "arcOuter", 200f, 300f, scale = outerScale, rotation = 0.4f,
+                    flipX = ofx, flipY = ofy, layerId = 77, strokeWidth = 8f, lineScaleFactor = 1.3f
+                )
+                val outOuter = explodeBlockRef(outerRef, outerDef)!!
+                val outNested = outOuter[0] as DrawingPrimitive.BlockRefPrimitive
+                assertEquals("arcInner", outNested.blockDefId)
+                assertEquals(77, outNested.layerId)
+                // 只炸一层：内层圆弧不被展开
+                assertTrue(outOuter.none { it is DrawingPrimitive.ArcPrimitive })
+
+                val outArc = explodeBlockRef(outNested, innerDef)!!.single() as DrawingPrimitive.ArcPrimitive
+                val origSpec = innerArc.toArcSpec()
+                val gotSpec = outArc.toArcSpec()
+                val steps = 16
+                for (k in 0..steps) {
+                    val u = k.toFloat() / steps
+                    val p0 = ArcMath.pointAt(origSpec, u)
+                    val p1 = blockMapPoint(p0.x, p0.y, nestedPrim, cInner)
+                    val expected = blockMapPoint(p1.x, p1.y, outerRef, cOuter)
+                    val actual = ArcMath.pointAt(gotSpec, u)
+                    val msg = "ofx=$ofx ofy=$ofy scale=$outerScale u=$u"
+                    assertEquals("$msg x", expected.x, actual.x, 0.1f)
+                    assertEquals("$msg y", expected.y, actual.y, 0.1f)
+                }
+                assertEquals(77, outArc.layerId)
+                assertEquals(innerArc.color, outArc.color)
+                assertEquals(innerArc.lineStyle, outArc.lineStyle)
+            }
+        }
+    }
+
+    @Test
+    fun `退化圆弧与零缩放炸开走回退公式不抛异常`() {
+        val degenerate = arc(10f, 20f, 8f, 8f, start = 0f, sweep = 0f, sw = 3f, lf = 1.2f, layer = 9)
+        val prims = listOf(degenerate)
+        val c = centroidOf(prims) // 无效弧 computesBounds=null → 形心按 (0,0)
+        val r = ref("arcDeg", 50f, 60f, scale = 2f, rotation = 0.5f, layerId = 42, strokeWidth = 6f)
+        val out = explodeBlockRef(r, def("arcDeg", prims))!!.single() as DrawingPrimitive.ArcPrimitive
+        val expected = blockMapPoint(10f, 20f, r, c)
+        assertEquals(expected.x, out.centerX, 1e-2f)
+        assertEquals(expected.y, out.centerY, 1e-2f)
+        assertEquals(16f, out.rx, 1e-3f)
+        assertEquals(16f, out.ry, 1e-3f)
+        assertEquals(42, out.layerId)
+
+        // 零缩放：圆心塌到块锚点，半径 0
+        val zeroRef = ref("arcDeg", 50f, 60f, scale = 0f, rotation = 0.5f, layerId = 42, strokeWidth = 6f)
+        val zeroOut = explodeBlockRef(zeroRef, def("arcDeg", prims))!!.single() as DrawingPrimitive.ArcPrimitive
+        assertEquals(50f, zeroOut.centerX, 1e-2f)
+        assertEquals(60f, zeroOut.centerY, 1e-2f)
+        assertEquals(0f, zeroOut.rx, 1e-4f)
+        assertEquals(0f, zeroOut.ry, 1e-4f)
+    }
+
+    // ── 10. 块内多段线：顶点映射与 blockMapPoint 对拍、bulge 在反射下取反 ──
+
+    /** 多段线炸开断言：顶点走 blockMapPoint；轮廓采样点（含弧）逐点满足同一映射。 */
+    private fun assertPolylineMapped(
+        msg: String,
+        orig: DrawingPrimitive.PolylinePrimitive,
+        got: DrawingPrimitive.PolylinePrimitive,
+        ref: DrawingPrimitive.BlockRefPrimitive,
+        centroid: Point2D,
+        eps: Float = 0.05f
+    ) {
+        assertEquals("$msg vertices size", orig.vertices.size, got.vertices.size)
+        for (k in orig.vertices.indices) {
+            val exp = blockMapPoint(orig.vertices[k].x, orig.vertices[k].y, ref, centroid)
+            assertEquals("$msg vertex[$k].x", exp.x, got.vertices[k].x, eps)
+            assertEquals("$msg vertex[$k].y", exp.y, got.vertices[k].y, eps)
+        }
+        val origSamples = PolylineMath.outlineSamples(orig)
+        val gotSamples = PolylineMath.outlineSamples(got)
+        assertEquals("$msg sample count", origSamples.size, gotSamples.size)
+        for (k in origSamples.indices) {
+            val exp = blockMapPoint(origSamples[k].x, origSamples[k].y, ref, centroid)
+            assertEquals("$msg sample[$k].x", exp.x, gotSamples[k].x, eps)
+            assertEquals("$msg sample[$k].y", exp.y, gotSamples[k].y, eps)
+        }
+    }
+
+    @Test
+    fun `多段线炸开_平移旋转等比缩放负缩放与bulge不变`() {
+        val open = polyline(
+            vertices = listOf(Point2D(0f, 0f), Point2D(40f, 0f), Point2D(60f, 20f)),
+            bulges = listOf(0.5f, -0.25f, 0f),
+            isClosed = false,
+            sw = 5f, lf = 1.2f, layer = 7, color = red, style = dashed
+        )
+        val closed = polyline(
+            vertices = listOf(Point2D(10f, -10f), Point2D(30f, -10f), Point2D(20f, 15f)),
+            bulges = listOf(0.4f, -0.6f, 0.8f),
+            isClosed = true,
+            sw = 3f, lf = 0.8f, layer = 8, color = blue, style = LineStyle()
+        )
+        val prims = listOf(open, closed)
+        val c = centroidOf(prims)
+
+        // 平移：锚点 = 形心 + 位移、scale=1、无旋转 → 顶点纯平移，bulge/闭合/样式不变
+        val dx = 130f; val dy = -45f
+        val transRef = ref(
+            "plT", c.x + dx, c.y + dy, scale = 1f, rotation = 0f, layerId = 42,
+            strokeWidth = blockStrokeReference(prims), lineScaleFactor = 1f
+        )
+        val transOut = explodeBlockRef(transRef, def("plT", prims))!!
+        assertEquals(2, transOut.size)
+        for (i in prims.indices) {
+            val orig = prims[i] as DrawingPrimitive.PolylinePrimitive
+            val got = transOut[i] as DrawingPrimitive.PolylinePrimitive
+            assertEquals("平移 idx=$i vertices size", orig.vertices.size, got.vertices.size)
+            for (k in orig.vertices.indices) {
+                assertEquals("平移 idx=$i v[$k].x", orig.vertices[k].x + dx, got.vertices[k].x, 1e-3f)
+                assertEquals("平移 idx=$i v[$k].y", orig.vertices[k].y + dy, got.vertices[k].y, 1e-3f)
+            }
+            assertEquals("平移 idx=$i bulges", orig.bulges, got.bulges)
+            assertEquals("平移 idx=$i closed", orig.isClosed, got.isClosed)
+            assertEquals("平移 idx=$i sw", orig.strokeWidth, got.strokeWidth, 1e-4f)
+            assertEquals("平移 idx=$i lf", orig.lineScaleFactor, got.lineScaleFactor, 1e-4f)
+            assertEquals("平移 idx=$i layer", 42, got.layerId)
+            assertEquals("平移 idx=$i color", orig.color, got.color)
+            assertEquals("平移 idx=$i style", orig.lineStyle, got.lineStyle)
+        }
+
+        // 旋转 + 等比缩放 + 线宽/虚线换算：bulge 不变，顶点与轮廓采样对拍
+        val rotation = 37f * pi / 180f
+        val scale = 2.5f
+        val refSw = 8f
+        val refLf = 1.8f
+        val lwScale = blockLineWidthScale(prims, refSw)
+        val r = ref(
+            "plRS", 320f, -40f, scale = scale, rotation = rotation,
+            layerId = 42, strokeWidth = refSw, lineScaleFactor = refLf
+        )
+        val out = explodeBlockRef(r, def("plRS", prims))!!
+        assertEquals(2, out.size)
+        for (i in prims.indices) {
+            val orig = prims[i] as DrawingPrimitive.PolylinePrimitive
+            val got = out[i] as DrawingPrimitive.PolylinePrimitive
+            assertPolylineMapped("旋转缩放 idx=$i", orig, got, r, c)
+            assertEquals("idx=$i bulges size", orig.bulges.size, got.bulges.size)
+            for (k in orig.bulges.indices) {
+                assertEquals("idx=$i bulge[$k]", orig.bulges[k], got.bulges[k], 1e-5f)
+            }
+            assertEquals("idx=$i closed", orig.isClosed, got.isClosed)
+            assertEquals("idx=$i layer", 42, got.layerId)
+            assertEquals("idx=$i color", orig.color, got.color)
+            assertEquals("idx=$i style", orig.lineStyle, got.lineStyle)
+            assertEquals("idx=$i sw", orig.strokeWidth * lwScale / scale, got.strokeWidth, 1e-4f)
+            assertEquals("idx=$i lf", orig.lineScaleFactor * refLf * scale, got.lineScaleFactor, 1e-4f)
+        }
+
+        // 负 scale：等价于旋转 π，bulge 不变（不是反射）
+        val negScale = 1.6f
+        val baseRot = 0.35f
+        val negRef = ref(
+            "plNeg", 200f, 300f, scale = -negScale, rotation = baseRot,
+            layerId = 42, strokeWidth = refSw
+        )
+        val piRef = ref(
+            "plNeg", 200f, 300f, scale = negScale, rotation = baseRot + pi,
+            layerId = 42, strokeWidth = refSw
+        )
+        val negOut = explodeBlockRef(negRef, def("plNeg", prims))!!
+        val piOut = explodeBlockRef(piRef, def("plNeg", prims))!!
+        val lwNeg = blockLineWidthScale(prims, refSw)
+        for (i in prims.indices) {
+            val orig = prims[i] as DrawingPrimitive.PolylinePrimitive
+            val neg = negOut[i] as DrawingPrimitive.PolylinePrimitive
+            val rotPi = piOut[i] as DrawingPrimitive.PolylinePrimitive
+            assertPolylineMapped("负缩放 idx=$i", orig, neg, negRef, c)
+            for (k in neg.vertices.indices) {
+                assertEquals("负缩放=旋转π idx=$i v[$k].x", rotPi.vertices[k].x, neg.vertices[k].x, 1e-2f)
+                assertEquals("负缩放=旋转π idx=$i v[$k].y", rotPi.vertices[k].y, neg.vertices[k].y, 1e-2f)
+            }
+            for (k in orig.bulges.indices) {
+                assertEquals("负缩放 bulge 不变 idx=$i b[$k]", orig.bulges[k], neg.bulges[k], 1e-5f)
+            }
+            assertEquals("负缩放 sw idx=$i", orig.strokeWidth * lwNeg / negScale, neg.strokeWidth, 1e-4f)
+            assertEquals("负缩放 lf idx=$i", orig.lineScaleFactor * negRef.lineScaleFactor * negScale, neg.lineScaleFactor, 1e-4f)
+        }
+    }
+
+    @Test
+    fun `多段线炸开_单轴镜像bulge取反_双翻转与负缩放保持`() {
+        val open = polyline(
+            vertices = listOf(Point2D(0f, 0f), Point2D(40f, 10f), Point2D(70f, -20f)),
+            bulges = listOf(0.5f, -0.75f, 0f),
+            isClosed = false,
+            sw = 5f, lf = 1.2f, layer = 7, color = red, style = dashed
+        )
+        val closed = polyline(
+            vertices = listOf(Point2D(10f, -10f), Point2D(30f, 0f), Point2D(20f, 15f)),
+            bulges = listOf(0.4f, -0.6f, 0.8f),
+            isClosed = true,
+            sw = 3f, lf = 0.8f, layer = 8, color = blue, style = LineStyle()
+        )
+        val prims = listOf(open, closed)
+        val c = centroidOf(prims)
+        val flips = listOf(false to false, true to false, false to true, true to true)
+        for ((fx, fy) in flips) {
+            for (scale in listOf(1.3f, -1.3f)) {
+                val r = ref(
+                    "plF", 120f, 80f, scale = scale, rotation = 0.4f,
+                    flipX = fx, flipY = fy, layerId = 42, strokeWidth = 6f, lineScaleFactor = 1.4f
+                )
+                val out = explodeBlockRef(r, def("plF", prims))!!
+                val mirrored = fx != fy
+                for (i in prims.indices) {
+                    val orig = prims[i] as DrawingPrimitive.PolylinePrimitive
+                    val got = out[i] as DrawingPrimitive.PolylinePrimitive
+                    val msg = "scale=$scale fx=$fx fy=$fy idx=$i"
+                    assertPolylineMapped(msg, orig, got, r, c)
+                    assertEquals("$msg bulge size", orig.bulges.size, got.bulges.size)
+                    for (k in orig.bulges.indices) {
+                        val expected = if (mirrored) -orig.bulges[k] else orig.bulges[k]
+                        assertEquals("$msg bulge[$k]", expected, got.bulges[k], 1e-5f)
+                    }
+                    assertEquals("$msg closed", orig.isClosed, got.isClosed)
+                    assertEquals("$msg layer", 42, got.layerId)
+                    assertEquals("$msg color", orig.color, got.color)
+                    assertEquals("$msg style", orig.lineStyle, got.lineStyle)
+                }
+            }
         }
     }
 }

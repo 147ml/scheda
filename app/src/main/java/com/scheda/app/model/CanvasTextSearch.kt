@@ -87,6 +87,7 @@ object CanvasTextSearch {
                                 label = "${t.startValue}→${t.endValue}"
                                 tx = t.x; ty = t.y; fontSize = t.fontSize
                             }
+                            is DrawingPrimitive.ArcPrimitive -> continue
                             else -> continue
                         }
                         val matched = label.contains(q, ignoreCase = true) ||
@@ -104,6 +105,7 @@ object CanvasTextSearch {
                         ))
                     }
                 }
+                is DrawingPrimitive.ArcPrimitive -> Unit
                 else -> Unit
             }
         }

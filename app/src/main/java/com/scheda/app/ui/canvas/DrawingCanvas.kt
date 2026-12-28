@@ -29,6 +29,8 @@ import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.unit.dp
+import com.scheda.app.model.ArcMath
 import com.scheda.app.model.DrawingPrimitive
 import com.scheda.app.model.buildDrawPlan
 import com.scheda.app.model.DrawPlanCache
@@ -41,9 +43,12 @@ import com.scheda.app.model.LineType
 import com.scheda.app.model.PendingEdit
 import com.scheda.app.model.NumberLabelLayout
 import com.scheda.app.model.Point2D
+import com.scheda.app.model.PolylineDraftVisual
+import com.scheda.app.model.PolylineMath
 import com.scheda.app.model.catmullRomControlPoints
 import com.scheda.app.model.RangeLabelLayout
 import com.scheda.app.model.ReferenceImage
+import com.scheda.app.model.SnapKind
 import com.scheda.app.model.StretchOps
 import com.scheda.app.model.ToolType
 import com.scheda.app.model.TrimExtendMode
@@ -52,6 +57,7 @@ import com.scheda.app.ui.theme.LocalSchedaColors
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
+import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.floor
 import kotlin.math.log10
@@ -86,6 +92,10 @@ fun DrawingCanvas(
     selectedIndices: Set<Int> = emptySet(),
     isTransforming: Boolean = false,
     trimExtendPreview: TrimExtendPreview? = null,
+    /** OFFSET 命令态预览副本（半透明新图元，像 currentPrimitive 预览那样画） */
+    offsetPreview: DrawingPrimitive? = null,
+    /** 多段线创建草稿视觉（只画不碰触摸；） */
+    polylineDraftVisual: PolylineDraftVisual? = null,
     stretchTargets: List<StretchOps.Target> = emptyList(),
     globalLineScale: Float = 1f,
     blockDefs: List<BlockDef> = emptyList(),
@@ -357,6 +367,11 @@ fun DrawingCanvas(
                     }
                 }
 
+                // 多段线创建草稿视觉：已定顶点/候选细点 + 吸附环 + 首点闭合提示（只画不碰触摸）
+                polylineDraftVisual?.let { draft ->
+                    drawPolylineDraftVisual(draft, canvasScale)
+                }
+
                 // Eraser radius indicator (very light red filled circle)
                 if (currentTool == ToolType.ERASER && eraserTouchPoint != null) {
                     val ep = eraserTouchPoint
@@ -365,8 +380,8 @@ fun DrawingCanvas(
                     drawCircle(Color(0x30FF4444), r, Offset(ep.x, ep.y), style = Stroke(width = 2f))
                 }
 
-                // TR/EX 命令态预览（世界坐标，线宽/虚线间距按屏幕像素折算成世界单位）：
-                //  TR = 红虚线（将被剪掉的那一段）；EX = 绿虚线（从原端点到边界的延长线）+ 落点圈
+                // TR/EX 命令态预览（世界坐标折线，线宽/虚线间距按屏幕像素折算成世界单位）：
+                //  TR = 红虚线（将被剪掉的段，拆分时多段）；EX = 绿虚线（从原端点到边界的延长线）+ 落点圈
                 trimExtendPreview?.let { pv ->
                     val isExtend = pv.mode == TrimExtendMode.EXTEND
                     val col = if (isExtend) {
@@ -374,15 +389,40 @@ fun DrawingCanvas(
                     } else {
                         if (darkCanvas) Color(0xFFEF5350) else Color(0xFFD32F2F)
                     }
-                    drawLine(
-                        color = col,
-                        start = Offset(pv.x1, pv.y1),
-                        end = Offset(pv.x2, pv.y2),
-                        strokeWidth = 2.5f / canvasScale,
-                        pathEffect = PathEffect.dashPathEffect(
-                            floatArrayOf(10f / canvasScale, 7f / canvasScale), 0f)
+                    val previewStroke = 2.5f / canvasScale
+                    val previewDash = PathEffect.dashPathEffect(
+                        floatArrayOf(10f / canvasScale, 7f / canvasScale), 0f
                     )
-                    drawCircle(color = col, radius = 4f / canvasScale, center = Offset(pv.x2, pv.y2))
+                    for (polyline in pv.polylines) {
+                        if (polyline.isEmpty()) continue
+                        val path = Path().apply {
+                            moveTo(polyline[0].x, polyline[0].y)
+                            for (i in 1 until polyline.size) {
+                                lineTo(polyline[i].x, polyline[i].y)
+                            }
+                        }
+                        if (polyline.size >= 2) {
+                            drawPath(
+                                path = path,
+                                color = col,
+                                style = Stroke(width = previewStroke, pathEffect = previewDash)
+                            )
+                        }
+                        val last = polyline.last()
+                        drawCircle(
+                            color = col,
+                            radius = 4f / canvasScale,
+                            center = Offset(last.x, last.y)
+                        )
+                    }
+                }
+
+                // OFFSET 命令态预览：按 0.6 半透明画新副本（与 currentPrimitive 预览同口径）
+                offsetPreview?.let { pv ->
+                    if (pv.layerId in visibleLayerIds) {
+                        drawPrimitive(pv, 0.6f, globalLineScale * pv.lineScaleFactor, blockDefs,
+                            screenScale = canvasScale, dark = darkCanvas)
+                    }
                 }
             }
         }
@@ -433,6 +473,8 @@ internal fun DrawScope.drawPrimitive(
         is DrawingPrimitive.FreehandPath -> drawFreehandPath(primitive, renderColor, alpha, strokeScale, dashScale, minFloor)
         is DrawingPrimitive.RectanglePrimitive -> drawRectanglePrimitive(primitive, renderColor, alpha, strokeScale, dashScale, minFloor)
         is DrawingPrimitive.CirclePrimitive -> drawCirclePrimitive(primitive, renderColor, alpha, strokeScale, dashScale, minFloor)
+        is DrawingPrimitive.ArcPrimitive -> drawArcPrimitive(primitive, renderColor, alpha, strokeScale, dashScale, minFloor)
+        is DrawingPrimitive.PolylinePrimitive -> drawPolylinePrimitive(primitive, renderColor, alpha, strokeScale, dashScale, minFloor)
         is DrawingPrimitive.LinePrimitive -> drawLinePrimitive(primitive, renderColor, alpha, strokeScale, dashScale, minFloor)
         is DrawingPrimitive.NumberLabelPrimitive -> drawNumberLabel(primitive, renderColor, alpha, strokeScale, screenScale)
         is DrawingPrimitive.TextPrimitive -> drawTextPrimitive(primitive, renderColor, alpha, strokeScale)
@@ -738,6 +780,265 @@ private fun DrawScope.drawCirclePrimitive(
             val ltx = -rx * sin(angle); val lty = ry * cos(angle)
             val tx2 = ltx * cosR - lty * sinR; val ty2 = ltx * sinR + lty * cosR
             drawXMarkOnSegment(Offset(px, py), Offset(tx2, ty2), color.copy(alpha = alpha), strokeScale)
+        }
+    }
+}
+
+// ═══════════════════════════════════════════════════════════
+//  ArcPrimitive (exact arc/ellipse arc path; rotation via withTransform)
+// ═══════════════════════════════════════════════════════════
+
+/**
+ * 在 [center] 处构造未旋转的精确圆弧路径（[rx]/[ry] 为非负半径，当前坐标系单位）。
+ *
+ * 角度口径与 [DrawingPrimitive.ArcPrimitive] / [ArcMath] 一致：0° 在 +x（3 点钟），
+ * 正 sweep 视觉顺时针；整圆脏数据（|sweep|≈2π）走 addOval 兜底（与 CirclePrimitive 同款）。
+ * 椭圆旋转由调用方用 [withArcRotation] 包住绘制，避免丢旋转。
+ */
+internal fun buildArcPath(
+    center: Offset,
+    rx: Float,
+    ry: Float,
+    startAngleRad: Float,
+    sweepAngleRad: Float,
+    fullTurn: Boolean
+): Path = Path().apply {
+    val oval = Rect(center.x - rx, center.y - ry, center.x + rx, center.y + ry)
+    if (fullTurn) addOval(oval) else addArcRad(oval, startAngleRad, sweepAngleRad)
+}
+
+/**
+ * 以 [center] 为轴心按 [rotationRad] 旋转绘制（屏幕坐标正角=视觉顺时针，与 ArcPrimitive 口径一致）。
+ * 旋转是等距变换，不改变线宽/虚线间距，可直接包住 drawPathWithStyle / drawPath。
+ */
+internal fun DrawScope.withArcRotation(
+    rotationRad: Float,
+    center: Offset,
+    block: DrawScope.() -> Unit
+) {
+    if (abs(rotationRad) < 0.001f) {
+        block()
+    } else {
+        withTransform({
+            rotate(degrees = rotationRad * 180f / PI.toFloat(), pivot = center)
+        }) {
+            block()
+        }
+    }
+}
+
+/** 圆弧 LIGHTNING 的一个 X 标记：世界坐标位置 + 沿弧切向（用于对齐 ±45° X）。 */
+internal data class ArcXMark(val point: Offset, val tangent: Offset)
+
+/**
+ * 圆弧 LIGHTNING 的 X 标记布点（世界坐标）：按弧长等分，间距 120（n = max(2, L/120)，
+ * k=1..n，t=k/(n+1)），与 [drawLightningXMarks] 同口径。
+ * 圆用解析弧长 L=r·|sweep|；椭圆按采样折线累计弧长反查参数 u（保证弧长等分）。
+ * 预览层经 worldToScreen 映射同一批世界点，因此画布/预览完全一致。
+ */
+internal fun arcLightningXMarkPositions(p: DrawingPrimitive.ArcPrimitive): List<ArcXMark> {
+    val arc = p.toArcSpec()
+    if (!ArcMath.isRenderable(arc)) return emptyList()
+    val rx = abs(p.rx); val ry = abs(p.ry)
+    val sweep = p.sweepAngle
+    val circular = ArcMath.isCircular(rx, ry)
+    val steps = maxOf(24, ceil(abs(sweep) / (PI.toFloat() / 64f)).toInt())
+    val cum: FloatArray? = if (circular) null else FloatArray(steps + 1)
+    if (cum != null) {
+        var prev = ArcMath.pointAt(arc, 0f)
+        for (i in 1..steps) {
+            val cur = ArcMath.pointAt(arc, i.toFloat() / steps)
+            val dx = cur.x - prev.x; val dy = cur.y - prev.y
+            cum[i] = cum[i - 1] + sqrt(dx * dx + dy * dy)
+            prev = cur
+        }
+    }
+    val totalLen = cum?.get(steps) ?: (rx * abs(sweep))
+    if (!totalLen.isFinite() || totalLen < 1e-3f) return emptyList()
+    val n = maxOf(2, (totalLen / 120f).toInt())
+    val cosR = cos(p.rotation); val sinR = sin(p.rotation)
+    return (1..n).map { k ->
+        val f = k.toFloat() / (n + 1)
+        val u = if (cum == null) f else arcParamAtLengthFraction(cum, totalLen, f)
+        val theta = p.startAngle + sweep * u
+        val pt = ArcMath.pointAtAngle(arc, theta)
+        val ltx = -rx * sin(theta); val lty = ry * cos(theta)
+        ArcXMark(
+            point = Offset(pt.x, pt.y),
+            tangent = Offset(ltx * cosR - lty * sinR, ltx * sinR + lty * cosR)
+        )
+    }
+}
+
+/** 折线累计弧长 [cum]（总长 [total]）上弧长分数 [fraction] 对应的参数 u∈[0,1]。 */
+private fun arcParamAtLengthFraction(cum: FloatArray, total: Float, fraction: Float): Float {
+    if (cum.size < 2 || !(total > 0f)) return fraction
+    val target = total * fraction
+    var lo = 0
+    var hi = cum.size - 1
+    while (lo + 1 < hi) {
+        val mid = (lo + hi) ushr 1
+        if (cum[mid] <= target) lo = mid else hi = mid
+    }
+    val seg = cum[hi] - cum[lo]
+    val local = if (seg > 1e-9f) ((target - cum[lo]) / seg).coerceIn(0f, 1f) else 0f
+    return (lo + local) / (cum.size - 1).toFloat()
+}
+
+private fun DrawScope.drawArcPrimitive(
+    p: DrawingPrimitive.ArcPrimitive,
+    color: Color,
+    alpha: Float,
+    strokeScale: Float = 1f,
+    dashScale: Float = strokeScale,
+    strokeFloorScale: Float = 1f
+) {
+    val arc = p.toArcSpec()
+    if (!ArcMath.isRenderable(arc)) return
+    val rx = abs(p.rx); val ry = abs(p.ry)
+    val center = Offset(p.centerX, p.centerY)
+    val path = buildArcPath(
+        center = center,
+        rx = rx,
+        ry = ry,
+        startAngleRad = p.startAngle,
+        sweepAngleRad = p.sweepAngle,
+        fullTurn = ArcMath.isFullTurn(arc)
+    )
+    val renderCol = color.copy(alpha = alpha)
+    withArcRotation(p.rotation, center) {
+        drawPathWithStyle(
+            path = path,
+            color = renderCol,
+            strokeWidth = p.strokeWidth,
+            lineStyle = p.lineStyle,
+            strokeScale = strokeScale,
+            dashScale = dashScale,
+            minWidth = PATH_MIN_STROKE_WIDTH * strokeFloorScale
+        )
+    }
+    // LIGHTNING：drawPathWithStyle 只画实线路径，X 标记按弧长布点
+    if (p.lineStyle.type == LineType.LIGHTNING) {
+        for (m in arcLightningXMarkPositions(p)) {
+            drawXMarkOnSegment(m.point, m.tangent, renderCol, strokeScale)
+        }
+    }
+}
+
+// ═══════════════════════════════════════════════════════════
+//  PolylinePrimitive
+// ═══════════════════════════════════════════════════════════
+
+/**
+ * 多段线世界坐标 Path：直段 lineTo，弧段用精确 Path.arcTo（bulge 弧恒为正圆弧，
+ * r = |spec.rx|，角度由弧度换算）。不可绘制（半径/扫角过小、非有限）或近满
+ * （|sweep| >= 2π-0.02，arcTo 不可靠）时按 π/32 步长用 [ArcMath.pointAt] 采样兜底。
+ * 闭合路径包含末段：末段为直段时 lineTo 回首点、为弧段时 arcTo 回首点。
+ */
+internal fun buildPolylinePath(p: DrawingPrimitive.PolylinePrimitive): Path {
+    val path = Path()
+    val verts = p.vertices
+    if (verts.size < 2) return path
+    val n = verts.size
+    val sc = PolylineMath.segmentCount(p)
+    if (sc <= 0) return path
+    val piF = PI.toFloat()
+    val twoPi = 2f * piF
+    path.moveTo(verts[0].x, verts[0].y)
+    for (s in 0 until sc) {
+        val a = verts[s]
+        val b = verts[(s + 1) % n]
+        val spec = PolylineMath.segmentArc(a, b, p.bulgeAt(s))
+        if (spec != null) {
+            val r = abs(spec.rx)
+            val nearFull = abs(spec.sweepAngle) >= twoPi - 0.02f
+            if (ArcMath.isRenderable(spec) && r > 0f && r.isFinite() && !nearFull) {
+                path.arcTo(
+                    Rect(spec.centerX - r, spec.centerY - r, spec.centerX + r, spec.centerY + r),
+                    spec.startAngle * 180f / piF,
+                    spec.sweepAngle * 180f / piF,
+                    false
+                )
+            } else {
+                val steps = maxOf(2, ceil(abs(spec.sweepAngle) / (piF / 32f)).toInt())
+                for (k in 1..steps) {
+                    val pt = ArcMath.pointAt(spec, k.toFloat() / steps.toFloat())
+                    path.lineTo(pt.x, pt.y)
+                }
+            }
+        } else {
+            path.lineTo(b.x, b.y)
+        }
+    }
+    return path
+}
+
+/**
+ * 多段线映射到目标坐标系（屏幕等）的 Path：直段映射两端点，弧段按 π/32 步长采样
+ * bulges 弧后逐点映射；闭合路径包含末段。
+ *
+ * 预览（PostCreationOverlay）与阵列幽灵（ArrayOverlay）共用，避免两份采样实现漂移。
+ */
+internal fun buildMappedPolylinePath(
+    p: DrawingPrimitive.PolylinePrimitive,
+    mapPoint: (Float, Float) -> Offset
+): Path {
+    val path = Path()
+    val verts = p.vertices
+    if (verts.size < 2) return path
+    val n = verts.size
+    val sc = PolylineMath.segmentCount(p)
+    if (sc <= 0) return path
+    val piF = PI.toFloat()
+    val first = mapPoint(verts[0].x, verts[0].y)
+    path.moveTo(first.x, first.y)
+    for (s in 0 until sc) {
+        val a = verts[s]
+        val b = verts[(s + 1) % n]
+        val spec = PolylineMath.segmentArc(a, b, p.bulgeAt(s))
+        if (spec != null) {
+            val steps = maxOf(2, ceil(abs(spec.sweepAngle) / (piF / 32f)).toInt())
+            for (k in 1..steps) {
+                val pt = ArcMath.pointAt(spec, k.toFloat() / steps.toFloat())
+                val sp = mapPoint(pt.x, pt.y)
+                path.lineTo(sp.x, sp.y)
+            }
+        } else {
+            val sp = mapPoint(b.x, b.y)
+            path.lineTo(sp.x, sp.y)
+        }
+    }
+    return path
+}
+
+private fun DrawScope.drawPolylinePrimitive(
+    p: DrawingPrimitive.PolylinePrimitive,
+    color: Color,
+    alpha: Float,
+    strokeScale: Float = 1f,
+    dashScale: Float = strokeScale,
+    strokeFloorScale: Float = 1f
+) {
+    if (p.vertices.size < 2) return
+    val path = buildPolylinePath(p)
+    drawPathWithStyle(
+        path = path,
+        color = color.copy(alpha = alpha),
+        strokeWidth = p.strokeWidth,
+        lineStyle = p.lineStyle,
+        strokeScale = strokeScale,
+        dashScale = dashScale,
+        minWidth = PATH_MIN_STROKE_WIDTH * strokeFloorScale,
+        cap = StrokeCap.Round,
+        join = StrokeJoin.Round
+    )
+    // LIGHTNING：drawPathWithStyle 只画实线路径，X 标记由 PolylineMath 按弧长布点
+    if (p.lineStyle.type == LineType.LIGHTNING) {
+        val renderCol = color.copy(alpha = alpha)
+        for (m in PolylineMath.lightningXPositions(p)) {
+            drawXMarkOnSegment(
+                Offset(m.x, m.y), Offset(m.tangentX, m.tangentY), renderCol, strokeScale
+            )
         }
     }
 }
@@ -1122,6 +1423,83 @@ private fun DrawScope.drawStretchHighlight(hl: StretchOps.Highlight, canvasScale
     }
 }
 
+/**
+ * 多段线创建草稿视觉（世界坐标，位于 withTransform 内；尺寸按屏幕 px/dp ÷ canvasScale 折算）：
+ * 已定顶点画蓝色细点；cursor 候选点按吸附结果切绿（边/顶点深浅区分）并带 14/15dp 吸附环；
+ * [PolylineDraftVisual.closeHot] 时在首点画橙色闭合提示环（闭合优先于吸附，不画吸附环）。
+ * 仅绘制，不处理触摸。
+ */
+private fun DrawScope.drawPolylineDraftVisual(
+    draft: PolylineDraftVisual,
+    canvasScale: Float
+) {
+    val cs = if (canvasScale.isFinite() && canvasScale > 0f) canvasScale else 1f
+    fun drawDot(x: Float, y: Float, glow: Color, core: Color, center: Color) {
+        if (!x.isFinite() || !y.isFinite()) return
+        val c = Offset(x, y)
+        for ((rPx, alpha) in POLYLINE_DOT_GLOW) {
+            drawCircle(glow.copy(alpha = alpha), radius = rPx / cs, center = c)
+        }
+        drawCircle(core, radius = POLYLINE_DOT_CORE_RADIUS / cs, center = c)
+        drawCircle(center, radius = POLYLINE_DOT_CENTER_RADIUS / cs, center = c)
+    }
+
+    for (pt in draft.points) {
+        drawDot(pt.x, pt.y, POLYLINE_IDLE_GLOW, POLYLINE_IDLE_CORE, POLYLINE_IDLE_CENTER)
+    }
+
+    val closeHot = draft.closeHot
+    if (closeHot) {
+        val first = draft.points.firstOrNull()
+        if (first != null && first.x.isFinite() && first.y.isFinite()) {
+            val c = Offset(first.x, first.y)
+            val r = POLYLINE_CLOSE_RING_RADIUS.toPx() / cs
+            val sw = 2.dp.toPx() / cs
+            drawCircle(
+                color = POLYLINE_CLOSE_RING_COLOR.copy(alpha = 0.28f),
+                radius = r * 1.4f,
+                center = c,
+                style = Stroke(width = sw)
+            )
+            drawCircle(
+                color = POLYLINE_CLOSE_RING_COLOR.copy(alpha = 0.95f),
+                radius = r,
+                center = c,
+                style = Stroke(width = sw)
+            )
+        }
+    }
+
+    val cursor = draft.cursor
+    if (cursor != null) {
+        // 闭合优先于吸附：closeHot 时不画吸附环，候选点按待机蓝显示
+        val snap = if (closeHot) null else draft.snap
+        val kind = snap?.kind
+        val glow = when (kind) {
+            SnapKind.VERTEX -> POLYLINE_GLOW_VERTEX_SNAP
+            SnapKind.EDGE -> POLYLINE_GLOW_EDGE_SNAP
+            null -> POLYLINE_IDLE_GLOW
+        }
+        val core = when (kind) {
+            SnapKind.VERTEX -> POLYLINE_CORE_VERTEX_SNAP
+            SnapKind.EDGE -> POLYLINE_CORE_EDGE_SNAP
+            null -> POLYLINE_IDLE_CORE
+        }
+        val center = if (kind != null) POLYLINE_CENTER_SNAP else POLYLINE_IDLE_CENTER
+        drawDot(cursor.x, cursor.y, glow, core, center)
+        if (snap != null && cursor.x.isFinite() && cursor.y.isFinite()) {
+            val vertex = snap.kind == SnapKind.VERTEX
+            val radius = (if (vertex) POLYLINE_SNAP_RING_RADIUS_VERTEX else POLYLINE_SNAP_RING_RADIUS).toPx() / cs
+            drawCircle(
+                color = POLYLINE_SNAP_RING_COLOR.copy(alpha = if (vertex) 0.8f else 0.55f),
+                radius = radius,
+                center = Offset(cursor.x, cursor.y),
+                style = Stroke(width = 1.25.dp.toPx() / cs)
+            )
+        }
+    }
+}
+
 /** 世界坐标空间光晕入口：canvasScale 用于把屏幕 px 外扩量换算成世界单位 */
 private fun DrawScope.drawSelectionGlow(
     p: DrawingPrimitive,
@@ -1216,6 +1594,30 @@ internal fun DrawScope.drawSelectionGlowPass(
                 nc.drawOval(p.centerX - rx, p.centerY - ry, p.centerX + rx, p.centerY + ry, paint)
                 nc.restore()
             }
+        }
+        is DrawingPrimitive.ArcPrimitive -> {
+            val arc = p.toArcSpec()
+            if (!ArcMath.isRenderable(arc)) return
+            val rx = abs(p.rx); val ry = abs(p.ry)
+            val center = Offset(p.centerX, p.centerY)
+            val path = buildArcPath(
+                center = center,
+                rx = rx,
+                ry = ry,
+                startAngleRad = p.startAngle,
+                sweepAngleRad = p.sweepAngle,
+                fullTurn = ArcMath.isFullTurn(arc)
+            )
+            val w = maxOf(p.strokeWidth * strokeScale, 1.5f * strokeFloorScale) + 2f * inflate
+            withArcRotation(p.rotation, center) {
+                drawPath(path, gc, style = Stroke(w, cap = StrokeCap.Round, join = StrokeJoin.Round))
+            }
+        }
+        is DrawingPrimitive.PolylinePrimitive -> {
+            if (p.vertices.size < 2) return
+            val path = buildPolylinePath(p)
+            val w = maxOf(p.strokeWidth * strokeScale, 1.5f * strokeFloorScale) + 2f * inflate
+            drawPath(path, gc, style = Stroke(w, cap = StrokeCap.Round, join = StrokeJoin.Round))
         }
         is DrawingPrimitive.LinePrimitive -> {
             val w = maxOf(p.strokeWidth * strokeScale, 1.5f * strokeFloorScale) + 2f * inflate

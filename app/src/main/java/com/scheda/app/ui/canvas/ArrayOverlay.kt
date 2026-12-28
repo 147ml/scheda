@@ -32,6 +32,7 @@ import kotlin.math.abs
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import com.scheda.app.ui.components.panelTouchGuard
+import com.scheda.app.model.ArcMath
 import com.scheda.app.model.ArrayCountMapping
 import com.scheda.app.model.Bounds
 import com.scheda.app.model.BlockDef
@@ -40,6 +41,7 @@ import com.scheda.app.model.LineStyle
 import com.scheda.app.model.LineType
 import com.scheda.app.model.NumberLabelLayout
 import com.scheda.app.model.Point2D
+import com.scheda.app.model.PolylineMath
 import com.scheda.app.ui.theme.LocalSchedaColors
 
 /**
@@ -204,6 +206,54 @@ fun ArrayOverlay(
                                 } else {
                                     val path = Path().apply { addOval(androidx.compose.ui.geometry.Rect(center.x - rx, center.y - ry, center.x + rx, center.y + ry)) }
                                     drawPath(path, ghostColor, style = Stroke(sw))
+                                }
+                            }
+                            is DrawingPrimitive.ArcPrimitive -> {
+                                // 与画布同源：精确圆弧 Path + withTransform 旋转；幽灵沿用 Circle 分支口径画实线
+                                val arc = prim.toArcSpec()
+                                if (ArcMath.isRenderable(arc)) {
+                                    val center = worldToScreen(prim.centerX + dx, prim.centerY + dy)
+                                    val rx = abs(prim.rx) * canvasScale
+                                    val ry = abs(prim.ry) * canvasScale
+                                    val sw = maxOf(prim.strokeWidth * globalLineScale, 1f)
+                                    val path = buildArcPath(
+                                        center = center,
+                                        rx = rx,
+                                        ry = ry,
+                                        startAngleRad = prim.startAngle,
+                                        sweepAngleRad = prim.sweepAngle,
+                                        fullTurn = ArcMath.isFullTurn(arc)
+                                    )
+                                    withArcRotation(prim.rotation, center) {
+                                        drawPath(path, ghostColor, style = Stroke(sw, cap = StrokeCap.Round, join = StrokeJoin.Round))
+                                    }
+                                }
+                            }
+                            is DrawingPrimitive.PolylinePrimitive -> {
+                                if (prim.vertices.size >= 2) {
+                                    // 几何平移 (dx,dy) 后逐段采样（弧按 bulges）映射到屏幕
+                                    val shifted = PolylineMath.shift(prim, dx, dy)
+                                    val path = buildMappedPolylinePath(shifted) { x, y -> worldToScreen(x, y) }
+                                    drawPathWithStyle(
+                                        path = path,
+                                        color = ghostColor,
+                                        strokeWidth = prim.strokeWidth,
+                                        lineStyle = prim.lineStyle,
+                                        strokeScale = globalLineScale
+                                    )
+                                    if (prim.lineStyle.type == LineType.LIGHTNING) {
+                                        for (m in PolylineMath.lightningXPositions(shifted)) {
+                                            val sp = worldToScreen(m.x, m.y)
+                                            // 屏幕平移/等比缩放不改变切向方向；直接传世界切向避免极小缩放下
+                                            // 长度被 canvasScale 压到 drawXMarkOnSegment 的最小阈值以下。
+                                            drawXMarkOnSegment(
+                                                sp,
+                                                Offset(m.tangentX, m.tangentY),
+                                                ghostColor,
+                                                globalLineScale
+                                            )
+                                        }
+                                    }
                                 }
                             }
                             is DrawingPrimitive.LinePrimitive -> {

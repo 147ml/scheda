@@ -46,7 +46,9 @@ object ShareImageRenderer {
 
     /**
      * @param world 选区在**世界坐标**下的矩形（用 ShareFrameGeometry.toWorld 换算）
-     * @param outW/outH 输出位图尺寸（ShareFrameGeometry.bitmapSize）
+     * @param outW/outH 旋转前的输出尺寸（ShareFrameGeometry.bitmapSize）；旋转时实际位图为 outH×outW
+     * @param rotateClockwise90 横屏模式开启时整张顺时针旋转 90°：直接按互换后的尺寸
+     *        分配位图并旋转画布绘制，不额外复制大位图（避免大图导出 OOM）
      * @return 渲染结果；选区退化或分配失败时返回 null
      */
     fun render(
@@ -59,11 +61,15 @@ object ShareImageRenderer {
         world: ShareFrameGeometry.Rect,
         outW: Int,
         outH: Int,
+        rotateClockwise90: Boolean = false,
     ): Bitmap? {
         if (outW <= 0 || outH <= 0) return null
         if (world.width <= 0f || world.height <= 0f) return null
+        // 顺时针旋转 90° 后位图宽高互换；在分配时就按目标方向建位图，峰值内存不翻倍
+        val bitmapW = if (rotateClockwise90) outH else outW
+        val bitmapH = if (rotateClockwise90) outW else outH
         val bitmap = try {
-            Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+            Bitmap.createBitmap(bitmapW, bitmapH, Bitmap.Config.ARGB_8888)
         } catch (e: Throwable) {
             return null
         }
@@ -92,6 +98,11 @@ object ShareImageRenderer {
             size = Size(outW.toFloat(), outH.toFloat())
         ) {
             withTransform({
+                // 横屏模式：把内容坐标系 (x, y) 映射到顺时针旋转后的输出 (outH−y, x)
+                if (rotateClockwise90) {
+                    translate(outH.toFloat(), 0f)
+                    rotate(90f, Offset.Zero)
+                }
                 // 按选区原点平移到左上角，再缩放到输出分辨率
                 translate(-world.left * k, -world.top * kY)
                 scale(k, kY, Offset.Zero)

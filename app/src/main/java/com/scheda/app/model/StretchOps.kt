@@ -20,6 +20,7 @@ enum class StretchStage { WINDOW, DRAG }
  *  - 圆 / 椭圆：圆心（在窗口内 = 整圆平移，0）
  *  - 文字 / 数字 / 区间 / 块参照：锚点（0）
  *  - 填充区域：各环轮廓点（按环顺序拍平编号）
+ *  - 圆弧：不支持按顶点拉伸（[isStretchable]=false、[vertices]=null、[shift]=null）
  */
 object StretchOps {
 
@@ -36,6 +37,7 @@ object StretchOps {
     fun isStretchable(p: DrawingPrimitive): Boolean = when (p) {
         is DrawingPrimitive.LinePrimitive,
         is DrawingPrimitive.FreehandPath,
+        is DrawingPrimitive.PolylinePrimitive,
         is DrawingPrimitive.CirclePrimitive,
         is DrawingPrimitive.TextPrimitive,
         is DrawingPrimitive.NumberLabelPrimitive,
@@ -43,6 +45,7 @@ object StretchOps {
         is DrawingPrimitive.BlockRefPrimitive,
         is DrawingPrimitive.FillRegionPrimitive -> true
         is DrawingPrimitive.RectanglePrimitive -> abs(p.rotation) < 0.001f
+        is DrawingPrimitive.ArcPrimitive -> false
     }
 
     /** 该图元的可拉伸顶点（世界坐标）；不支持按顶点拉伸的类型返回 null。 */
@@ -50,6 +53,7 @@ object StretchOps {
         is DrawingPrimitive.LinePrimitive ->
             listOf(Point2D(p.startX, p.startY), Point2D(p.endX, p.endY))
         is DrawingPrimitive.FreehandPath -> p.points
+        is DrawingPrimitive.PolylinePrimitive -> p.vertices
         is DrawingPrimitive.RectanglePrimitive -> {
             if (abs(p.rotation) < 0.001f) {
                 val xs = p.corners.map { it.x }; val ys = p.corners.map { it.y }
@@ -65,6 +69,7 @@ object StretchOps {
         is DrawingPrimitive.RangeLabelPrimitive -> listOf(Point2D(p.x, p.y))
         is DrawingPrimitive.BlockRefPrimitive -> listOf(Point2D(p.x, p.y))
         is DrawingPrimitive.FillRegionPrimitive -> p.contours.flatten()
+        is DrawingPrimitive.ArcPrimitive -> null
     }
 
     /** 顶点数（不支持拉伸返回 null）。 */
@@ -119,6 +124,10 @@ object StretchOps {
                     for (i in 0 until pts.size - 1) addEdge(i, i + 1)
                     if (p.isClosed && pts.size > 2) addEdge(pts.size - 1, 0)
                 }
+                is DrawingPrimitive.PolylinePrimitive -> {
+                    for (i in 0 until pts.size - 1) addEdge(i, i + 1)
+                    if (p.isClosed && pts.size > 2) addEdge(pts.size - 1, 0)
+                }
                 is DrawingPrimitive.RectanglePrimitive -> {
                     if (pts.size == 4) {
                         addEdge(0, 1); addEdge(1, 2); addEdge(2, 3); addEdge(3, 0)
@@ -132,6 +141,7 @@ object StretchOps {
                         base += ring.size
                     }
                 }
+                is DrawingPrimitive.ArcPrimitive -> {}
                 else -> {}
             }
         }
@@ -154,6 +164,12 @@ object StretchOps {
             is DrawingPrimitive.FreehandPath -> {
                 if (p.points.isEmpty()) null
                 else p.copy(points = p.points.mapIndexed { i, q ->
+                    if (i in vertices) Point2D(q.x + dx, q.y + dy) else q
+                })
+            }
+            is DrawingPrimitive.PolylinePrimitive -> {
+                if (p.vertices.isEmpty()) null
+                else p.copy(vertices = p.vertices.mapIndexed { i, q ->
                     if (i in vertices) Point2D(q.x + dx, q.y + dy) else q
                 })
             }
@@ -199,6 +215,7 @@ object StretchOps {
                 }
                 p.copy(contours = newRings)
             }
+            is DrawingPrimitive.ArcPrimitive -> null
         }
     }
 }

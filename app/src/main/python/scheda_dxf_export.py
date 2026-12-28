@@ -322,6 +322,37 @@ def _write_primitive(msp, p, doc, name_map):
             sharp = {i for i in sharp if 0 <= i < len(pts)}
             _write_polyline_path(msp, pts, closed, sharp, dxf_attribs)
 
+    elif pt == 'polyline':
+        raw_pts = p.get('points') or []
+        try:
+            pts = [(float(q[0]), float(q[1])) for q in raw_pts]
+        except (TypeError, ValueError, IndexError):
+            _WARNINGS.append("polyline: invalid point data skipped")
+            return
+        if len(pts) < 2:
+            return
+        raw_b = p.get('bulges') or []
+        try:
+            bulges = [float(raw_b[i]) if i < len(raw_b) and raw_b[i] is not None else 0.0
+                      for i in range(len(pts))]
+        except (TypeError, ValueError):
+            _WARNINGS.append("polyline: invalid bulge data skipped")
+            return
+        if any(not (math.isfinite(x) and math.isfinite(y)) for x, y in pts) or \
+                any(not math.isfinite(b) for b in bulges):
+            _WARNINGS.append("polyline: non-finite vertex/bulge dropped")
+            return
+        closed = bool(p.get('isClosed', False))
+        if lt == 'LIGHTNING':
+            # 首版同 Arc 先例：降级为实线 + 告警
+            _WARNINGS.append("polyline: LIGHTNING degraded to solid LWPOLYLINE")
+        elif lt == 'DASHED':
+            dxf_attribs['linetype'] = 'DASHED'
+        # DXF 42 正=逆时针（y 向上）；app 正=屏幕顺时针（视觉左凸）→ 取反
+        msp.add_lwpolyline(
+            [(x, fy(y), -b) for (x, y), b in zip(pts, bulges)],
+            format='xyb', close=closed, dxfattribs=dict(dxf_attribs))
+
     elif pt == 'number':
         text = str(p.get('value', 0))
         fs = to_f32(p.get('fontSize', 30.0))
@@ -393,6 +424,9 @@ def _write_primitive(msp, p, doc, name_map):
             msp.add_ellipse((cx, fy(cy)), (mdx, fy(mdy)),
                           ratio=ry/rx if rx>=ry else rx/ry, dxfattribs=dxf_attribs)
 
+    elif pt == 'arc':
+        _write_arc(msp, p, dxf_attribs, lt)
+
     elif pt == 'fill':
         rings_raw = p.get('contours') or []
         rings = [[(pt2[0], fy(pt2[1])) for pt2 in ring] for ring in rings_raw if len(ring) >= 3]
@@ -412,6 +446,73 @@ def _write_primitive(msp, p, doc, name_map):
 
     else:
         _WARNINGS.append(f"unknown primitive type: {pt}")
+
+
+def _write_arc(msp, p, dxf_attribs, lt):
+    """圆弧/椭圆弧导出：正圆弧 → ARC，椭圆弧 → ELLIPSE（41/42 参数）。
+
+    角度/参数换算与 Kotlin ArcMath.toDxfArc / toDxfEllipse 同源：
+    App 点 P(θ)=C+R(rot)·(rx cosθ, ry sinθ)（y 向下），DXF y 向上 fy(y)=-y：
+      - 圆 ARC：DXF 角 φ=-(rot+θ)；sweep>0 → start=-(rot+start+sweep), end=-(rot+start)；
+        sweep<0 反之；度归一 [0,360)（DXF ARC 恒逆时针）。
+      - 椭圆 ELLIPSE：长轴向量 (rx cos rot, -rx sin rot)（rx<ry 时改选局部 +y 为长轴、
+        φ0=π/2）；参数 t=φ0-θ；sweep>0 → start=φ0-(start+sweep), end=φ0-start；sweep<0 反之；
+        弧度归一 [0,2π)。
+    脏整圆（|sweep|≈2π）兜底 CIRCLE / 整 ELLIPSE；无效几何记告警并跳过。
+    """
+    try:
+        cx = float(p['centerX']); cy = float(p['centerY'])
+        rx = abs(float(p['radiusX'])); ry = abs(float(p['radiusY']))
+        rot = float(p.get('rotation', 0.0))
+        start = float(p.get('startAngle', 0.0))
+        sweep = float(p.get('sweepAngle', 0.0))
+    except (KeyError, TypeError, ValueError) as e:
+        _WARNINGS.append(f"arc: invalid geometry skipped ({e})")
+        return
+    if not all(math.isfinite(v) for v in (cx, cy, rx, ry, rot, start, sweep)):
+        _WARNINGS.append("arc: non-finite geometry skipped")
+        return
+    if rx <= 0.0 or ry <= 0.0 or abs(sweep) < 1e-4:
+        _WARNINGS.append("arc: degenerate geometry skipped")
+        return
+
+    attr = dict(dxf_attribs)
+    if lt == 'DASHED':
+        attr['linetype'] = 'DASHED'
+    full_turn = abs(sweep) >= 2.0 * math.pi - 1e-3
+    if abs(rx - ry) < 0.001:
+        r = (rx + ry) / 2.0
+        if full_turn:
+            msp.add_circle((cx, fy(cy)), r, dxfattribs=attr)
+            return
+        base = rot + start
+        if sweep > 0.0:
+            s_raw = -(base + sweep); e_raw = -base
+        else:
+            s_raw = -base; e_raw = -(base + sweep)
+        msp.add_arc((cx, fy(cy)), r,
+                    math.degrees(s_raw) % 360.0, math.degrees(e_raw) % 360.0,
+                    dxfattribs=attr)
+        return
+
+    if rx >= ry:
+        mdx = rx * math.cos(rot); mdy = -rx * math.sin(rot)
+        ratio = ry / rx; phi0 = 0.0
+    else:
+        mdx = -ry * math.sin(rot); mdy = -ry * math.cos(rot)
+        ratio = rx / ry; phi0 = math.pi / 2.0
+    center = (cx, fy(cy))
+    major = (mdx, mdy)
+    if full_turn:
+        msp.add_ellipse(center, major, ratio, dxfattribs=attr)
+        return
+    if sweep > 0.0:
+        s_raw = phi0 - (start + sweep); e_raw = phi0 - start
+    else:
+        s_raw = phi0 - start; e_raw = phi0 - (start + sweep)
+    two_pi = 2.0 * math.pi
+    sp = s_raw % two_pi; ep = e_raw % two_pi
+    msp.add_ellipse(center, major, ratio, sp, ep, dxfattribs=attr)
 
 
 def _lightning_x(msp, x1, y1, x2, y2, aci, layer):

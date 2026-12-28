@@ -151,4 +151,43 @@ class DocumentJsonParserTest {
         assertNull(parseOpen("null"))
         assertNull(parseHistory("null"))
     }
+
+    @Test
+    fun arcPrimitiveSurvivesBodyAndUndoHistoryParseWithVersionSeven() {
+        // 含 arc 的文档（主体 + 撤销池）在打开跳读路径和后台历史补读路径下都保持字段；
+        // version 7 仅信息字段不参与解析，未知的未来字段被忽略。
+        val arc = SerializablePrimitive(
+            type = "arc",
+            color = 0xFF123456.toInt(),
+            strokeWidth = 3f,
+            centerX = 10f, centerY = 20f,
+            rotation = 0.4f,
+            circleRx = 30f, circleRy = 15f,
+            startAngle = 0.5f, sweepAngle = -1.25f,
+            layerId = 4,
+            lineType = "DASHED",
+            dashLength = 15f,
+            gapLength = 6f,
+            lineScaleFactor = 1.25f
+        )
+        val clean = bodyDoc().copy(version = 7, primitives = listOf(arc))
+        val history = SerializableUndoHistory(
+            primitivePool = listOf(arc),
+            snapshots = listOf(SerializableUndoSnapshotRef(primitiveRefs = listOf(0)))
+        )
+        val json = gson.toJson(clean.copy(undoHistoryV2 = history))
+        // 未知字段（未来版本新增）应被 Gson 忽略
+        val withUnknownField = json.trimEnd().removeSuffix("}") + ",\"futureField\":{\"a\":1}}"
+
+        val opened = parseOpen(withUnknownField)
+        assertNotNull(opened)
+        assertEquals(clean, opened)
+        assertEquals(7, opened!!.version)
+        assertEquals(arc, opened.primitives.single())
+
+        val parsedHistory = parseHistory(withUnknownField)
+        assertNotNull(parsedHistory)
+        assertEquals(listOf(arc), parsedHistory!!.undoHistoryV2?.primitivePool)
+        assertNull(parsedHistory.undoHistory)
+    }
 }

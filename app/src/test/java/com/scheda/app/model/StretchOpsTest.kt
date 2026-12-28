@@ -255,6 +255,23 @@ class StretchOpsTest {
         assertTrue(hl.edges.isEmpty())
     }
 
+    @Test
+    fun arcNotStretchableByVertex() {
+        val a = DrawingPrimitive.ArcPrimitive(
+            centerX = 10f, centerY = 20f, rx = 15f, ry = 10f,
+            rotation = 0.3f, startAngle = 0.2f, sweepAngle = 1.4f,
+            color = Color.Black, strokeWidth = 1f
+        )
+        assertFalse(StretchOps.isStretchable(a))
+        assertNull(StretchOps.vertices(a))
+        assertNull(StretchOps.vertexCount(a))
+        assertNull(StretchOps.shift(a, setOf(0), 5f, 5f))
+        assertTrue(StretchOps.selectTargets(listOf(a), setOf(0), win(-1000f, -1000f, 1000f, 1000f)).isEmpty())
+        val hl = StretchOps.highlight(listOf(a), listOf(StretchOps.Target(0, setOf(0))))
+        assertTrue(hl.vertices.isEmpty())
+        assertTrue(hl.edges.isEmpty())
+    }
+
     // ─── S 拖动正交累计（复用 orthoConstrain 的会话口径） ───
 
     @Test
@@ -301,5 +318,64 @@ class StretchOpsTest {
         drag.reset()
         drag.begin(0f, 0f)
         assertEquals(0f to 12f, drag.track(1f, 12f, true, 1f))
+    }
+
+    // ─── 多段线 S 拉伸 ───────────────────────────────────────
+
+    private fun polyline(
+        verts: List<Pair<Float, Float>>,
+        bulges: List<Float> = emptyList(),
+        closed: Boolean = false
+    ) = DrawingPrimitive.PolylinePrimitive(
+        vertices = verts.map { Point2D(it.first, it.second) },
+        bulges = bulges,
+        isClosed = closed,
+        color = Color.Red,
+        strokeWidth = 3f,
+        layerId = 2
+    )
+
+    @Test
+    fun polylineIsStretchableAndVerticesEqualPoints() {
+        val p = polyline(listOf(0f to 0f, 50f to 0f, 100f to 0f))
+        assertTrue(StretchOps.isStretchable(p))
+        assertEquals(p.vertices, StretchOps.vertices(p))
+        assertEquals(3, StretchOps.vertexCount(p))
+    }
+
+    @Test
+    fun polylineSelectTargetsInsideWindow() {
+        val p = polyline(listOf(0f to 0f, 50f to 0f, 100f to 0f))
+        val targets = StretchOps.selectTargets(listOf(p), setOf(0), win(40f, -5f, 60f, 5f))
+        assertEquals(1, targets.size)
+        assertEquals(setOf(1), targets[0].vertices)
+    }
+
+    @Test
+    fun polylineShiftMovesOnlySelectedVerticesAndKeepsBulges() {
+        val p = polyline(listOf(0f to 0f, 50f to 0f, 100f to 0f), listOf(0.5f, 0.25f, 0f))
+        val out = StretchOps.shift(p, setOf(1), 10f, 30f) as DrawingPrimitive.PolylinePrimitive
+        assertEquals(
+            listOf(Point2D(0f, 0f), Point2D(60f, 30f), Point2D(100f, 0f)),
+            out.vertices
+        )
+        assertEquals(listOf(0.5f, 0.25f, 0f), out.bulges)
+        assertEquals(3f, out.strokeWidth, 0f)
+        assertEquals(2, out.layerId)
+        assertEquals(Color.Red, out.color)
+    }
+
+    @Test
+    fun polylineHighlightAddsClosingEdgeWhenBothSelected() {
+        val p = polyline(listOf(0f to 0f, 10f to 0f, 10f to 10f, 0f to 10f), closed = true)
+        val hl = StretchOps.highlight(listOf(p), listOf(StretchOps.Target(0, setOf(0, 3))))
+        assertEquals(2, hl.vertices.size)
+        assertTrue(hl.edges.any { it.first == Point2D(0f, 10f) && it.second == Point2D(0f, 0f) })
+    }
+
+    @Test
+    fun polylineShiftEmptySetReturnsNull() {
+        val p = polyline(listOf(0f to 0f, 10f to 0f))
+        assertNull(StretchOps.shift(p, emptySet(), 5f, 5f))
     }
 }

@@ -8,11 +8,10 @@ import kotlin.math.sqrt
 /** TR/EX 命令态：TRIM 修剪 / EXTEND 延伸（AutoCAD 命令别名 TR / EX）。 */
 enum class TrimExtendMode { TRIM, EXTEND }
 
-/** 命令态的画布预览（世界坐标）：TR 画「要剪掉的那一段」，EX 画「从原端点到边界的延长线」。 */
+/** 命令态的画布预览（世界坐标折线）：TR 画「要剪掉的那段」（拆分时多段），EX 画「从原端点到边界的延长线」。 */
 data class TrimExtendPreview(
     val mode: TrimExtendMode,
-    val x1: Float, val y1: Float,
-    val x2: Float, val y2: Float
+    val polylines: List<List<Point2D>>
 )
 
 /**

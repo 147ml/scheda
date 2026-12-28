@@ -6,6 +6,9 @@ import com.scheda.app.model.FONT_WORLD_MAX_ABS
 import com.scheda.app.model.*
 import com.scheda.app.model.DrawingPrimitive.*
 import androidx.compose.ui.graphics.toArgb
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.sin
 
 /**
  * Scheda 文档序列化工具。
@@ -49,7 +52,7 @@ class SchedaSerializer(private val context: Context) {
         images: List<ReferenceImage> = emptyList()
     ): SchedaDocument {
         return SchedaDocument(
-            version = 6,
+            version = 8,
             name = name,
             primitives = primitives.map { it.toSerializable() },
             layers = layers.map { it.toSerializable() },
@@ -147,6 +150,19 @@ class SchedaSerializer(private val context: Context) {
                 rotation = rotation,
                 circleRx = rx, circleRy = ry
             )
+            is ArcPrimitive -> base.copy(
+                type = "arc",
+                centerX = centerX, centerY = centerY,
+                rotation = rotation,
+                circleRx = rx, circleRy = ry,
+                startAngle = startAngle, sweepAngle = sweepAngle
+            )
+            is PolylinePrimitive -> base.copy(
+                type = "polyline",
+                points = vertices.map { listOf(it.x, it.y) },
+                isClosed = isClosed,
+                bulges = bulges
+            )
             is LinePrimitive -> base.copy(
                 type = "line",
                 startX = startX, startY = startY,
@@ -241,6 +257,83 @@ class SchedaSerializer(private val context: Context) {
                 color = color, strokeWidth = strokeWidth,
                 layerId = layerId, lineStyle = lineStyle, lineScaleFactor = lsf
             )
+            "arc" -> {
+                // Gson 不走构造器：可空字段全部 ?: 兜底；旧 arc JSON 缺字段 → 默认/丢弃
+                val cx = centerX ?: 0f
+                val cy = centerY ?: 0f
+                val rot = rotation ?: 0f
+                val start = startAngle ?: 0f
+                val sweep = sweepAngle ?: 0f
+                // 半轴取 abs（与 Circle/ArcMath 口径一致），拒绝零/非有限
+                val rxA = abs(circleRx ?: 0f)
+                val ryA = abs(circleRy ?: 0f)
+                if (!cx.isFinite() || !cy.isFinite() || !rot.isFinite() || !start.isFinite() ||
+                    !rxA.isFinite() || !ryA.isFinite() || !sweep.isFinite() ||
+                    rxA <= 0f || ryA <= 0f || abs(sweep) < ARC_MIN_SWEEP
+                ) {
+                    null
+                } else {
+                    // 正圆弧 rotation 归 0 并把方位并入 startAngle；椭圆弧保留 rotation / rx / ry
+                    val canon = ArcMath.canonicalize(ArcSpec(cx, cy, rxA, ryA, rot, start, sweep))
+                    if (ArcMath.isFullTurn(canon)) {
+                        // |sweep|≈2π 的整圆/整椭圆（脏数据或旧转换）→ CirclePrimitive，
+                        // 维持“圆弧永远是有缺口的开放弧”不变量
+                        CirclePrimitive(
+                            centerX = canon.centerX, centerY = canon.centerY,
+                            // 落在椭圆 +x 半轴端点（rotation=0 时即 (cx+rx, cy)），与 Circle 现有构造口径一致
+                            endX = canon.centerX + canon.rx * cos(canon.rotation),
+                            endY = canon.centerY + canon.rx * sin(canon.rotation),
+                            rotation = canon.rotation,
+                            rx = canon.rx, ry = canon.ry,
+                            color = color, strokeWidth = strokeWidth,
+                            layerId = layerId, lineStyle = lineStyle, lineScaleFactor = lsf
+                        )
+                    } else {
+                        ArcPrimitive(
+                            centerX = canon.centerX, centerY = canon.centerY,
+                            rx = canon.rx, ry = canon.ry,
+                            rotation = canon.rotation,
+                            startAngle = canon.startAngle, sweepAngle = canon.sweepAngle,
+                            color = color, strokeWidth = strokeWidth,
+                            layerId = layerId, lineStyle = lineStyle, lineScaleFactor = lsf
+                        )
+                    }
+                }
+            }
+            "polyline" -> {
+                // Gson 不走构造器：bulges 旧 JSON/手绘文件缺键 → null（当全直线）
+                val raw = points
+                if (raw == null) {
+                    null
+                } else {
+                    @Suppress("UNCHECKED_CAST")
+                    val rows = raw as List<List<Float?>?>
+                    val verts = rows.mapNotNull { pt ->
+                        val x = pt?.getOrNull(0)
+                        val y = pt?.getOrNull(1)
+                        if (x != null && y != null && x.isFinite() && y.isFinite()) {
+                            Point2D(x, y)
+                        } else null
+                    }
+                    // 任何非有限/畸形点丢弃整条（不跳点），避免顶点与 bulges 下标错位
+                    val norm = if (verts.size == rows.size) {
+                        @Suppress("UNCHECKED_CAST")
+                        val rawBulges = (bulges as? List<Float?>) ?: emptyList()
+                        PolylineMath.normalize(verts, rawBulges.map { it ?: 0f }, isClosed ?: false)
+                    } else null
+                    if (norm == null) {
+                        null
+                    } else {
+                        PolylinePrimitive(
+                            vertices = norm.vertices,
+                            bulges = norm.bulges,
+                            isClosed = norm.isClosed,
+                            color = color, strokeWidth = strokeWidth,
+                            layerId = layerId, lineStyle = lineStyle, lineScaleFactor = lsf
+                        )
+                    }
+                }
+            }
             "line" -> LinePrimitive(
                 startX = startX ?: 0f, startY = startY ?: 0f,
                 endX = endX ?: 0f, endY = endY ?: 0f,

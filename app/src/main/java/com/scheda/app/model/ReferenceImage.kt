@@ -79,3 +79,29 @@ fun ReferenceImage.normalized(): ReferenceImage {
         pixelHeight = pixelHeight
     )
 }
+
+/**
+ * 撤销历史 imagePool 的还原（DrawingViewModel.unpackUndoHistory 用）。
+ *
+ * 旧文件（2026-11-04 前）的池条目没有 name/visible 字段：Gson 不走构造函数 → name=null。
+ * 必须先 [normalized] 补正再 copy —— 否则 `copy(data = ...)` 撞上构造函数的非空检查
+ * （release 里被 R8 压成 `Object.getClass()` 空调用）直接 NPE，表现为「旧图纸保存失败」。
+ * 位图数据回填口径：条目自带 data（旧版格式）→ 原样；否则按 id 从 imageData（已删除的图）
+ * 或文档 images（现存图）回填。
+ */
+@Suppress("UNCHECKED_CAST")
+fun resolveUndoImagePool(
+    pool: List<ReferenceImage?>,
+    imageData: Map<String, String>?,
+    liveImages: List<ReferenceImage>
+): List<ReferenceImage> {
+    val liveImageData = liveImages.associate { it.id to it.data }
+    return pool.mapNotNull { raw ->
+        if (raw == null) null // Gson 不校验泛型：JSON 数组里的 null 条目直接跳过
+        else {
+            val img = raw.normalized()
+            if (img.data.isNotEmpty()) img // 旧版格式：条目自带数据
+            else img.copy(data = imageData?.get(img.id) ?: liveImageData[img.id] ?: "")
+        }
+    }
+}

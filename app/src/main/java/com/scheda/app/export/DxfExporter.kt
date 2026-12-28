@@ -6,10 +6,12 @@ import android.util.Log
 import com.chaquo.python.Python
 import com.chaquo.python.android.AndroidPlatform
 import com.google.gson.Gson
+import com.scheda.app.model.ArcMath
 import com.scheda.app.model.BlockDef
 import com.scheda.app.model.DrawingPrimitive
 import com.scheda.app.model.Layer
 import com.scheda.app.model.Point2D
+import com.scheda.app.model.PolylineMath
 import com.scheda.app.model.RangeLabelLayout
 import com.scheda.app.model.ReferenceImage
 import com.scheda.app.model.blockContentCentroid
@@ -150,7 +152,7 @@ object DxfExporter {
     // ── 图块炸开 ──
 
     /** 2D 相似变换（旋转 + 等比缩放 + 平移），矩阵 [a b tx; c d ty] */
-    private data class Affine(
+    internal data class Affine(
         val a: Float, val b: Float, val c: Float, val d: Float,
         val tx: Float, val ty: Float
     ) {
@@ -214,7 +216,7 @@ object DxfExporter {
         return out
     }
 
-    private fun applyAffine(p: DrawingPrimitive, m: Affine): DrawingPrimitive {
+    internal fun applyAffine(p: DrawingPrimitive, m: Affine): DrawingPrimitive {
         if (m === Affine.IDENTITY) return p
         val s = m.scale
         val rot = m.rotation
@@ -226,6 +228,10 @@ object DxfExporter {
             }
             is DrawingPrimitive.FreehandPath ->
                 p.copy(points = p.points.map { m.apply(it.x, it.y) })
+            is DrawingPrimitive.PolylinePrimitive ->
+                // 多段线统一走 PolylineMath.mapAffine：相似/反射保 bulge（det<0 取反），
+                // 含弧段非等比缩放时按 π/32 采样拍平成直段，保留类型/isClosed/样式。
+                PolylineMath.mapAffine(p, m.a, m.b, m.c, m.d, m.tx, m.ty)
             is DrawingPrimitive.RectanglePrimitive -> {
                 // corners 恒为轴对齐包围盒四角，旋转量记录在 rotation（与 Python 端语义一致）
                 val cx = (p.corners.minOf { it.x } + p.corners.maxOf { it.x }) / 2f
@@ -250,6 +256,20 @@ object DxfExporter {
                     // 物化半径：变换含旋转时不能再依赖 endX/endY 反推
                     rx = p.radiusX * s,
                     ry = p.radiusY * s
+                )
+            }
+            is DrawingPrimitive.ArcPrimitive -> {
+                // 块仿射（等比缩放 + 旋转 + 平移 + 可选镜像）：统一走 ArcMath.transformAffine，
+                // 镜像（det<0）会反射 startAngle 并翻转 sweepAngle，正圆弧/椭圆弧都保持精确。
+                val out = ArcMath.transformAffine(
+                    p.toArcSpec(), m.a, m.b, m.c, m.d, m.tx, m.ty
+                )
+                if (out == null) p else p.copy(
+                    centerX = out.centerX, centerY = out.centerY,
+                    rx = out.rx, ry = out.ry,
+                    rotation = out.rotation,
+                    startAngle = out.startAngle,
+                    sweepAngle = out.sweepAngle
                 )
             }
             is DrawingPrimitive.TextPrimitive -> {
@@ -277,13 +297,17 @@ object DxfExporter {
 
     // ── NaN/Infinity 过滤 ──
 
-    private fun hasFiniteGeometry(p: DrawingPrimitive): Boolean = when (p) {
+    internal fun hasFiniteGeometry(p: DrawingPrimitive): Boolean = when (p) {
         is DrawingPrimitive.LinePrimitive -> finite(p.startX, p.startY, p.endX, p.endY)
         is DrawingPrimitive.FreehandPath -> p.points.all { it.x.isFinite() && it.y.isFinite() }
+        is DrawingPrimitive.PolylinePrimitive ->
+            p.vertices.all { it.x.isFinite() && it.y.isFinite() } && p.bulges.all { it.isFinite() }
         is DrawingPrimitive.RectanglePrimitive ->
             p.corners.all { it.x.isFinite() && it.y.isFinite() } && p.rotation.isFinite()
         is DrawingPrimitive.CirclePrimitive ->
             finite(p.centerX, p.centerY, p.radiusX, p.radiusY, p.rotation)
+        is DrawingPrimitive.ArcPrimitive ->
+            finite(p.centerX, p.centerY, p.rx, p.ry, p.rotation, p.startAngle, p.sweepAngle)
         is DrawingPrimitive.TextPrimitive -> finite(p.x, p.y, p.fontSize, p.rotation)
         is DrawingPrimitive.NumberLabelPrimitive -> finite(p.x, p.y, p.fontSize, p.rotation)
         is DrawingPrimitive.RangeLabelPrimitive -> finite(p.x, p.y, p.fontSize, p.rotation, p.arrowSpan)
@@ -296,16 +320,18 @@ object DxfExporter {
 
     // ── 序列化 ──
 
-    private fun primitiveToMap(p: DrawingPrimitive): Map<String, Any> {
+    internal fun primitiveToMap(p: DrawingPrimitive): Map<String, Any> {
         val base = mutableMapOf<String, Any>(
             "type" to when (p) {
                 is DrawingPrimitive.FreehandPath -> "freehand"
+                is DrawingPrimitive.PolylinePrimitive -> "polyline"
                 is DrawingPrimitive.RectanglePrimitive -> "rectangle"
                 is DrawingPrimitive.LinePrimitive -> "line"
                 is DrawingPrimitive.NumberLabelPrimitive -> "number"
                 is DrawingPrimitive.TextPrimitive -> "text"
                 is DrawingPrimitive.RangeLabelPrimitive -> "range"
                 is DrawingPrimitive.CirclePrimitive -> "circle"
+                is DrawingPrimitive.ArcPrimitive -> "arc"
                 is DrawingPrimitive.FillRegionPrimitive -> "fill"
                 else -> "unknown"
             },
@@ -322,6 +348,12 @@ object DxfExporter {
                 // 尖角索引必须一起交给 Python：画布按它决定"直边 vs 平滑"，
                 // 漏了它矩形/门扇的直边会被写成三次样条、鼓成弧（实测）
                 base["sharpCorners"] = p.sharpCorners.toList()
+            }
+            is DrawingPrimitive.PolylinePrimitive -> {
+                base["points"] = p.vertices.map { listOf(it.x, it.y) }
+                base["isClosed"] = p.isClosed
+                // app 口径 bulge；Python 端写 42 时取反（dxf_bulge = -app_bulge）
+                base["bulges"] = p.bulges
             }
             is DrawingPrimitive.RectanglePrimitive -> {
                 base["corners"] = p.corners.map { listOf(it.x, it.y) }
@@ -376,6 +408,14 @@ object DxfExporter {
                 base["centerX"] = p.centerX; base["centerY"] = p.centerY
                 base["radiusX"] = p.radiusX; base["radiusY"] = p.radiusY
                 base["rotation"] = p.rotation
+            }
+            is DrawingPrimitive.ArcPrimitive -> {
+                // DXF 导出 JSON 沿用 circle 的 radiusX/radiusY 命名（.scheda JSON 才是 circleRx/circleRy）
+                base["centerX"] = p.centerX; base["centerY"] = p.centerY
+                base["radiusX"] = p.radiusX; base["radiusY"] = p.radiusY
+                base["rotation"] = p.rotation
+                base["startAngle"] = p.startAngle
+                base["sweepAngle"] = p.sweepAngle
             }
             is DrawingPrimitive.FillRegionPrimitive -> {
                 // 多环按奇偶规则交给 Python 的 HATCH：第一个是外环，其余是孔洞

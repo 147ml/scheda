@@ -31,6 +31,8 @@ object OpenCacheCodec {
     private const val PRIMITIVE_RANGE = 7
     private const val PRIMITIVE_BLOCK_REF = 8
     private const val PRIMITIVE_FILL = 9
+    private const val PRIMITIVE_ARC = 10
+    private const val PRIMITIVE_POLYLINE = 11
 
     fun encode(data: DocumentData): ByteArray {
         val out = ByteWriter()
@@ -199,6 +201,25 @@ object OpenCacheCodec {
                     out.writeInt(PRIMITIVE_FILL)
                     writeBaseWithLineStyle(p)
                     writeRings(p.contours)
+                }
+                is DrawingPrimitive.ArcPrimitive -> {
+                    out.writeInt(PRIMITIVE_ARC)
+                    writeBaseWithLineStyle(p)
+                    out.writeFloat(p.centerX)
+                    out.writeFloat(p.centerY)
+                    out.writeFloat(p.rx)
+                    out.writeFloat(p.ry)
+                    out.writeFloat(p.rotation)
+                    out.writeFloat(p.startAngle)
+                    out.writeFloat(p.sweepAngle)
+                }
+                is DrawingPrimitive.PolylinePrimitive -> {
+                    out.writeInt(PRIMITIVE_POLYLINE)
+                    writeBaseWithLineStyle(p)
+                    writePoints(p.vertices)
+                    out.writeBoolean(p.isClosed)
+                    out.writeInt(p.bulges.size)
+                    for (b in p.bulges) out.writeFloat(b)
                 }
             }
         }
@@ -472,6 +493,46 @@ object OpenCacheCodec {
                     DrawingPrimitive.FillRegionPrimitive(
                         contours = readRings(), color = color, strokeWidth = sw,
                         layerId = layerId, lineStyle = lineStyle, lineScaleFactor = lsf
+                    )
+                }
+                PRIMITIVE_ARC -> {
+                    val color = readColor()
+                    val sw = readFloat()
+                    val layerId = readIntRaw()
+                    val lsf = readFloat()
+                    val lineStyle = readLineStyle()
+                    DrawingPrimitive.ArcPrimitive(
+                        centerX = readFloat(), centerY = readFloat(),
+                        rx = readFloat(), ry = readFloat(),
+                        rotation = readFloat(), startAngle = readFloat(), sweepAngle = readFloat(),
+                        color = color, strokeWidth = sw, layerId = layerId,
+                        lineStyle = lineStyle, lineScaleFactor = lsf
+                    )
+                }
+                PRIMITIVE_POLYLINE -> {
+                    val color = readColor()
+                    val sw = readFloat()
+                    val layerId = readIntRaw()
+                    val lsf = readFloat()
+                    val lineStyle = readLineStyle()
+                    val pts = readPoints()
+                    val closed = readBoolean()
+                    val bulgeCount = readCount(4)
+                    if (pts.size < 2) throw IOException("polyline needs at least two vertices")
+                    if (pts.any { !it.x.isFinite() || !it.y.isFinite() }) {
+                        throw IOException("non-finite polyline vertex")
+                    }
+                    if (bulgeCount != pts.size) throw IOException("polyline bulge count mismatch")
+                    val bulges = ArrayList<Float>(bulgeCount)
+                    repeat(bulgeCount) {
+                        val b = readFloat()
+                        if (!b.isFinite()) throw IOException("non-finite polyline bulge")
+                        bulges.add(b)
+                    }
+                    DrawingPrimitive.PolylinePrimitive(
+                        vertices = pts, bulges = bulges, isClosed = closed,
+                        color = color, strokeWidth = sw, layerId = layerId,
+                        lineStyle = lineStyle, lineScaleFactor = lsf
                     )
                 }
                 else -> throw IOException("unknown primitive tag $tag")

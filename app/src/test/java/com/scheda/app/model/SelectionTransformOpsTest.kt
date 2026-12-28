@@ -2,6 +2,7 @@ package com.scheda.app.model
 
 import androidx.compose.ui.graphics.Color
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -133,6 +134,18 @@ class SelectionTransformOpsTest {
             startX = x0, startY = y0, endX = x1, endY = y1,
             color = Color.Black, strokeWidth = 2f
         )
+
+    private fun polyline(
+        vararg pts: Pair<Float, Float>,
+        bulges: List<Float> = emptyList(),
+        closed: Boolean = false
+    ) = DrawingPrimitive.PolylinePrimitive(
+        vertices = pts.map { Point2D(it.first, it.second) },
+        bulges = bulges,
+        isClosed = closed,
+        color = Color.Black,
+        strokeWidth = 2f
+    )
 
     private fun cornersOf(p: DrawingPrimitive): List<Point2D> =
         (p as DrawingPrimitive.RectanglePrimitive).corners
@@ -403,5 +416,148 @@ class SelectionTransformOpsTest {
         val u = unionLocalBounds(mutableListOf(rect(0f, 0f, 10f, 10f), circle(50f, 50f, 5f, 5f)), setOf(0, 1))
         assertEquals(0f, u!!.minX, 0.01f)
         assertEquals(55f, u.maxX, 0.01f)
+    }
+
+    // ═══════════════════════════════════════════════════════
+    //  圆弧手柄纯几何（主画布/块编辑器/ArcEditOverlay 共用）
+    // ═══════════════════════════════════════════════════════
+
+    private fun halfArc() = DrawingPrimitive.ArcPrimitive(
+        centerX = 0f, centerY = 0f, rx = 1f, ry = 1f,
+        rotation = 0f, startAngle = pi, sweepAngle = pi,
+        color = Color.Black, strokeWidth = 3f, layerId = 2,
+        lineStyle = LineStyle(LineType.DASHED, 12f, 8f), lineScaleFactor = 1.5f
+    )
+
+    private fun ellipseArc() = DrawingPrimitive.ArcPrimitive(
+        centerX = 0f, centerY = 0f, rx = 10f, ry = 5f,
+        rotation = 0f, startAngle = 0f, sweepAngle = pi,
+        color = Color.Black, strokeWidth = 3f
+    )
+
+    @Test
+    fun arcHandlePointsMatchParameterization() {
+        // 半圆 A(-1,0) → 弧中点(0,-1)（屏幕上方）→ B(1,0)
+        val pts = arcHandlePoints(halfArc())
+        assertEquals(-1f, pts.start.x, 1e-3f); assertEquals(0f, pts.start.y, 1e-3f)
+        assertEquals(0f, pts.mid.x, 1e-3f); assertEquals(-1f, pts.mid.y, 1e-3f)
+        assertEquals(1f, pts.end.x, 1e-3f); assertEquals(0f, pts.end.y, 1e-3f)
+    }
+
+    @Test
+    fun dragSelectedArcEndpointKeepsBulgeFixedEndAndStyle() {
+        val arc = halfArc()
+        val oldBulge = ArcMath.bulgeOfArc(arc.toArcSpec())
+        // 拖终点到 (2,0)：起点固定、bulge 保持、样式字段保留
+        val movedEnd = dragSelectedArcEndpoint(arc, isStart = false, x = 2f, y = 0f, minChord = 0.1f)!!
+        assertEquals(-1f, ArcMath.startPoint(movedEnd.toArcSpec()).x, 1e-3f)
+        assertEquals(0f, ArcMath.startPoint(movedEnd.toArcSpec()).y, 1e-3f)
+        assertEquals(2f, ArcMath.endPoint(movedEnd.toArcSpec()).x, 1e-3f)
+        assertEquals(0f, ArcMath.endPoint(movedEnd.toArcSpec()).y, 1e-3f)
+        assertEquals(oldBulge, ArcMath.bulgeOfArc(movedEnd.toArcSpec()), 1e-3f)
+        assertEquals(arc.color, movedEnd.color)
+        assertEquals(3f, movedEnd.strokeWidth, 0f)
+        assertEquals(2, movedEnd.layerId)
+        assertEquals(LineType.DASHED, movedEnd.lineStyle.type)
+        assertEquals(1.5f, movedEnd.lineScaleFactor, 0f)
+        // 拖起点到 (-2,0)：终点固定
+        val movedStart = dragSelectedArcEndpoint(arc, isStart = true, x = -2f, y = 0f, minChord = 0.1f)!!
+        assertEquals(-2f, ArcMath.startPoint(movedStart.toArcSpec()).x, 1e-3f)
+        assertEquals(1f, ArcMath.endPoint(movedStart.toArcSpec()).x, 1e-3f)
+        assertEquals(oldBulge, ArcMath.bulgeOfArc(movedStart.toArcSpec()), 1e-3f)
+        // 零长保护 / 非圆拒绝
+        assertNull(dragSelectedArcEndpoint(arc, isStart = true, x = 1f, y = 0f, minChord = 0.1f))
+        assertNull(dragSelectedArcEndpoint(ellipseArc(), isStart = false, x = 2f, y = 2f, minChord = 0.1f))
+    }
+
+    @Test
+    fun dragSelectedArcMidHandleKeepsEndpointsLimitsAndFlips() {
+        val arc = halfArc()
+        val a = ArcMath.startPoint(arc.toArcSpec())
+        val b = ArcMath.endPoint(arc.toArcSpec())
+        // 向上拖远（手指 y=-2，中垂线 h=2）：端点不动、包含角变大且被 300° 限幅
+        val bigger = dragSelectedArcMidHandle(arc, x = 0f, y = -2f, minSagitta = 0.2f)!!
+        assertEquals(a.x, ArcMath.startPoint(bigger.toArcSpec()).x, 1e-3f)
+        assertEquals(a.y, ArcMath.startPoint(bigger.toArcSpec()).y, 1e-3f)
+        assertEquals(b.x, ArcMath.endPoint(bigger.toArcSpec()).x, 1e-3f)
+        assertEquals(b.y, ArcMath.endPoint(bigger.toArcSpec()).y, 1e-3f)
+        assertTrue(ArcMath.midPoint(bigger.toArcSpec()).y < -1f)
+        assertTrue(kotlin.math.abs(bigger.sweepAngle) <= ARC_MAX_HANDLE_SWEEP + 0.02f)
+        assertEquals(3f, bigger.strokeWidth, 0f)
+        // 死区内保持原侧（当前上方半圆，手指略过弦到下方 0.05 < hMin 0.2）
+        val kept = dragSelectedArcMidHandle(arc, x = 0f, y = 0.05f, minSagitta = 0.2f)!!
+        assertTrue(ArcMath.midPoint(kept.toArcSpec()).y < 0f)
+        // 越过死区（0.3 > hMin 0.2）翻面到下方
+        val flipped = dragSelectedArcMidHandle(arc, x = 0f, y = 0.3f, minSagitta = 0.2f)!!
+        assertTrue(ArcMath.midPoint(flipped.toArcSpec()).y > 0f)
+        // 非正圆弧/过短 null
+        assertNull(dragSelectedArcMidHandle(ellipseArc(), x = 0f, y = -5f, minSagitta = 0.2f))
+        assertNull(dragSelectedArcMidHandle(arc, x = 0f, y = -2f, minSagitta = 0.2f, minChord = 5f))
+    }
+
+    @Test
+    fun arcGeometryHelpersAndMidpointHiding() {
+        // c_min = max(8, 12dp / canvasScale)
+        assertEquals(24f, arcMinChordWorld(1f, 2f), 1e-4f)
+        assertEquals(8f, arcMinChordWorld(100f, 2f), 1e-4f)
+        assertEquals(3f, arcTapSlopWorld(2f, 2f), 1e-4f)
+        // 可编辑手柄只限非整圆正圆弧
+        assertTrue(isArcHandleEditable(halfArc()))
+        assertFalse(isArcHandleEditable(ellipseArc()))
+        assertFalse(isArcHandleEditable(null))
+        val fullDirty = halfArc().copy(rotation = 0f, startAngle = 0f, sweepAngle = 2f * pi - 0.0002f)
+        assertFalse(isArcHandleEditable(fullDirty))
+        assertFalse(isArcHandleEditable(line(0f, 0f, 1f, 0f)))
+        // 含 Arc 选区隐藏中点（PFO 禁非等比）；文字/数字口径保留
+        val prims = listOf(
+            DrawingPrimitive.TextPrimitive("a", 0f, 0f, color = Color.Black, strokeWidth = 1f),
+            DrawingPrimitive.NumberLabelPrimitive(1, 0f, 0f, color = Color.Black, strokeWidth = 1f),
+            line(0f, 0f, 10f, 0f),
+            halfArc()
+        )
+        assertTrue(hideMidpointsForSelection(prims, setOf(0, 1)))
+        assertTrue(hideMidpointsForSelection(prims, setOf(3)))
+        assertTrue(hideMidpointsForSelection(prims, setOf(2, 3)))
+        assertFalse(hideMidpointsForSelection(prims, setOf(0, 2)))
+        assertFalse(hideMidpointsForSelection(prims, setOf(2)))
+        assertFalse(hideMidpointsForSelection(prims, emptySet()))
+    }
+
+    // ═══════════════════════════════════════════════════════
+    //  多段线隐藏 PFO 中点
+    // ═══════════════════════════════════════════════════════
+
+    @Test
+    fun hideMidpointsForSinglePolylineTrue() {
+        val poly = polyline(0f to 0f, 100f to 0f, 100f to 50f)
+        assertTrue("单选多段线隐藏 PFO 4 个中点", hideMidpointsForSelection(listOf(poly), setOf(0)))
+        assertTrue(
+            hideMidpointsForSelection(listOf(line(0f, 0f, 10f, 0f), poly), setOf(1))
+        )
+        // 单选直线仍不隐藏
+        assertFalse(hideMidpointsForSelection(listOf(line(0f, 0f, 10f, 0f)), setOf(0)))
+    }
+
+    @Test
+    fun hideMidpointsForPolylineWithArcSelected() {
+        val arcPoly = polyline(0f to 0f, 20f to 0f, 20f to 20f, bulges = listOf(1f, 0f, 0f))
+        assertTrue("含弧段多段线单选仍隐藏中点", hideMidpointsForSelection(listOf(arcPoly), setOf(0)))
+        // 选区含 Arc 时沿用既有口径（任意 Arc → true）
+        assertTrue(
+            hideMidpointsForSelection(listOf(arcPoly, halfArc()), setOf(0, 1))
+        )
+        // 多选（多段线 + 直线）不因多段线本身强制隐藏；两直线多选也不隐藏
+        assertFalse(
+            hideMidpointsForSelection(
+                listOf(polyline(0f to 0f, 10f to 0f), line(0f, 0f, 20f, 0f)),
+                setOf(0, 1)
+            )
+        )
+        assertFalse(
+            hideMidpointsForSelection(
+                listOf(line(0f, 0f, 10f, 0f), line(20f, 0f, 30f, 0f)),
+                setOf(0, 1)
+            )
+        )
     }
 }

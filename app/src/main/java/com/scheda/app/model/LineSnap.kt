@@ -2,6 +2,7 @@ package com.scheda.app.model
 
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.hypot
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
@@ -31,6 +32,25 @@ data class SnapCircle(
     val rotation: Float
 )
 
+/** 吸附池里的圆弧（世界坐标 + 自身旋转 + 有符号扫角，口径与 ArcPrimitive / ArcMath 一致）。 */
+data class SnapArc(
+    val key: String,
+    val cx: Float,
+    val cy: Float,
+    val rx: Float,
+    val ry: Float,
+    val rotation: Float,
+    val startAngle: Float,
+    val sweepAngle: Float
+)
+
+/** 吸附池（线段 + 整椭圆 + 圆弧）；老的 buildPool 返回 (segments, circles) 保持兼容。 */
+data class SnapPool(
+    val segments: List<SnapSegment> = emptyList(),
+    val circles: List<SnapCircle> = emptyList(),
+    val arcs: List<SnapArc> = emptyList()
+)
+
 /**
  * 直线端点吸附的纯几何实现（无 Compose / Android 依赖，便于单测）。
  *
@@ -51,8 +71,21 @@ object LineSnap {
         primitives: List<DrawingPrimitive>,
         freehandMinGap: Float = 0f
     ): Pair<List<SnapSegment>, List<SnapCircle>> {
+        val pool = buildSnapPool(primitives, freehandMinGap)
+        return pool.segments to pool.circles
+    }
+
+    /**
+     * 从画布图元构建完整吸附池（含圆弧 [SnapArc]，供端点/圆心/弧身吸附）。
+     * 老的 [buildPool] 签名保留（返回线段+整椭圆），需要圆弧吸附的调用方用本函数 + [snap] 重载。
+     */
+    fun buildSnapPool(
+        primitives: List<DrawingPrimitive>,
+        freehandMinGap: Float = 0f
+    ): SnapPool {
         val segments = ArrayList<SnapSegment>()
         val circles = ArrayList<SnapCircle>()
+        val arcs = ArrayList<SnapArc>()
         for ((index, primitive) in primitives.withIndex()) {
             when (primitive) {
                 is DrawingPrimitive.LinePrimitive -> {
@@ -83,6 +116,37 @@ object LineSnap {
                         segments += SnapSegment("F${index}_c", a.x, a.y, b.x, b.y)
                     }
                 }
+                is DrawingPrimitive.PolylinePrimitive -> {
+                    // 规范化后逐段入池：闭合含 last→first 段；有效弧段入 arcs，其余（直段 /
+                    // 不可绘制弧 / 退化兜底）按弦长过滤后入 segments。key 用图元下标 + 段下标，
+                    // 稳定可复现（顶点级 key 仍按坐标量化）。
+                    val normalized = PolylineMath.normalize(
+                        primitive.vertices, primitive.bulges, primitive.isClosed
+                    )
+                    if (normalized != null) {
+                        val verts = normalized.vertices
+                        val bulges = normalized.bulges
+                        val segCount = if (normalized.isClosed) verts.size else verts.size - 1
+                        for (i in 0 until segCount) {
+                            val a = verts[i]
+                            val b = verts[(i + 1) % verts.size]
+                            val spec = PolylineMath.segmentArc(a, b, bulges[i])
+                            if (spec != null && ArcMath.isRenderable(spec)) {
+                                arcs += SnapArc(
+                                    key = "P${index}_a$i",
+                                    cx = spec.centerX, cy = spec.centerY,
+                                    rx = spec.rx, ry = spec.ry, rotation = spec.rotation,
+                                    startAngle = spec.startAngle, sweepAngle = spec.sweepAngle
+                                )
+                            } else {
+                                val chord = hypot((b.x - a.x).toDouble(), (b.y - a.y).toDouble())
+                                if (chord.isFinite() && chord > 1e-6) {
+                                    segments += SnapSegment("P${index}_s$i", a.x, a.y, b.x, b.y)
+                                }
+                            }
+                        }
+                    }
+                }
                 is DrawingPrimitive.CirclePrimitive -> {
                     val rx = abs(primitive.radiusX)
                     val ry = abs(primitive.radiusY)
@@ -111,10 +175,23 @@ object LineSnap {
                         else -> circles += SnapCircle("C$index", cx, cy, rx, ry, primitive.rotation)
                     }
                 }
+                is DrawingPrimitive.ArcPrimitive -> {
+                    val rx = abs(primitive.rx)
+                    val ry = abs(primitive.ry)
+                    val sweep = primitive.sweepAngle
+                    if (rx >= 0.5f && ry >= 0.5f && abs(sweep) >= ARC_MIN_SWEEP && sweep.isFinite()) {
+                        arcs += SnapArc(
+                            key = "A$index",
+                            cx = primitive.centerX, cy = primitive.centerY,
+                            rx = rx, ry = ry, rotation = primitive.rotation,
+                            startAngle = primitive.startAngle, sweepAngle = sweep
+                        )
+                    }
+                }
                 else -> Unit
             }
         }
-        return segments to circles
+        return SnapPool(segments, circles, arcs)
     }
 
     /**
@@ -132,7 +209,28 @@ object LineSnap {
         edgeEnter: Float,
         edgeExit: Float,
         prevKey: String? = null
+    ): SnapResult? = snap(
+        px, py, SnapPool(segments, circles, emptyList()),
+        vertexEnter, vertexExit, edgeEnter, edgeExit, prevKey
+    )
+
+    /**
+     * 完整吸附（含圆弧）：圆弧端点与圆心作为顶点、弧身最近点作为边级，扫角外自动 clamp 到端点。
+     * 顶点/边阈值与滞回规则同线段/椭圆。
+     */
+    fun snap(
+        px: Float,
+        py: Float,
+        pool: SnapPool,
+        vertexEnter: Float,
+        vertexExit: Float,
+        edgeEnter: Float,
+        edgeExit: Float,
+        prevKey: String? = null
     ): SnapResult? {
+        val segments = pool.segments
+        val circles = pool.circles
+        val arcs = pool.arcs
         val nearLimit = maxOf(vertexEnter, vertexExit, edgeEnter, edgeExit)
         val nearLimitSq = nearLimit * nearLimit
 
@@ -158,6 +256,16 @@ object LineSnap {
             considerVertex(s.bx, s.by)
         }
         for (c in circles) considerVertex(c.cx, c.cy)
+        val arcEndpoints = ArrayList<Pair<SnapArc, Pair<Point2D, Point2D>>>(arcs.size)
+        for (a in arcs) {
+            val spec = ArcSpec(a.cx, a.cy, a.rx, a.ry, a.rotation, a.startAngle, a.sweepAngle)
+            val sp = ArcMath.startPoint(spec)
+            val ep = ArcMath.endPoint(spec)
+            arcEndpoints += a to (sp to ep)
+            considerVertex(sp.x, sp.y)
+            considerVertex(ep.x, ep.y)
+            considerVertex(a.cx, a.cy)
+        }
 
         // 交点只需要在"手指附近的线段"之间求，局部集合通常 1~3 条，成本可以忽略。
         if (nearSegments.size in 2..16) {
@@ -193,6 +301,17 @@ object LineSnap {
             if (dSq <= limit * limit && dSq < bestEdgeSq) {
                 bestEdgeSq = dSq
                 bestEdge = SnapResult(c.key, q.x, q.y, SnapKind.EDGE)
+            }
+        }
+        for (a in arcs) {
+            val q = closestOnArc(px, py, a)
+            val dx = q.x - px
+            val dy = q.y - py
+            val dSq = dx * dx + dy * dy
+            val limit = if (a.key == prevKey) edgeExit else edgeEnter
+            if (dSq <= limit * limit && dSq < bestEdgeSq) {
+                bestEdgeSq = dSq
+                bestEdge = SnapResult(a.key, q.x, q.y, SnapKind.EDGE)
             }
         }
         return bestEdge
@@ -308,5 +427,14 @@ object LineSnap {
         val oy = uy * c.ry
         // 正旋转回世界
         return Point2D(c.cx + ox * cosR - oy * sinR, c.cy + ox * sinR + oy * cosR)
+    }
+
+    /**
+     * 圆弧的最近点：变换到局部系按参数角投影，扫角内取该参数点，扫角外 clamp 到最近端点。
+     * internal 便于单测直接验证几何。
+     */
+    internal fun closestOnArc(px: Float, py: Float, a: SnapArc): Point2D {
+        val spec = ArcSpec(a.cx, a.cy, a.rx, a.ry, a.rotation, a.startAngle, a.sweepAngle)
+        return ArcMath.closestPoint(spec, Point2D(px, py))
     }
 }

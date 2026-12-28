@@ -23,6 +23,19 @@ class OpenCacheCodecTest {
 
     private fun color(v: Long): Color = Color(v.toInt())
 
+    private fun readIntBE(bytes: ByteArray, offset: Int): Int =
+        ((bytes[offset].toInt() and 0xFF) shl 24) or
+            ((bytes[offset + 1].toInt() and 0xFF) shl 16) or
+            ((bytes[offset + 2].toInt() and 0xFF) shl 8) or
+            (bytes[offset + 3].toInt() and 0xFF)
+
+    private fun writeIntBE(bytes: ByteArray, offset: Int, value: Int) {
+        bytes[offset] = (value ushr 24).toByte()
+        bytes[offset + 1] = (value ushr 16).toByte()
+        bytes[offset + 2] = (value ushr 8).toByte()
+        bytes[offset + 3] = value.toByte()
+    }
+
     private fun allPrimitives(): List<DrawingPrimitive> {
         val pureDash = LineStyle(LineType.DASHED, 15f, 6f)
         val lightning = LineStyle(LineType.LIGHTNING, 20f, 4f)
@@ -124,6 +137,29 @@ class OpenCacheCodecTest {
                 layerId = 10,
                 lineStyle = lightning,
                 lineScaleFactor = 1.7f
+            ),
+            DrawingPrimitive.ArcPrimitive(
+                centerX = -22.5f, centerY = 33.75f,
+                rx = 60f, ry = 24.5f,
+                rotation = 0.35f, startAngle = 1.25f, sweepAngle = -2.5f,
+                color = color(0xFF00AA55),
+                strokeWidth = 3.25f,
+                layerId = 11,
+                lineStyle = pureDash,
+                lineScaleFactor = 1.8f
+            ),
+            DrawingPrimitive.PolylinePrimitive(
+                vertices = listOf(
+                    Point2D(0f, 0f), Point2D(40f, -10f),
+                    Point2D(60f, 25f), Point2D(10f, 30f)
+                ),
+                bulges = listOf(0.5f, 0f, -0.25f, 0f),
+                isClosed = true,
+                color = color(0xFF778899),
+                strokeWidth = 2.75f,
+                layerId = 12,
+                lineStyle = pureDash,
+                lineScaleFactor = 1.9f
             )
         )
     }
@@ -149,6 +185,18 @@ class OpenCacheCodecTest {
                 ),
                 DrawingPrimitive.NumberLabelPrimitive(
                     value = 0, x = 50f, y = 20f, color = Color.Black, strokeWidth = 2f, layerId = 1
+                ),
+                DrawingPrimitive.ArcPrimitive(
+                    centerX = 20f, centerY = 10f,
+                    rx = 15f, ry = 15f,
+                    rotation = 0f, startAngle = 0.5f, sweepAngle = 1.75f,
+                    color = Color.Black, strokeWidth = 2f, layerId = 1
+                ),
+                DrawingPrimitive.PolylinePrimitive(
+                    vertices = listOf(Point2D(0f, 0f), Point2D(20f, 0f), Point2D(20f, 20f)),
+                    bulges = listOf(0.4f, 0f, 0f),
+                    isClosed = true,
+                    color = Color.Black, strokeWidth = 2f, layerId = 1
                 )
             ),
             snapPoints = listOf(SnapPoint(0f, 0f, "左端"), SnapPoint(100f, 0f, "右端")),
@@ -197,8 +245,50 @@ class OpenCacheCodecTest {
         assertEquals(original, decoded)
         assertNull(decoded.undoHistory)
         assertNull(decoded.undoHistoryV2)
-        assertEquals(9, decoded.primitives.size)
+        assertEquals(11, decoded.primitives.size)
         assertEquals("A".repeat(70_000).length + "IMG数据".length, decoded.images.single().data.length)
+        // 块内多段线也走 tag 11 往返
+        assertEquals(4, decoded.blockDefs.single().primitives.size)
+    }
+
+    @Test
+    fun arcRoundTripsWithoutTouchingExistingTags() {
+        // 只追加 tag=10：旧 tag 1..9 的字节顺序不变，旧缓存（仅 1..9）仍按原顺序可读
+        val arc = DrawingPrimitive.ArcPrimitive(
+            centerX = 1.5f, centerY = -2.5f,
+            rx = 40f, ry = 20f,
+            rotation = -0.75f, startAngle = 5.5f, sweepAngle = 3.25f,
+            color = color(0xFF336699),
+            strokeWidth = 4f,
+            layerId = 6,
+            lineStyle = LineStyle(LineType.LIGHTNING, 20f, 4f),
+            lineScaleFactor = 0.9f
+        )
+        val decoded = OpenCacheCodec.decode(
+            OpenCacheCodec.encode(
+                DocumentData(
+                    primitives = listOf(arc),
+                    layers = emptyList(),
+                    blockDefs = emptyList(),
+                    activeLayerId = 0
+                )
+            )
+        )
+        assertEquals(listOf<DrawingPrimitive>(arc), decoded.primitives)
+        // 载荷第一个 int 是图元数量，第二个 int 是 tag：必须追加为 10 而不是复用旧 tag
+        val bytes = OpenCacheCodec.encode(
+            DocumentData(
+                primitives = listOf(arc),
+                layers = emptyList(),
+                blockDefs = emptyList(),
+                activeLayerId = 0
+            )
+        )
+        val tag = ((bytes[4].toInt() and 0xFF) shl 24) or
+            ((bytes[5].toInt() and 0xFF) shl 16) or
+            ((bytes[6].toInt() and 0xFF) shl 8) or
+            (bytes[7].toInt() and 0xFF)
+        assertEquals(10, tag)
     }
 
     @Test
@@ -220,6 +310,85 @@ class OpenCacheCodecTest {
     }
 
     @Test
+    fun polylineRoundTripsWithTagElevenWithoutTouchingExistingTags() {
+        // 只追加 tag=11：既有 1..10 字节布局不变，旧程序读 tag 11 抛 unknown → 回退 JSON
+        val polyline = DrawingPrimitive.PolylinePrimitive(
+            vertices = listOf(Point2D(0f, 0f), Point2D(40f, -10f), Point2D(60f, 25f)),
+            bulges = listOf(0.5f, -0.25f, 0f),
+            isClosed = false,
+            color = color(0xFF225588),
+            strokeWidth = 3.5f,
+            layerId = 5,
+            lineStyle = LineStyle(LineType.DASHED, 15f, 6f),
+            lineScaleFactor = 1.2f
+        )
+        val data = DocumentData(
+            primitives = listOf(polyline),
+            layers = emptyList(),
+            blockDefs = emptyList(),
+            activeLayerId = 0
+        )
+        val bytes = OpenCacheCodec.encode(data)
+        assertEquals(data, OpenCacheCodec.decode(bytes))
+        // 载荷第一个 int 是图元数量，第二个 int 是 tag：polyline 必须追加为 11（大端）
+        assertEquals(1, readIntBE(bytes, 0))
+        assertEquals(11, readIntBE(bytes, 4))
+    }
+
+    @Test
+    fun corruptedPolylinePayloadIsRejected() {
+        val polyline = DrawingPrimitive.PolylinePrimitive(
+            vertices = listOf(Point2D(0f, 0f), Point2D(5f, 0f), Point2D(5f, 5f)),
+            bulges = listOf(0.25f, 0.5f, 0f),
+            isClosed = false,
+            color = color(0xFF336699),
+            strokeWidth = 2f,
+            layerId = 1
+        )
+        val data = DocumentData(
+            primitives = listOf(polyline),
+            layers = emptyList(),
+            blockDefs = emptyList(),
+            activeLayerId = 0
+        )
+        // 单条多段线载荷布局（大端）：[0..3] 图元数，[4..7] tag，
+        // [8..35] base+lineStyle(28 字节)，[36..39] 点数，[40..63] 3 个点，
+        // [64] isClosed，[65..68] bulgeCount，[69..80] 3 个 bulge。
+        val template = OpenCacheCodec.encode(data)
+        assertEquals(11, readIntBE(template, 4))
+        assertEquals(3, readIntBE(template, 36))
+        assertEquals(1, OpenCacheCodec.decode(template).primitives.size)
+
+        // bulge 数量与顶点数量不符
+        val mismatch = template.copyOf()
+        writeIntBE(mismatch, 65, 4)
+        assertThrows(IOException::class.java) { OpenCacheCodec.decode(mismatch) }
+
+        // 非有限顶点
+        val nonFiniteVertex = template.copyOf()
+        writeIntBE(nonFiniteVertex, 40, Float.NaN.toRawBits())
+        assertThrows(IOException::class.java) { OpenCacheCodec.decode(nonFiniteVertex) }
+
+        // 非有限 bulge
+        val nonFiniteBulge = template.copyOf()
+        writeIntBE(nonFiniteBulge, 69, Float.POSITIVE_INFINITY.toRawBits())
+        assertThrows(IOException::class.java) { OpenCacheCodec.decode(nonFiniteBulge) }
+
+        // 顶点不足两个
+        val singleVertex = data.copy(
+            primitives = listOf(
+                polyline.copy(
+                    vertices = listOf(Point2D(1f, 2f)),
+                    bulges = listOf(0f)
+                )
+            )
+        )
+        assertThrows(IOException::class.java) {
+            OpenCacheCodec.decode(OpenCacheCodec.encode(singleVertex))
+        }
+    }
+
+    @Test
     fun truncatedOrCorruptedPayloadIsRejected() {
         val bytes = OpenCacheCodec.encode(sampleData())
         assertThrows(IOException::class.java) {
@@ -229,8 +398,8 @@ class OpenCacheCodecTest {
             OpenCacheCodec.decode(ByteArray(3))
         }
         val unknownTag = bytes.copyOf()
-        // 第一个图元 tag 位于载荷最开头（大端 int）
-        unknownTag[3] = 99
+        // 第一个图元 tag 位于偏移 4（大端 int），把低字节改成未知 tag 99
+        unknownTag[7] = 99
         assertThrows(IOException::class.java) {
             OpenCacheCodec.decode(unknownTag)
         }

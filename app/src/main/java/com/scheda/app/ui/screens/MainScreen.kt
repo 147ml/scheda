@@ -1,6 +1,8 @@
 package com.scheda.app.ui.screens
 
 import android.content.Intent
+import android.graphics.Paint
+import android.graphics.Typeface
 import android.net.Uri
 import android.os.Environment
 import android.os.SystemClock
@@ -79,7 +81,6 @@ import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.nativeCanvas
@@ -122,7 +123,6 @@ import com.scheda.app.file.StorageManager
 import com.scheda.app.model.*
 import com.scheda.app.export.DxfReader
 import com.scheda.app.ui.canvas.DrawingCanvas
-import com.scheda.app.ui.canvas.smoothPathFromPoints
 import com.scheda.app.ui.canvas.GestureHost
 import com.scheda.app.ui.canvas.PostCreationOverlay
 import com.scheda.app.ui.canvas.PaddedFrameOverlay
@@ -130,7 +130,7 @@ import com.scheda.app.ui.canvas.ArrayOverlay
 import com.scheda.app.ui.canvas.NumArrayOverlay
 import com.scheda.app.ui.canvas.NudgePad
 import com.scheda.app.ui.canvas.ShareFrameOverlay
-import com.scheda.app.ui.canvas.renderColor
+import com.scheda.app.ui.canvas.drawBlockPreview
 import com.scheda.app.ui.components.OrthoIcon
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import com.kyant.backdrop.drawBackdrop
@@ -951,13 +951,15 @@ private fun BoxScope.GlassTopBar(
             SchedaDropdownMenu(
                 expanded = moreExpanded && shareSubmenu,
                 onDismissRequest = { moreExpanded = false; shareSubmenu = false },
+                // 子菜单只有短标签：下限归零，宽度完全由内容决定，避免右侧留白
+                minWidth = 0.dp,
                 alignEnd = true,
                 slot = GlassMenuSlot.SECONDARY,
             ) {
                 DropdownMenuRow("DXF", Icons.Outlined.InsertDriveFile) {
                     moreExpanded = false; shareSubmenu = false; onShare()
                 }
-                DropdownMenuRow("PNG", Icons.Outlined.Image) {
+                DropdownMenuRow("PNG", Icons.Outlined.Image, iconTint = Color(0xFF66BB6A)) {
                     moreExpanded = false; shareSubmenu = false; onShareImage()
                 }
             }
@@ -971,6 +973,7 @@ private fun DropdownMenuRow(
     label: String,
     icon: ImageVector,
     trailing: ImageVector? = null,
+    iconTint: Color = Color(0xFF4B9CD3),
     onClick: () -> Unit,
 ) {
     val c = LocalSchedaColors.current
@@ -982,7 +985,7 @@ private fun DropdownMenuRow(
             .padding(horizontal = 12.dp, vertical = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(icon, contentDescription = null, modifier = Modifier.size(18.dp), tint = Color(0xFF4B9CD3))
+        Icon(icon, contentDescription = null, modifier = Modifier.size(18.dp), tint = iconTint)
         Spacer(Modifier.width(10.dp))
         Text(label, fontSize = 14.sp, color = c.textPrimary)
         Spacer(Modifier.weight(1f))
@@ -1171,8 +1174,12 @@ private fun DrawingScreen(
         if (shareInProgress) return@BackHandler
         // 分享图片框选模式：返回键先退出框选，不退出图纸
         if (shareFrame != null) { shareFrame = null; return@BackHandler }
+        // 多段线草稿/顶点选中：返回键先退一点（1 点取消）或清顶点选中，消费返回不退出图纸
+        if (vm.handlePolylineBack()) return@BackHandler
         // TR/EX 命令态：返回键先退出命令态，不退出图纸
         if (vm.trimExtendMode != null) { vm.cancelTrimExtend(); return@BackHandler }
+        // OFFSET 命令态：返回键先退出命令态，不退出图纸
+        if (vm.offsetMode) { vm.cancelOffsetMode(); return@BackHandler }
         // S（拉伸）命令态：返回键先退出命令态，不退出图纸
         if (vm.stretchStage != null) { vm.cancelStretch(); return@BackHandler }
         // 图片管理模式中：返回键先退出管理模式（保存调整），不退出图纸
@@ -1180,6 +1187,7 @@ private fun DrawingScreen(
         // 画布搜索框开着：返回键先关闭搜索框（不退出图纸），再按一次才退出画图
         if (textSearchDlg) { closeTextSearch(); return@BackHandler }
         if (vm.pendingEdit.active) vm.confirmPendingEdit()
+        vm.cancelCircleArcDraft()
         if (vm.numArrayActive) vm.confirmNumArray()
         onBack()
     }
@@ -1195,6 +1203,7 @@ private fun DrawingScreen(
                 selectedIndices = vm.selection.selectedIndices,
                 isTransforming = vm.selection.isTransforming,
                 trimExtendPreview = vm.trimExtendPreview,
+                offsetPreview = vm.offsetPreview,
                 stretchTargets = vm.stretchHighlightTargets,
                 globalLineScale = vm.globalLineScale,
                 blockDefs = vm.blockDefs,
@@ -1222,7 +1231,7 @@ private fun DrawingScreen(
                 onToggleTextOrientation = { vm.toggleHorizontalText() },
                 onToggleRangeReversed = { vm.toggleRangeReversed() },
                 currentFontSize = vm.getPendingEffectiveFontSize(),
-                selection = if (vm.arrayActive || vm.imageManageActive || vm.trimExtendMode != null) null
+                selection = if (vm.arrayActive || vm.imageManageActive || vm.trimExtendMode != null || vm.offsetMode) null
                     else if (vm.stretchStage != null) vm.stretchFrame
                     else vm.selection,
                 onMoveSelected = { dx, dy -> vm.moveSelectedPrimitives(dx, dy) },
@@ -1231,7 +1240,14 @@ private fun DrawingScreen(
                 onRectMidpointDrag = { idx, a -> vm.midpointDragSelected(idx, a) },
                 rectDragHandleWorld = vm.rectDragHandleWorld?.let { Offset(it.x, it.y) },
                 onMoveSelectedLineEndpoint = { isStart, x, y -> vm.moveSelectedLineEndpoint(isStart, x, y) },
+                onUpdateSelectedArc = { p -> vm.updateSelectedArcPrimitive(p) },
                 onSelectionDragEnd = { vm.finishSelectionDrag() },
+                polylineDraftVisual = vm.polylineDraftVisual,
+                selectedPolylineVertex = vm.selectedPolylineVertex,
+                onSelectPolylineVertex = { vm.selectPolylineVertex(it) },
+                onUpdateSelectedPolyline = { vm.updateSelectedPolylinePrimitive(it) },
+                onInsertPolylineVertex = { seg, t -> vm.insertSelectedPolylineVertex(seg, t) },
+                enablePolylineVertexEdit = true,
                 onTransformEnd = { vm.finalizeSelectionTransform() },
                 orthoStep = vm.orthoMode,
                 onStepRotatePending = { d -> vm.stepRotatePending(d) },
@@ -1245,7 +1261,7 @@ private fun DrawingScreen(
             // 分享图片框选期间不显示任何实时工具栏：微调键也在其列（框选已清空选区，这里再兜一层）
             if (vm.selection.selectedIndices.isNotEmpty() && !vm.pendingEdit.active &&
                 !vm.arrayActive && !vm.imageManageActive && vm.trimExtendMode == null &&
-                vm.stretchStage == null && shareFrame == null) {
+                !vm.offsetMode && vm.stretchStage == null && shareFrame == null) {
                 NudgePad(
                     onNudge = { dx, dy -> vm.nudgeSelection(dx, dy) },
                     // 步长按画布缩放折算：任何缩放下单击 = 屏幕 1px（scale=1 时就是 1 世界单位）
@@ -1409,6 +1425,8 @@ private fun DrawingScreen(
                                 val images = vm.images.toList()
                                 val imageBitmaps = vm.imageBitmaps.toMap()
                                 val lineScale = vm.globalLineScale
+                                // 横屏模式开启时 PNG 分享图整张顺时针旋转 90°；在主线程随快照一起定型
+                                val rotateClockwise90 = vm.isLandscape
                                 val docName = vm.getDocumentFile()?.name ?: "分享"
                                 shareInProgress = true
                                 shareProgressText = "正在生成分享图片…"
@@ -1426,6 +1444,7 @@ private fun DrawingScreen(
                                                 world = world,
                                                 outW = sizePx.first,
                                                 outH = sizePx.second,
+                                                rotateClockwise90 = rotateClockwise90,
                                             )
                                         }
                                         if (bmp == null) {
@@ -1492,10 +1511,14 @@ private fun DrawingScreen(
             title = nm.ifBlank { "未命名" },
             vm = vm,
             onBack = {
-                if (vm.pendingEdit.active) vm.confirmPendingEdit()
-                if (vm.trimExtendMode != null) vm.cancelTrimExtend()
-                if (vm.stretchStage != null) vm.cancelStretch()
-                onBack()
+                if (!vm.handlePolylineBack()) {
+                    if (vm.pendingEdit.active) vm.confirmPendingEdit()
+                    vm.cancelCircleArcDraft()
+                    if (vm.trimExtendMode != null) vm.cancelTrimExtend()
+                    if (vm.offsetMode) vm.cancelOffsetMode()
+                    if (vm.stretchStage != null) vm.cancelStretch()
+                    onBack()
+                }
             },
             onImportDxf = { dxfPickerTarget = DxfImportMode.MAIN },
             onOpenLayers = { layerDlg = true },
@@ -2428,6 +2451,42 @@ private fun BoxScope.FloatingStatusBar(
                         IconButton(onClick = { viewModel.cancelTrimExtend() }, modifier = Modifier.size(22.dp)) {
                             Icon(Icons.Default.Close, "取消", Modifier.size(14.dp), tint = adapt(Color(0xFFFF6B6B)))
                         }
+                    } else if (viewModel.offsetMode) {
+                        // OFFSET 命令态提示条：显示当前距离（点数值改）+ 光标提示 + × 取消
+                        Spacer(Modifier.width(8.dp))
+                        var showOffsetInput by remember { mutableStateOf(false) }
+                        Text("偏移 距离", fontSize = 12.sp, color = adapt(Color.White), maxLines = 1)
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            "${viewModel.offsetDistance.toInt()}",
+                            fontSize = 12.sp,
+                            color = adapt(Color(0xFF64B5F6)),
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(4.dp))
+                                .clickable { showOffsetInput = true }
+                                .padding(horizontal = 4.dp, vertical = 2.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            "点要偏移到的一侧",
+                            fontSize = 12.sp, color = adapt(Color(0xFFD6D6D6)), maxLines = 1
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        IconButton(onClick = { viewModel.cancelOffsetMode() }, modifier = Modifier.size(22.dp)) {
+                            Icon(Icons.Default.Close, "取消", Modifier.size(14.dp), tint = adapt(Color(0xFFFF6B6B)))
+                        }
+                        if (showOffsetInput) {
+                            OffsetDistanceInputDialog(
+                                initial = viewModel.offsetDistance,
+                                onConfirm = { v ->
+                                    viewModel.setOffsetDistance(v)
+                                    showOffsetInput = false
+                                },
+                                onDismiss = { showOffsetInput = false }
+                            )
+                        }
                     } else if (viewModel.arrayActive) {
                         // Array mode status bar (overrides normal SELECT controls)
                         Spacer(Modifier.width(6.dp))
@@ -2508,6 +2567,33 @@ private fun BoxScope.FloatingStatusBar(
                                 Icon(Icons.Outlined.Edit, "编辑数字", Modifier.size(14.dp), tint = adapt(Color.White))
                             }
                         }
+                        // 单选多段线：删点（选中顶点后可用）/ 闭合切换 / 顶点数
+                        val singlePolyline = viewModel.selection.selectedIndices.singleOrNull()?.let { viewModel.primitives.getOrNull(it) as? DrawingPrimitive.PolylinePrimitive }
+                        if (singlePolyline != null) {
+                            val vertexSelected = viewModel.selectedPolylineVertex != null
+                            Text(
+                                "删点", fontSize = 11.sp, fontWeight = FontWeight.Bold,
+                                color = if (vertexSelected) adapt(Color(0xFFFF6B6B)) else c.chipDisabledText,
+                                maxLines = 1, softWrap = false,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .clickable(enabled = vertexSelected) { viewModel.deleteSelectedPolylineVertex() }
+                                    .padding(horizontal = 5.dp, vertical = 4.dp)
+                            )
+                            Spacer(Modifier.width(2.dp))
+                            SmallToggleChip(
+                                light = glass,
+                                label = "闭合",
+                                selected = singlePolyline.isClosed,
+                                onClick = { viewModel.toggleSelectedPolylineClosed() },
+                                enabled = singlePolyline.isClosed || singlePolyline.vertices.size >= 3
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                "${singlePolyline.vertices.size}点", fontSize = 10.sp,
+                                color = adapt(Color(0xFFD6D6D6)), maxLines = 1, softWrap = false
+                            )
+                        }
                         // 全部为数字类（普通数字 / 区间 / 数阵拆出的数字）：整组 +1 / −1
                         val allNumbers = viewModel.selection.selectedIndices.isNotEmpty() &&
                             viewModel.selection.selectedIndices.all { i ->
@@ -2539,6 +2625,22 @@ private fun BoxScope.FloatingStatusBar(
                                 Icon(painterResource(R.drawable.ic_merge_union), "合并", Modifier.size(14.dp), tint = adapt(Color.White))
                             }
                         }
+                        // 连成多段线：选中 ≥2 个且全部是直线/正圆弧/开放多段线时才出现（避开「合并」）
+                        val canJoinPolyline = PolylineJoin.canJoinPolyline(
+                            viewModel.primitives,
+                            viewModel.selection.selectedIndices
+                        )
+                        if (canJoinPolyline) {
+                            Text(
+                                "连成多段线", fontSize = 10.sp, fontWeight = FontWeight.Bold,
+                                color = adapt(Color.White), maxLines = 1, softWrap = false,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .clickable { viewModel.joinSelectedIntoPolyline() }
+                                    .padding(horizontal = 5.dp, vertical = 4.dp)
+                            )
+                            Spacer(Modifier.width(2.dp))
+                        }
                         // 炸开：仅当选区非空且全部是块引用时出现（多个块也可；混入任何非块图元不出现）
                         val canExplodeBlocks = canExplodeBlockRefs(
                             viewModel.primitives,
@@ -2552,14 +2654,19 @@ private fun BoxScope.FloatingStatusBar(
                                 )
                             }
                         }
-                        // TR（修剪）/ EX（延伸）：选中的元素里有直线才出现（点按钮后到画布上点位置执行）
-                        val hasLineSelected = viewModel.selection.selectedIndices.any { i ->
-                            viewModel.primitives.getOrNull(i) is DrawingPrimitive.LinePrimitive
+                        // TR（修剪）：选区含可修剪目标才出现；EX（延伸）：选区含可延伸目标才出现
+                        val hasTrimTarget = viewModel.selection.selectedIndices.any { i ->
+                            viewModel.primitives.getOrNull(i)?.let { TrimGeometry.isTrimTarget(it) } == true
                         }
-                        if (hasLineSelected) {
+                        val hasExtendableTarget = viewModel.selection.selectedIndices.any { i ->
+                            viewModel.primitives.getOrNull(i)?.let { TrimGeometry.isExtendableTarget(it) } == true
+                        }
+                        if (hasTrimTarget) {
                             IconButton(onClick = { viewModel.beginTrimExtend(TrimExtendMode.TRIM) }, modifier = btnMod) {
                                 Text("TR", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = adapt(Color.White))
                             }
+                        }
+                        if (hasExtendableTarget) {
                             IconButton(onClick = { viewModel.beginTrimExtend(TrimExtendMode.EXTEND) }, modifier = btnMod) {
                                 Text("EX", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = adapt(Color.White))
                             }
@@ -2571,6 +2678,18 @@ private fun BoxScope.FloatingStatusBar(
                         if (hasStretchableSelected) {
                             IconButton(onClick = { viewModel.beginStretch() }, modifier = btnMod) {
                                 Text("S", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = adapt(Color.White))
+                            }
+                        }
+                        // 偏移：选区含可偏移图形（直线/正圆/圆弧/矩形）才出现
+                        val hasOffsettableSelected = viewModel.selection.selectedIndices.any { i ->
+                            viewModel.primitives.getOrNull(i)?.let { OffsetOps.isOffsettable(it) } == true
+                        }
+                        if (hasOffsettableSelected) {
+                            IconButton(onClick = { viewModel.beginOffsetMode() }, modifier = btnMod) {
+                                Text(
+                                    "偏移", fontSize = 10.sp, fontWeight = FontWeight.Bold,
+                                    color = adapt(Color.White), maxLines = 1, softWrap = false
+                                )
                             }
                         }
                         // Separator
@@ -2855,16 +2974,88 @@ private fun BoxScope.FloatingStatusBar(
                     Text("线宽:${viewModel.strokeWidth.toInt()} $ltLabel", fontSize = 11.sp, color = adapt(Color(0xFFD6D6D6)))
                 }
                 ToolType.LINE -> {
-                    val ct = viewModel.currentLineStyle
-                    val ltLabel = when (ct.type) { LineType.DASHED -> "虚线"; LineType.LIGHTNING -> "闪电"; else -> "实线" }
-                    Text("线宽:${viewModel.strokeWidth.toInt()} $ltLabel", fontSize = 11.sp, color = adapt(Color(0xFFD6D6D6)))
-                    Spacer(Modifier.width(6.dp))
-                    SmallToggleChip(
-                        light = glass,
-                        label = "标准",
-                        selected = viewModel.lineSnapMode,
-                        onClick = { viewModel.toggleLineSnapMode() }
-                    )
+                    val draftSize = viewModel.polylineDraftSize
+                    if (!blockEditor && viewModel.polylineMode && draftSize > 0) {
+                        // 多段线草稿条：替代普通线宽/标准 chip 以省宽
+                        val closeHot = viewModel.polylineCloseHot
+                        val closeEnabled = draftSize >= 3
+                        Text(
+                            "多段线 · ${draftSize}点", fontSize = 12.sp,
+                            color = adapt(Color(0xFFD6D6D6)), maxLines = 1, softWrap = false
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            when {
+                                closeHot -> "点起点闭合"
+                                draftSize >= 2 -> "双击/完成结束"
+                                else -> "点按加顶点"
+                            },
+                            fontSize = 10.sp,
+                            color = if (closeHot) adapt(Color(0xFFFF9800)) else adapt(Color(0xFFD6D6D6)),
+                            maxLines = 1, softWrap = false
+                        )
+                        Spacer(Modifier.width(2.dp))
+                        Text(
+                            "退一点", fontSize = 11.sp,
+                            color = if (draftSize >= 1) adapt(Color.White) else c.chipDisabledText,
+                            maxLines = 1, softWrap = false,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable(enabled = draftSize >= 1) { viewModel.undoLastPolylineVertex() }
+                                .padding(horizontal = 5.dp, vertical = 4.dp)
+                        )
+                        Spacer(Modifier.width(2.dp))
+                        Text(
+                            "闭合", fontSize = 11.sp,
+                            fontWeight = if (closeHot) FontWeight.Bold else FontWeight.Normal,
+                            color = when {
+                                !closeEnabled -> c.chipDisabledText
+                                closeHot -> adapt(Color(0xFFFF9800))
+                                else -> adapt(Color.White)
+                            },
+                            maxLines = 1, softWrap = false,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(if (closeHot && closeEnabled) Color(0xFFFF9800).copy(alpha = 0.18f) else Color.Transparent)
+                                .clickable(enabled = closeEnabled) { viewModel.finishPolylineDraft(closed = true) }
+                                .padding(horizontal = 5.dp, vertical = 4.dp)
+                        )
+                        Spacer(Modifier.width(2.dp))
+                        Text(
+                            "完成", fontSize = 11.sp, fontWeight = FontWeight.Bold,
+                            color = if (draftSize >= 2) adapt(Color(0xFF4CAF50)) else c.chipDisabledText,
+                            maxLines = 1, softWrap = false,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable(enabled = draftSize >= 2) { viewModel.finishPolylineDraft(closed = false) }
+                                .padding(horizontal = 5.dp, vertical = 4.dp)
+                        )
+                        Spacer(Modifier.width(2.dp))
+                        IconButton(onClick = { viewModel.cancelPolylineDraft() }, modifier = Modifier.size(22.dp)) {
+                            Icon(Icons.Default.Close, "取消多段线", Modifier.size(14.dp), tint = adapt(Color(0xFFFF6B6B)))
+                        }
+                    } else {
+                        val ct = viewModel.currentLineStyle
+                        val ltLabel = when (ct.type) { LineType.DASHED -> "虚线"; LineType.LIGHTNING -> "闪电"; else -> "实线" }
+                        Text("线宽:${viewModel.strokeWidth.toInt()} $ltLabel", fontSize = 11.sp, color = adapt(Color(0xFFD6D6D6)))
+                        Spacer(Modifier.width(6.dp))
+                        SmallToggleChip(
+                            light = glass,
+                            label = "标准",
+                            selected = viewModel.lineSnapMode,
+                            onClick = { viewModel.toggleLineSnapMode() }
+                        )
+                        if (!blockEditor) {
+                            Spacer(Modifier.width(6.dp))
+                            SmallToggleChip(
+                                light = glass,
+                                label = "多段线",
+                                selected = viewModel.polylineMode,
+                                onClick = { viewModel.togglePolylineMode() },
+                                enabled = !viewModel.pendingEdit.isActive()
+                            )
+                        }
+                    }
                 }
                 ToolType.RECTANGLE -> {
                     val ct = viewModel.currentLineStyle
@@ -2886,12 +3077,23 @@ private fun BoxScope.FloatingStatusBar(
                     val ltLabel = when (ct.type) { LineType.DASHED -> "虚线"; LineType.LIGHTNING -> "闪电"; else -> "实线" }
                     Text("线宽:${viewModel.strokeWidth.toInt()} $ltLabel", fontSize = 11.sp, color = adapt(Color(0xFFD6D6D6)))
                     if (!blockEditor) {
+                        // 与「正圆」互斥：圆弧模式下隐藏正圆；圆弧 chip 始终可见，可在圆弧模式下关闭
+                        if (!viewModel.circleArcMode) {
+                            Spacer(Modifier.width(6.dp))
+                            SmallToggleChip(
+                                light = glass,
+                                label = "正圆",
+                                selected = viewModel.circleCircleMode,
+                                onClick = { viewModel.toggleCircleCircleMode() },
+                                enabled = !viewModel.pendingEdit.isActive()
+                            )
+                        }
                         Spacer(Modifier.width(6.dp))
                         SmallToggleChip(
                             light = glass,
-                            label = "正圆",
-                            selected = viewModel.circleCircleMode,
-                            onClick = { viewModel.toggleCircleCircleMode() },
+                            label = "圆弧",
+                            selected = viewModel.circleArcMode,
+                            onClick = { viewModel.toggleCircleArcMode() },
                             enabled = !viewModel.pendingEdit.isActive()
                         )
                     }
@@ -3227,6 +3429,50 @@ private fun ArrayCountInputDialog(
     )
 }
 
+/** 偏移距离输入对话框：数字键盘、预填当前值并全选；非法/≤0 忽略（不回调、不关闭）。 */
+@Composable
+private fun OffsetDistanceInputDialog(
+    initial: Float,
+    onConfirm: (Float) -> Unit,
+    onDismiss: () -> Unit
+) {
+    GlassOverlayEffect()
+    val c = LocalSchedaColors.current
+    val initialText = if (initial.isFinite() && initial == initial.toInt().toFloat()) {
+        initial.toInt().toString()
+    } else {
+        initial.toString()
+    }
+    var tv by remember { mutableStateOf(TextFieldValue(initialText, selection = TextRange(0, initialText.length))) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("偏移距离", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = c.textPrimary,
+            modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center) },
+        containerColor = c.surfaceSolid,
+        shape = RoundedCornerShape(16.dp),
+        text = {
+            OutlinedTextField(
+                tv,
+                { input ->
+                    val filtered = input.text.filter { it.isDigit() || it == '.' }
+                    tv = TextFieldValue(filtered, TextRange(filtered.length))
+                },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                colors = schedaFieldColorsDefault(),
+                modifier = Modifier.fillMaxWidth().onFocusChanged { if (it.isFocused) tv = tv.copy(selection = TextRange(0, tv.text.length)) }
+            )
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                val v = tv.text.trim().toFloatOrNull()
+                if (v != null && v.isFinite() && v > 0f) onConfirm(v)
+            }) { Text("确定", color = c.accentText, fontWeight = FontWeight.Bold) }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消", color = c.textTertiary) } }
+    )
+}
+
 @Composable
 private fun SmallToggleChip(label: String, selected: Boolean, onClick: () -> Unit, modifier: Modifier = Modifier, enabled: Boolean = true, light: Boolean = false) {
     val c = LocalSchedaColors.current
@@ -3234,7 +3480,9 @@ private fun SmallToggleChip(label: String, selected: Boolean, onClick: () -> Uni
         shape = RoundedCornerShape(12.dp),
         color = if (selected && enabled) Color(0xFF1565C0) else Color.Transparent,
         border = if (!selected || !enabled) BorderStroke(1.dp, if (enabled) (if (light) c.chipBorder else Color(0xFF666666)) else Color(0xFF3A3A3A)) else null,
-        modifier = modifier.height(22.dp).clickable(enabled = enabled) { onClick() }
+        // 圆角裁剪必须挂在 clickable 之前：Surface 内部的 clip 在 modifier 之后、裁不到按下的水波纹；
+        // 浅色主题 LocalContentColor 是黑色，水波纹不裁会露出直角黑矩形。
+        modifier = modifier.height(22.dp).clip(RoundedCornerShape(12.dp)).clickable(enabled = enabled) { onClick() }
     ) {
         Box(modifier = Modifier.fillMaxHeight().padding(horizontal = 8.dp), contentAlignment = Alignment.Center) {
             Text(label, fontSize = 11.sp,
@@ -3324,6 +3572,7 @@ private fun BlockManagerDialog(
                             val isSelected = bd.id in selectedIds
                             BlockPreview(
                                 blockDef = bd,
+                                blockDefs = blockDefs,
                                 isSelected = isSelected,
                                 onClick = {
                                     if (selectedIds.isEmpty()) onInsert(bd)
@@ -3530,12 +3779,20 @@ private fun DxfFilePickerDialog(
 @Composable
 private fun BlockPreview(
     blockDef: BlockDef,
+    blockDefs: List<BlockDef>,
     isSelected: Boolean,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val palette = LocalSchedaColors.current
+    val measurePaint = remember {
+        Paint().apply {
+            typeface = Typeface.DEFAULT_BOLD
+            isAntiAlias = true
+            textAlign = Paint.Align.CENTER
+        }
+    }
     Surface(
         modifier = modifier.combinedClickable(
             onClick = onClick,
@@ -3553,152 +3810,12 @@ private fun BlockPreview(
                 color = palette.canvasBg
             ) {
                 Canvas(modifier = Modifier.fillMaxSize().padding(4.dp)) {
-                    if (blockDef.primitives.isNotEmpty()) {
-                        var minX = Float.MAX_VALUE; var minY = Float.MAX_VALUE
-                        var maxX = -Float.MAX_VALUE; var maxY = -Float.MAX_VALUE
-                        for (p in blockDef.primitives) {
-                            val b = when (p) {
-                                is DrawingPrimitive.FreehandPath -> {
-                                    if (p.points.size < 2) null
-                                    else {
-                                        val xs = p.points.map { it.x }; val ys = p.points.map { it.y }
-                                        floatArrayOf(xs.min(), ys.min(), xs.max(), ys.max())
-                                    }
-                                }
-                                is DrawingPrimitive.RectanglePrimitive -> {
-                                    val xs = p.corners.map { it.x }; val ys = p.corners.map { it.y }
-                                    floatArrayOf(xs.min(), ys.min(), xs.max(), ys.max())
-                                }
-                                is DrawingPrimitive.CirclePrimitive -> {
-                                    val r = maxOf(abs(p.endX - p.centerX), abs(p.endY - p.centerY))
-                                    floatArrayOf(p.centerX - r, p.centerY - r, p.centerX + r, p.centerY + r)
-                                }
-                                is DrawingPrimitive.LinePrimitive -> {
-                                    val xs = listOf(p.startX, p.endX); val ys = listOf(p.startY, p.endY)
-                                    floatArrayOf(xs.min(), ys.min(), xs.max(), ys.max())
-                                }
-                                is DrawingPrimitive.NumberLabelPrimitive -> {
-                                    floatArrayOf(p.x - 30f, p.y - 15f, p.x + 30f, p.y + 15f)
-                                }
-                                is DrawingPrimitive.TextPrimitive -> {
-                                    floatArrayOf(p.x - 40f, p.y - 20f, p.x + 40f, p.y + 20f)
-                                }
-                                is DrawingPrimitive.RangeLabelPrimitive -> {
-                                    val arrowLen = maxOf(80f * p.arrowSpan, 20f)
-                                    val hw = arrowLen / 2f + p.fontSize; val hh = p.fontSize * 0.5f
-                                    floatArrayOf(p.x - hw, p.y - hh, p.x + hw, p.y + hh)
-                                }
-                                is DrawingPrimitive.FillRegionPrimitive -> p.computeBounds(null)
-                                else -> null
-                            }
-                            if (b != null) {
-                                minX = minOf(minX, b[0]); minY = minOf(minY, b[1])
-                                maxX = maxOf(maxX, b[2]); maxY = maxOf(maxY, b[3])
-                            }
-                        }
-                        if (minX <= maxX) {
-                            val bw = maxX - minX; val bh = maxY - minY
-                            val pad = 4f
-                            val sx = (size.width - pad * 2) / bw.coerceAtLeast(1f)
-                            val sy = (size.height - pad * 2) / bh.coerceAtLeast(1f)
-                            val s = minOf(sx, sy)
-                            val ox = -minX * s + pad + (size.width - bw * s) / 2f
-                            val oy = -minY * s + pad + (size.height - bh * s) / 2f
-                            for (p in blockDef.primitives) {
-                                // 深色缩略图底：图元颜色同画布口径提亮显示（浅色原样）
-                                val rc = p.renderColor(palette.dark)
-                                when (p) {
-                                    is DrawingPrimitive.FreehandPath -> {
-                                        if (p.points.size >= 2) {
-                                            val scaledPoints = p.points.map { pt ->
-                                                Point2D(pt.x * s + ox, pt.y * s + oy)
-                                            }
-                                            val path = smoothPathFromPoints(scaledPoints, p.isClosed)
-                                            drawPath(path, rc, style = Stroke(1.5f))
-                                        }
-                                    }
-                                    is DrawingPrimitive.RectanglePrimitive -> {
-                                        val xs = p.corners.map { it.x * s + ox }; val ys = p.corners.map { it.y * s + oy }
-                                        val path = Path().apply { moveTo(xs[0], ys[0]); lineTo(xs[1], ys[1]); lineTo(xs[2], ys[2]); lineTo(xs[3], ys[3]); close() }
-                                        drawPath(path, rc, style = Stroke(1.5f))
-                                    }
-                                    is DrawingPrimitive.CirclePrimitive -> {
-                                        val r = maxOf(abs(p.endX - p.centerX), abs(p.endY - p.centerY))
-                                        drawCircle(rc, r * s, Offset(p.centerX * s + ox, p.centerY * s + oy),
-                                            style = Stroke(1.5f))
-                                    }
-                                    is DrawingPrimitive.LinePrimitive -> {
-                                        drawLine(rc,
-                                            Offset(p.startX * s + ox, p.startY * s + oy),
-                                            Offset(p.endX * s + ox, p.endY * s + oy),
-                                            strokeWidth = 1.5f)
-                                    }
-                                    is DrawingPrimitive.NumberLabelPrimitive -> {
-                                        val paint = android.graphics.Paint().apply {
-                                            color = rc.toArgb()
-                                            textSize = p.fontSize * s * 1.3f
-                                            typeface = android.graphics.Typeface.DEFAULT_BOLD
-                                            isAntiAlias = true
-                                            textAlign = android.graphics.Paint.Align.CENTER
-                                        }
-                                        drawContext.canvas.nativeCanvas.drawText(
-                                            p.value.toString(),
-                                            p.x * s + ox,
-                                            p.y * s + oy + p.fontSize * s * 0.4f,
-                                            paint
-                                        )
-                                    }
-                                    is DrawingPrimitive.TextPrimitive -> {
-                                        val paint = android.graphics.Paint().apply {
-                                            color = rc.toArgb()
-                                            textSize = p.fontSize * s * 1.3f
-                                            typeface = android.graphics.Typeface.DEFAULT_BOLD
-                                            isAntiAlias = true
-                                            textAlign = android.graphics.Paint.Align.CENTER
-                                        }
-                                        drawContext.canvas.nativeCanvas.drawText(
-                                            p.text,
-                                            p.x * s + ox,
-                                            p.y * s + oy + p.fontSize * s * 0.4f,
-                                            paint
-                                        )
-                                    }
-                                    is DrawingPrimitive.RangeLabelPrimitive -> {
-                                        val paint = android.graphics.Paint().apply {
-                                            color = rc.toArgb()
-                                            textSize = p.fontSize * s * 1.3f
-                                            typeface = android.graphics.Typeface.DEFAULT_BOLD
-                                            isAntiAlias = true
-                                            textAlign = android.graphics.Paint.Align.CENTER
-                                        }
-                                        val arrowLen = maxOf(80f * s * p.arrowSpan, 20f)
-                                        val gap = p.fontSize * s
-                                        val leftX = p.x * s + ox - arrowLen / 2f - gap
-                                        val rightX = p.x * s + ox + arrowLen / 2f + gap
-                                        val textY = p.y * s + oy
-                                        val label1 = if (p.reversed) p.endValue.toString() else p.startValue.toString()
-                                        val label2 = if (p.reversed) p.startValue.toString() else p.endValue.toString()
-                                        drawContext.canvas.nativeCanvas.drawText(label1, leftX, textY + paint.textSize * 0.35f, paint)
-                                        drawContext.canvas.nativeCanvas.drawText(label2, rightX, textY + paint.textSize * 0.35f, paint)
-                                        drawLine(rc, Offset(p.x * s + ox - arrowLen / 2f, textY), Offset(p.x * s + ox + arrowLen / 2f, textY), strokeWidth = 1.5f)
-                                    }
-                                    is DrawingPrimitive.FillRegionPrimitive -> {
-                                        val path = Path().apply {
-                                            fillType = PathFillType.EvenOdd
-                                            for (ring in p.contours) {
-                                                if (ring.size < 3) continue
-                                                moveTo(ring[0].x * s + ox, ring[0].y * s + oy)
-                                                for (i in 1 until ring.size) lineTo(ring[i].x * s + ox, ring[i].y * s + oy)
-                                                close()
-                                            }
-                                        }
-                                        drawPath(path, rc)
-                                    }
-                                    else -> {}
-                                }
-                            }
-                        }
-                    }
+                    drawBlockPreview(
+                        bd = blockDef,
+                        blockDefs = blockDefs,
+                        measurePaint = measurePaint,
+                        dark = palette.dark
+                    )
                 }
             }
             // Name label
@@ -3726,7 +3843,8 @@ private enum class PropCat(val label: String, val icon: String) {
 private fun categorizePrimitive(p: DrawingPrimitive): PropCat = when (p) {
     is DrawingPrimitive.FreehandPath, is DrawingPrimitive.RectanglePrimitive,
     is DrawingPrimitive.CirclePrimitive, is DrawingPrimitive.LinePrimitive,
-    is DrawingPrimitive.FillRegionPrimitive -> PropCat.GRAPHICS
+    is DrawingPrimitive.ArcPrimitive, is DrawingPrimitive.FillRegionPrimitive,
+    is DrawingPrimitive.PolylinePrimitive -> PropCat.GRAPHICS
     is DrawingPrimitive.NumberLabelPrimitive, is DrawingPrimitive.RangeLabelPrimitive -> PropCat.NUMBER
     is DrawingPrimitive.TextPrimitive -> PropCat.TEXT
     is DrawingPrimitive.BlockRefPrimitive -> PropCat.BLOCK
@@ -4155,15 +4273,22 @@ private fun ColumnScope.TextNumPropsPanel(vm: DrawingViewModel, p: DrawingPrimit
             color = c.textPrimary, modifier = Modifier.width(64.dp), textAlign = TextAlign.End)
     }
 
-    // 外圈（仅数字）
+    // 外圈（仅数字）：不用勾选框，点文字本身切换选中/取消（与「数字朝向」同款 chip）
     if (!isText) {
         Spacer(Modifier.height(14.dp))
         PropSectionTitle("外圈")
         var circled by remember(p) { mutableStateOf((p as? DrawingPrimitive.NumberLabelPrimitive)?.circled ?: false) }
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Checkbox(circled, { circled = it; vm.updateSelectedCircled(it) },
-                colors = CheckboxDefaults.colors(checkedColor = Color(0xFF1565C0), uncheckedColor = c.outline, checkmarkColor = Color.White))
-            Text("数字加外圈圆圈", fontSize = 13.sp, color = c.textPrimary)
+        Surface(shape = RoundedCornerShape(14.dp),
+            color = if (circled) Color(0xFF1565C0) else c.cardSolid,
+            border = if (circled) null else BorderStroke(1.dp, c.outlineWeak),
+            modifier = Modifier.clickable {
+                val next = !circled
+                circled = next
+                vm.updateSelectedCircled(next)
+            }) {
+            Text("数字加外圈圆圈", fontSize = 12.sp,
+                color = if (circled) Color.White else c.textSecondary,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
         }
     }
 
@@ -4437,7 +4562,9 @@ private fun BlockEditorScreen(
                 rectDragHandleWorld = vm.blockEditorRectDragHandleWorld?.let { Offset(it.x, it.y) },
                 onTransformEnd = { vm.blockEditorFinalizeTransform() },
                 onMoveSelectedLineEndpoint = { isStart, x, y -> vm.blockEditorMoveSelectedLineEndpoint(isStart, x, y) },
+                onUpdateSelectedArc = { p -> vm.blockEditorUpdateSelectedArcPrimitive(p) },
                 onSelectionDragEnd = { vm.blockEditorFinishSelectionDrag() },
+                enablePolylineVertexEdit = false,
                 orthoStep = vm.orthoMode,
                 onStepRotatePending = { d -> vm.blockEditorStepRotatePending(d) },
                 onStepRotateSelected = { d -> vm.blockEditorStepRotateSelected(d); vm.blockEditorFinalizeTransform() },

@@ -50,6 +50,7 @@ object NumberOps {
         is DrawingPrimitive.TextPrimitive -> p.text
         is DrawingPrimitive.NumberLabelPrimitive -> p.value.toString()
         is DrawingPrimitive.RangeLabelPrimitive -> "${p.startValue}→${p.endValue}"
+        is DrawingPrimitive.ArcPrimitive -> null
         else -> null
     }
 
@@ -67,6 +68,7 @@ object NumberOps {
                 startValue = addClamped(p.startValue, delta),
                 endValue = addClamped(p.endValue, delta)
             )
+            is DrawingPrimitive.ArcPrimitive -> null
             else -> null
         }
     }

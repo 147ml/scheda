@@ -29,6 +29,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
+import com.scheda.app.ui.components.SpringOverscrollProvider
 import com.scheda.app.ui.theme.SchedaTheme
 import com.scheda.app.ui.theme.ThemePrefsStore
 import com.scheda.app.ui.theme.schedaM3Scheme
@@ -48,55 +49,58 @@ class UpdateEntryActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         val patchUri: Uri? = intent?.data
         setContent {
-            // 深色模式与主界面共用同一份偏好（v3.13）；这一页本来就包着 MaterialTheme，深色下换成深色 scheme
-            val themePrefs = remember { ThemePrefsStore(applicationContext) }
-            SchedaTheme(prefs = themePrefs) {
-                MaterialTheme(colorScheme = schedaM3Scheme()) {
-                    Surface(modifier = Modifier.fillMaxSize()) {
-                        var working by remember { mutableStateOf(true) }
-                        var message by remember { mutableStateOf<String?>(null) }
+            // 根部统一换掉系统 overscroll：全部滚动容器使用自写弹性回弹，玻璃采样与内容同帧同步
+            SpringOverscrollProvider {
+                // 深色模式与主界面共用同一份偏好（v3.13）；这一页本来就包着 MaterialTheme，深色下换成深色 scheme
+                val themePrefs = remember { ThemePrefsStore(applicationContext) }
+                SchedaTheme(prefs = themePrefs) {
+                    MaterialTheme(colorScheme = schedaM3Scheme()) {
+                        Surface(modifier = Modifier.fillMaxSize()) {
+                            var working by remember { mutableStateOf(true) }
+                            var message by remember { mutableStateOf<String?>(null) }
 
-                        LaunchedEffect(Unit) {
-                            if (patchUri == null) {
-                                working = false
-                                message = "没有读到补丁文件，请改用完整包安装。"
-                                return@LaunchedEffect
-                            }
-                            // runUpdate 只在 IO 线程算，状态写回主线程（LaunchedEffect 本身在主线程）
-                            when (val result = withContext(Dispatchers.IO) { runUpdate(patchUri) }) {
-                                is UpdateResult.Success -> {
-                                    val err = launchInstall(result.apk)
-                                    if (err != null) {
-                                        message = err
+                            LaunchedEffect(Unit) {
+                                if (patchUri == null) {
+                                    working = false
+                                    message = "没有读到补丁文件，请改用完整包安装。"
+                                    return@LaunchedEffect
+                                }
+                                // runUpdate 只在 IO 线程算，状态写回主线程（LaunchedEffect 本身在主线程）
+                                when (val result = withContext(Dispatchers.IO) { runUpdate(patchUri) }) {
+                                    is UpdateResult.Success -> {
+                                        val err = launchInstall(result.apk)
+                                        if (err != null) {
+                                            message = err
+                                            working = false
+                                        }
+                                    }
+                                    is UpdateResult.Failure -> {
+                                        message = result.message
                                         working = false
                                     }
                                 }
-                                is UpdateResult.Failure -> {
-                                    message = result.message
-                                    working = false
-                                }
                             }
-                        }
 
-                        if (working) {
-                            Column(
-                                modifier = Modifier.fillMaxSize().padding(32.dp),
-                                verticalArrangement = Arrangement.Center,
-                                horizontalAlignment = Alignment.CenterHorizontally
-                            ) {
-                                CircularProgressIndicator()
-                                Spacer(Modifier.height(20.dp))
-                                Text("正在合成新版本…", fontSize = 15.sp, textAlign = TextAlign.Center)
-                            }
-                        } else {
-                            AlertDialog(
-                                onDismissRequest = { finish() },
-                                title = { Text("软件更新") },
-                                text = { Text(message ?: "未知状态", fontSize = 14.sp) },
-                                confirmButton = {
-                                    TextButton(onClick = { finish() }) { Text("知道了") }
+                            if (working) {
+                                Column(
+                                    modifier = Modifier.fillMaxSize().padding(32.dp),
+                                    verticalArrangement = Arrangement.Center,
+                                    horizontalAlignment = Alignment.CenterHorizontally
+                                ) {
+                                    CircularProgressIndicator()
+                                    Spacer(Modifier.height(20.dp))
+                                    Text("正在合成新版本…", fontSize = 15.sp, textAlign = TextAlign.Center)
                                 }
-                            )
+                            } else {
+                                AlertDialog(
+                                    onDismissRequest = { finish() },
+                                    title = { Text("软件更新") },
+                                    text = { Text(message ?: "未知状态", fontSize = 14.sp) },
+                                    confirmButton = {
+                                        TextButton(onClick = { finish() }) { Text("知道了") }
+                                    }
+                                )
+                            }
                         }
                     }
                 }

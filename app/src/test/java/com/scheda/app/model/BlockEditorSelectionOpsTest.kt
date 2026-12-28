@@ -238,4 +238,18 @@ class BlockEditorSelectionOpsTest {
         assertFalse(BlockEditorSelectionOps.hideMidpointsFor(prims, setOf(2)))
         assertFalse(BlockEditorSelectionOps.hideMidpointsFor(prims, emptySet()))
     }
+
+    @Test
+    fun hideMidpoints_whenSelectionContainsArc() {
+        val arc = DrawingPrimitive.ArcPrimitive(
+            centerX = 0f, centerY = 0f, rx = 10f, ry = 10f,
+            rotation = 0f, startAngle = 0f, sweepAngle = (Math.PI / 2.0).toFloat(),
+            color = Color.Black, strokeWidth = 1f
+        )
+        val prims = listOf(text("a"), number(1), line(0f, 0f, 10f, 0f), arc)
+        assertTrue(BlockEditorSelectionOps.hideMidpointsFor(prims, setOf(3)))
+        assertTrue(BlockEditorSelectionOps.hideMidpointsFor(prims, setOf(0, 2, 3)))
+        assertTrue(BlockEditorSelectionOps.hideMidpointsFor(prims, setOf(1, 3)))
+        assertFalse(BlockEditorSelectionOps.hideMidpointsFor(prims, setOf(2)))
+    }
 }

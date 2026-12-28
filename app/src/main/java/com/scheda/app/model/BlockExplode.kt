@@ -2,6 +2,7 @@ package com.scheda.app.model
 
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.sin
 
@@ -211,6 +212,13 @@ private fun mapExplodedPrimitive(
             points = p.points.map { map(it.x, it.y) },
             strokeWidth = mappedStrokeWidth, lineScaleFactor = mappedLineScale, layerId = layerId
         )
+        is DrawingPrimitive.PolylinePrimitive -> p.copy(
+            // 顶点严格走 blockMapPoint；bulge 仅在反射（单轴镜像，det<0）时取反：
+            // 旋转/等比缩放/负缩放（等价旋转 π）保持弧向，flipX 与 flipY 同时翻转（det>0）也保持弧向。
+            vertices = p.vertices.map { map(it.x, it.y) },
+            bulges = if (ref.flipX != ref.flipY) p.bulges.map { if (it == 0f) 0f else -it } else p.bulges,
+            strokeWidth = mappedStrokeWidth, lineScaleFactor = mappedLineScale, layerId = layerId
+        )
         is DrawingPrimitive.FillRegionPrimitive -> p.copy(
             contours = p.contours.map { ring -> ring.map { map(it.x, it.y) } },
             strokeWidth = mappedStrokeWidth, lineScaleFactor = mappedLineScale, layerId = layerId
@@ -248,6 +256,55 @@ private fun mapExplodedPrimitive(
                 rotation = rot, rx = rx, ry = ry,
                 strokeWidth = mappedStrokeWidth, lineScaleFactor = mappedLineScale, layerId = layerId
             )
+        }
+        is DrawingPrimitive.ArcPrimitive -> {
+            // 圆心严格走唯一映射 blockMapPoint；线性部分 M = R(ρ)·diag(scale·fx, scale·fy)
+            // 与 blockMapPoint 同公式（负缩放等价旋转 π，单轴镜像 det<0 由 transformAffine 反射弧向）。
+            val cD = map(p.centerX, p.centerY)
+            val fx = if (ref.flipX) -1f else 1f
+            val fy = if (ref.flipY) -1f else 1f
+            val signedScale = geomScale * (if (ref.scale < 0f) -1f else 1f)
+            val cr = cos(ref.rotation)
+            val sr = sin(ref.rotation)
+            val a = cr * signedScale * fx
+            val b = -sr * signedScale * fy
+            val c = sr * signedScale * fx
+            val d = cr * signedScale * fy
+            // 平移由映射后的圆心反推：center' = M·center + t
+            val tx = (cD.x.toDouble() - (a.toDouble() * p.centerX + b.toDouble() * p.centerY)).toFloat()
+            val ty = (cD.y.toDouble() - (c.toDouble() * p.centerX + d.toDouble() * p.centerY)).toFloat()
+            val out = ArcMath.transformAffine(p.toArcSpec(), a, b, c, d, tx, ty)
+            if (out != null) {
+                p.copy(
+                    centerX = out.centerX, centerY = out.centerY,
+                    rx = out.rx, ry = out.ry,
+                    rotation = out.rotation,
+                    startAngle = out.startAngle, sweepAngle = out.sweepAngle,
+                    strokeWidth = mappedStrokeWidth, lineScaleFactor = mappedLineScale, layerId = layerId
+                )
+            } else {
+                // 退化弧（零/近零半径、扫角过小、非有限）或零缩放：transformAffine 拒绝时仍按同一
+                // 相似变换（旋转/镜像/等比缩放）公式映射角度与半轴，保证炸开是全域函数不抛异常。
+                val delta = if (a == 0f && c == 0f) 0f else atan2(c, a)
+                val circular = ArcMath.isCircular(p.rx, p.ry)
+                val nRx = abs(p.rx) * geomScale
+                val nRy = abs(p.ry) * geomScale
+                val mirrored = ref.flipX != ref.flipY
+                val mapped = if (!mirrored) {
+                    if (circular) ArcSpec(cD.x, cD.y, nRx, nRy, 0f, p.startAngle + delta, p.sweepAngle)
+                    else ArcSpec(cD.x, cD.y, nRx, nRy, p.rotation + delta, p.startAngle, p.sweepAngle)
+                } else {
+                    if (circular) ArcSpec(cD.x, cD.y, nRx, nRy, 0f, -p.startAngle + delta, -p.sweepAngle)
+                    else ArcSpec(cD.x, cD.y, nRx, nRy, delta - p.rotation, -p.startAngle, -p.sweepAngle)
+                }
+                val canon = ArcMath.canonicalize(mapped)
+                p.copy(
+                    centerX = canon.centerX, centerY = canon.centerY,
+                    rx = canon.rx, ry = canon.ry, rotation = canon.rotation,
+                    startAngle = canon.startAngle, sweepAngle = canon.sweepAngle,
+                    strokeWidth = mappedStrokeWidth, lineScaleFactor = mappedLineScale, layerId = layerId
+                )
+            }
         }
         is DrawingPrimitive.TextPrimitive -> {
             val t = map(p.x, p.y)

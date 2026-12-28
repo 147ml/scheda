@@ -63,4 +63,30 @@ class ReferenceImageLegacyCompatTest {
         assertEquals("平面图", fixed.name)
         assertFalse(fixed.visible)
     }
+
+    @Test
+    fun `旧格式撤销池条目经 resolveUndoImagePool 补正后可安全 copy`() {
+        // 旧文件 undoHistoryV2.imagePool：条目没有 name/visible 字段（Gson 读出来 name=null）。
+        // 修复前 unpackUndoHistory 直接 copy(data = ...) → NPE（release 里是 Object.getClass() 空调用），
+        // 表现为「旧图纸保存失败」（保存时 stripForUndoPool 的 copy(data = "") 同样炸）。
+        val pool = gson.fromJson("[$legacyJson]", Array<ReferenceImage>::class.java).toList()
+        assertNull(pool[0].name)
+        val resolved = resolveUndoImagePool(pool, mapOf("img-1" to "payload"), emptyList())
+        assertEquals(1, resolved.size)
+        assertEquals("", resolved[0].name)
+        assertTrue(resolved[0].visible)
+        assertEquals("payload", resolved[0].data)
+        // 保存路径 stripForUndoPool 会 copy(data = "")：补正后不再 NPE
+        assertEquals("", resolved[0].copy(data = "").data)
+    }
+
+    @Test
+    fun `旧格式自带数据的池条目也要补正缺省字段`() {
+        val legacyWithData = legacyJson.replace("\"data\":\"\"", "\"data\":\"payload\"")
+        val pool = gson.fromJson("[$legacyWithData]", Array<ReferenceImage>::class.java).toList()
+        val resolved = resolveUndoImagePool(pool, null, emptyList())
+        assertEquals("payload", resolved[0].data)
+        assertEquals("", resolved[0].name)
+        assertTrue(resolved[0].visible)
+    }
 }

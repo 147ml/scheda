@@ -41,16 +41,21 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import com.scheda.app.model.BlockDef
 import com.scheda.app.ui.components.glassToolbarInset
+import com.scheda.app.model.ArcMath
 import com.scheda.app.model.Bounds
 import com.scheda.app.model.DrawingPrimitive
 import com.scheda.app.model.LineType
 import com.scheda.app.model.PendingEdit
 import com.scheda.app.model.NumberLabelLayout
 import com.scheda.app.model.Point2D
+import com.scheda.app.model.PolylineMath
+import com.scheda.app.model.PolylineDraftRules
 import com.scheda.app.model.RangeLabelLayout
 import com.scheda.app.model.SelectionState
 import com.scheda.app.model.blockContentCentroid
 import com.scheda.app.model.blockMapPoint
+import com.scheda.app.model.hideMidpointsForSelection
+import com.scheda.app.model.isArcHandleEditable
 import com.scheda.app.model.screenLenToWorld
 import com.kyant.backdrop.backdrops.LayerBackdrop
 import com.kyant.backdrop.drawBackdrop
@@ -99,6 +104,14 @@ fun PostCreationOverlay(
     onHandleActiveChanged: (Boolean) -> Unit = {},
     /** 选择态：单选直线拖端点（直接写回几何，不走变换参数） */
     onMoveSelectedLineEndpoint: (isStart: Boolean, x: Float, y: Float) -> Unit = { _, _, _ -> },
+    /** 选择态：单选圆弧拖端点/弧中点（直接写回几何，不走变换参数） */
+    onUpdateSelectedArc: (DrawingPrimitive.ArcPrimitive) -> Unit = {},
+    /** 选择态：单选多段线顶点/段中点编辑（直段；块编辑器传 false 隐藏） */
+    enablePolylineVertexEdit: Boolean = true,
+    selectedPolylineVertex: Int? = null,
+    onSelectPolylineVertex: (Int) -> Unit = {},
+    onUpdateSelectedPolyline: (DrawingPrimitive.PolylinePrimitive) -> Unit = {},
+    onInsertPolylineVertex: (segIndex: Int, t: Float) -> Unit = { _, _ -> },
     /** 选择态：一次拖动结束（端点球与线身共用收尾：结束变换会话 + 落盘） */
     onSelectionDragEnd: () -> Unit = {},
     // 正交锁定：旋转角手柄点击 90°（待确认态 / 选择态两套回调）
@@ -287,14 +300,23 @@ fun PostCreationOverlay(
             // 中点手柄锚定拖拽（对边/对点固定）时元素中心会移动，保证包围盒始终包裹元素
             val pePrim = pendingEdit.primitive
             val peIsLine = pePrim is DrawingPrimitive.LinePrimitive
+            val peIsArc = pePrim is DrawingPrimitive.ArcPrimitive && isArcHandleEditable(pePrim)
             val peCenter: Point2D? = when (pePrim) {
                 is DrawingPrimitive.RectanglePrimitive -> {
                     val xs = pePrim.corners.map { it.x }; val ys = pePrim.corners.map { it.y }
                     Point2D((xs.min() + xs.max()) / 2f, (ys.min() + ys.max()) / 2f)
                 }
                 is DrawingPrimitive.CirclePrimitive -> Point2D(pePrim.centerX, pePrim.centerY)
+                is DrawingPrimitive.ArcPrimitive -> Point2D(pePrim.centerX, pePrim.centerY)
                 is DrawingPrimitive.LinePrimitive -> Point2D((pePrim.startX + pePrim.endX) / 2f, (pePrim.startY + pePrim.endY) / 2f)
-                else -> null
+                is DrawingPrimitive.FreehandPath,
+                is DrawingPrimitive.TextPrimitive,
+                is DrawingPrimitive.NumberLabelPrimitive,
+                is DrawingPrimitive.RangeLabelPrimitive,
+                is DrawingPrimitive.BlockRefPrimitive,
+                is DrawingPrimitive.FillRegionPrimitive,
+                is DrawingPrimitive.PolylinePrimitive -> null
+                null -> null
             }
             val (peFrameCx, peFrameCy) = if (peCenter != null) {
                 val ddx = (peCenter.x - pendingEdit.pivotX) * pendingEdit.scaleX
@@ -303,7 +325,7 @@ fun PostCreationOverlay(
                 Pair(pendingEdit.pivotX + ddx * cosPe - ddy * sinPe,
                      pendingEdit.pivotY + ddx * sinPe + ddy * cosPe)
             } else Pair(pendingEdit.pivotX, pendingEdit.pivotY)
-            if (!peIsLine) {
+            if (!peIsLine && !peIsArc) {
                 PaddedFrameOverlay(
                     backdrop = canvasBackdrop,
                     // 框中心 = pivot（和预览的旋转中心一致）
@@ -402,6 +424,28 @@ fun PostCreationOverlay(
                 }
             }
 
+            // 圆弧：端点 ×2 + 弧中点手柄（待确认/单选共用 ArcEditOverlay）
+            if (peIsArc) {
+                val arc = pePrim as? DrawingPrimitive.ArcPrimitive
+                if (arc != null) {
+                    ArcEditOverlay(
+                        arc = arc,
+                        canvasScale = canvasScale,
+                        canvasOffsetX = canvasOffsetX,
+                        canvasOffsetY = canvasOffsetY,
+                        primitives = primitives,
+                        excludeIndex = -1,
+                        offsetX = pendingEdit.offsetX,
+                        offsetY = pendingEdit.offsetY,
+                        pendingEdit = pendingEdit,
+                        backdrop = canvasBackdrop,
+                        onArcChanged = { onUpdatePrimitive(it) },
+                        onBodyDrag = onUpdateOffset,
+                        onHandleActiveChanged = onHandleActiveChanged
+                    )
+                }
+            }
+
             // 方向键微调（游戏手柄十字布局）：单击=精准一步、长按=加速连续移动（上限 16×）
             // 步长按当前画布缩放折算：任何缩放下单击都移动屏幕 1px（scale=1 时即 1 世界单位，
             // 与旧手感一致；0.0003 缩放下 1 世界单位只有 0.0003px，几乎看不见）
@@ -480,7 +524,13 @@ fun PostCreationOverlay(
             // 单选直线：与画线待确认同一套界面（两个端点球），不出框、不出旋转/缩放手柄
             val singleLineIdx = selection.selectedIndices.singleOrNull()
                 ?.takeIf { primitives.getOrNull(it) is DrawingPrimitive.LinePrimitive }
-            if (singleLineIdx == null) {
+            // 单选正圆弧：与待确认同一套 ArcEditOverlay；椭圆弧（非圆）/整圆仍走 PFO 通用变换
+            val singleArcIdx = selection.selectedIndices.singleOrNull()
+                ?.takeIf { isArcHandleEditable(primitives.getOrNull(it)) }
+            // 单选多段线：PFO 保留（强制隐藏 4 个中点）+ 之后叠 PolylineEditOverlay（含弧）
+            val singlePolylineIdx = selection.selectedIndices.singleOrNull()
+                ?.takeIf { primitives.getOrNull(it) is DrawingPrimitive.PolylinePrimitive }
+            if (singleLineIdx == null && singleArcIdx == null) {
             // For single selection, compute tight half-dimensions matching the primitive's intrinsic size.
             // This avoids the double-rotation conflict between computeBounds (returns AABB) and PFO rotation.
             val selCustomPair = if (selection.selectedIndices.size == 1) {
@@ -511,7 +561,9 @@ fun PostCreationOverlay(
                 canvasScale = canvasScale,
                 canvasOffsetX = canvasOffsetX,
                 canvasOffsetY = canvasOffsetY,
-                hideMidpoints = selection.hideMidpoints || selection.selectedIndices.size > 1,
+                hideMidpoints = selection.hideMidpoints || selection.selectedIndices.size > 1 ||
+                    hideMidpointsForSelection(primitives, selection.selectedIndices) ||
+                    singlePolylineIdx != null,
                 customHalfW = selCustomPair?.first,
                 customHalfH = selCustomPair?.second,
                 onBodyDrag = onMoveSelected,
@@ -533,10 +585,56 @@ fun PostCreationOverlay(
                 onHandleActiveChanged = onHandleActiveChanged,
                 dragHandleWorld = rectDragHandleWorld,
             )
+            // 单选多段线：在 PFO 之后叠顶点/加点手柄（后放置的兄弟命中优先；isTransforming 时隐藏）
+            if (enablePolylineVertexEdit && singlePolylineIdx != null &&
+                selection.selectedIndices.size == 1 && !selection.isTransforming
+            ) {
+                val polyline = primitives.getOrNull(singlePolylineIdx) as? DrawingPrimitive.PolylinePrimitive
+                if (polyline != null && PolylineDraftRules.showsVertexHandles(polyline.vertices.size)) {
+                    PolylineEditOverlay(
+                        polyline = polyline,
+                        canvasScale = canvasScale,
+                        canvasOffsetX = canvasOffsetX,
+                        canvasOffsetY = canvasOffsetY,
+                        primitives = primitives,
+                        excludeIndex = singlePolylineIdx,
+                        selectedVertex = selectedPolylineVertex,
+                        showMidHandles = true,
+                        backdrop = canvasBackdrop,
+                        onPolylineChanged = onUpdateSelectedPolyline,
+                        onVertexTap = onSelectPolylineVertex,
+                        onInsertVertex = onInsertPolylineVertex,
+                        onHandleActiveChanged = onHandleActiveChanged,
+                        onDragEnd = onSelectionDragEnd
+                    )
+                }
+            }
+            } else if (singleArcIdx != null) {
+                // 单选正圆弧：端点球 + 弧中点手柄，直接写回几何；松手统一 onSelectionDragEnd 收尾落盘
+                val arc = primitives[singleArcIdx] as DrawingPrimitive.ArcPrimitive
+                ArcEditOverlay(
+                    arc = arc,
+                    canvasScale = canvasScale,
+                    canvasOffsetX = canvasOffsetX,
+                    canvasOffsetY = canvasOffsetY,
+                    primitives = primitives,
+                    excludeIndex = singleArcIdx,
+                    offsetX = selection.selOffsetX,
+                    offsetY = selection.selOffsetY,
+                    pendingEdit = null,
+                    backdrop = canvasBackdrop,
+                    onArcChanged = { onUpdateSelectedArc(it) },
+                    onBodyDrag = onMoveSelected,
+                    onHandleActiveChanged = { active ->
+                        onHandleActiveChanged(active)
+                        if (!active) onSelectionDragEnd()
+                    }
+                )
             } else {
                 // 单选直线：两个端点球（与画线待确认同一套界面）。
                 // 拖端点改长度/角度，拖线身整体平移；松手统一走 onSelectionDragEnd 收尾落盘。
-                val line = primitives[singleLineIdx] as DrawingPrimitive.LinePrimitive
+                val lineIdx = singleLineIdx!!
+                val line = primitives[lineIdx] as DrawingPrimitive.LinePrimitive
                 LineEndpointOverlay(
                     line = line,
                     offsetX = selection.selOffsetX,
@@ -545,7 +643,7 @@ fun PostCreationOverlay(
                     canvasOffsetX = canvasOffsetX,
                     canvasOffsetY = canvasOffsetY,
                     primitives = primitives,
-                    excludeIndex = singleLineIdx,
+                    excludeIndex = lineIdx,
                     orthoLocked = orthoStep,
                     backdrop = canvasBackdrop,
                     onMoveEndpoint = { isStart, x, y -> onMoveSelectedLineEndpoint(isStart, x, y) },
@@ -822,6 +920,91 @@ private fun DrawScope.drawPrimitiveAt(
                         val ltx = -drawRx * sin(angle); val lty = drawRy * cos(angle)
                         val tx2 = ltx * cosT - lty * sinT; val ty2 = ltx * sinT + lty * cosT
                         drawXMarkOnSegment(Offset(px, py), Offset(tx2, ty2), renderColor.copy(alpha = alpha), xs)
+                    }
+                }
+            }
+        }
+        is DrawingPrimitive.ArcPrimitive -> {
+            // 精确弧 Path（不采样 96 段）：屏幕坐标 center/drawRx/drawRy + withTransform 旋转，
+            // 与画布 drawArcPrimitive 同源，虚线沿弧长度量精确、预览与确认后无漂移。
+            val arc = primitive.toArcSpec()
+            if (ArcMath.isRenderable(arc)) {
+                val c = worldToScreen(primitive.centerX, primitive.centerY)
+                val drawRx = abs(primitive.rx) * abs(sx) * canvasScale
+                val drawRy = abs(primitive.ry) * abs(sy) * canvasScale
+                val totalRot = primitive.rotation + edit.rotation
+                val sw = previewStrokeWidthPx(primitive.strokeWidth, strokeScale, canvasScale)
+                val path = buildArcPath(
+                    center = c,
+                    rx = drawRx,
+                    ry = drawRy,
+                    startAngleRad = primitive.startAngle,
+                    sweepAngleRad = primitive.sweepAngle,
+                    fullTurn = ArcMath.isFullTurn(arc)
+                )
+                withArcRotation(totalRot, c) {
+                    if (glow) {
+                        // 光晕趟：连续描边即可（不做虚线/闪电效果）
+                        drawPath(path, strokeColor, style = Stroke(sw + 2f * gInf, cap = StrokeCap.Round, join = StrokeJoin.Round))
+                    } else {
+                        drawPathWithStyle(
+                            path = path,
+                            color = renderColor.copy(alpha = alpha),
+                            strokeWidth = sw,
+                            lineStyle = primitive.lineStyle,
+                            strokeScale = 1f,
+                            dashScale = strokeScale * canvasScale,
+                            minWidth = 0f
+                        )
+                    }
+                }
+                if (!glow && primitive.lineStyle.type == LineType.LIGHTNING) {
+                    // X 标记用世界弧位置（ArcMath 按弧长布点）经 worldToScreen 映射，切向走同一线性映射
+                    val xs = strokeScale * canvasScale
+                    val lightColor = renderColor.copy(alpha = alpha)
+                    for (m in arcLightningXMarkPositions(primitive)) {
+                        val sp = worldToScreen(m.point.x, m.point.y)
+                        val lx = m.tangent.x * sx; val ly = m.tangent.y * sy
+                        val tx = lx * cosR - ly * sinR
+                        val ty = lx * sinR + ly * cosR
+                        drawXMarkOnSegment(sp, Offset(tx, ty), lightColor, xs)
+                    }
+                }
+            }
+        }
+        is DrawingPrimitive.PolylinePrimitive -> {
+            if (primitive.vertices.size >= 2) {
+                // 世界坐标逐段采样（弧按 bulges）后经 worldToScreen 映射到屏幕；闭合含末段
+                val path = buildMappedPolylinePath(primitive) { x, y -> worldToScreen(x, y) }
+                val sw = previewStrokeWidthPx(primitive.strokeWidth, strokeScale, canvasScale)
+                if (glow) {
+                    // 光晕趟：连续描边即可（不做虚线/闪电效果）
+                    drawPath(
+                        path,
+                        strokeColor,
+                        style = Stroke(sw + 2f * gInf, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                    )
+                } else {
+                    drawPathWithStyle(
+                        path = path,
+                        color = renderColor.copy(alpha = alpha),
+                        strokeWidth = previewStrokeWidthPx(primitive.strokeWidth, strokeScale, canvasScale),
+                        lineStyle = primitive.lineStyle,
+                        strokeScale = 1f,
+                        dashScale = strokeScale * canvasScale,
+                        minWidth = 0f
+                    )
+                    if (primitive.lineStyle.type == LineType.LIGHTNING) {
+                        // X 标记用世界点经 worldToScreen 映射，切向走同一线性部分（与 Arc 预览同口径）
+                        val xs = strokeScale * canvasScale
+                        val lightColor = renderColor.copy(alpha = alpha)
+                        for (m in PolylineMath.lightningXPositions(primitive)) {
+                            val sp = worldToScreen(m.x, m.y)
+                            val lx = m.tangentX * sx; val ly = m.tangentY * sy
+                            val tx = lx * cosR - ly * sinR
+                            val ty = lx * sinR + ly * cosR
+                            drawXMarkOnSegment(sp, Offset(tx, ty), lightColor, xs)
+                        }
                     }
                 }
             }
@@ -1153,6 +1336,12 @@ private fun computePrimitiveHalfDims(
             Pair(
                 maxOf(primitive.radiusX * abs(scaleX), minHalf / canvasScale),
                 maxOf(primitive.radiusY * abs(scaleY), minHalf / canvasScale)
+            )
+        }
+        is DrawingPrimitive.ArcPrimitive -> {
+            Pair(
+                maxOf(abs(primitive.rx) * abs(scaleX), minHalf / canvasScale),
+                maxOf(abs(primitive.ry) * abs(scaleY), minHalf / canvasScale)
             )
         }
         is DrawingPrimitive.BlockRefPrimitive -> {

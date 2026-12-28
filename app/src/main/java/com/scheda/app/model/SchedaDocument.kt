@@ -6,7 +6,8 @@ package com.scheda.app.model
  * 每张图纸 = 一个 .scheda 文件，内部就是此结构的 JSON 表示。
  */
 data class SchedaDocument(
-    val version: Int = 3,
+    // 版本仅作信息字段（读取不校验）：8 = 新增 polyline 图元（7 = 新增 "arc" 图元，复用 centerX/centerY/rotation/circleRx/circleRy + 可空 startAngle/sweepAngle）
+    val version: Int = 8,
     val name: String = "",
     val primitives: List<SerializablePrimitive> = emptyList(),
     val layers: List<SerializableLayer> = listOf(
@@ -102,13 +103,15 @@ data class SerializableUndoSnapshotRef(
 // ─── 可序列化的基元 ──────────────────────────────────────
 
 data class SerializablePrimitive(
-    val type: String,          // "freehand", "rectangle", "circle", "line", "number", "blockRef"
+    val type: String,          // "freehand", "rectangle", "circle", "arc", "line", "number", "blockRef", "text", "range", "fill", "polyline"
     val color: Int,            // ARGB
     val strokeWidth: Float,
 
-    // FreehandPath
-    val points: List<List<Float>>? = null,  // [[x,y], ...]
-    val isClosed: Boolean? = null,
+    // FreehandPath / Polyline 共用
+    val points: List<List<Float>>? = null,  // [[x,y], ...]（FreehandPath/Polyline 共用）
+    val isClosed: Boolean? = null,           // FreehandPath/Polyline 共用
+    // Polyline：与 vertices 等长的每顶点出段 bulge；旧 JSON/手绘缺此键 → null（Gson 不走构造器）
+    val bulges: List<Float>? = null,
 
     // Rectangle
     val startX: Float? = null,
@@ -148,6 +151,11 @@ data class SerializablePrimitive(
     // Circle radii (independent of endX/endY, avoids deformation after rotation)
     val circleRx: Float? = null,
     val circleRy: Float? = null,
+
+    // Arc（复用 centerX/centerY/rotation/circleRx/circleRy；旧文件缺此两键 → null，Gson 不走构造器）
+    // 弧度；startAngle 局部参数角、sweepAngle 有符号扫角（正=屏幕顺时针）
+    val startAngle: Float? = null,
+    val sweepAngle: Float? = null,
 
     // Rectangle corners (4-corner storage, [[x,y],...])
     val corners: List<List<Float>>? = null,
